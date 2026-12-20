@@ -1,0 +1,16 @@
+# srt mandatory-deny placeholders (bind mounts that exist only while a sandboxed command runs)
+/.bashrc
+/.bash_profile
+/.zshrc
+/.zprofile
+/.profile
+/.gitconfig
+/.gitmodules
+/.ripgreprc
+/.mcp.json
+/.vscode
+/.idea
+/.claude/commands
+/.claude/agents
+# maromflow's own folder
+/.maromflow/
