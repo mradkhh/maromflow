@@ -20,9 +20,21 @@ _Avoid_: helper, bot, subagent
 The short record a Stage leaves on the Job's issue, from which the next Stage and a restarted maromflow pick up.
 _Avoid_: handoff note, summary
 
+**Stage result**:
+The file a Worker writes at the end of its Stage; the Outbox turns it into the Stage report.
+_Avoid_: output, handoff file
+
 **Hold**:
 A Job whose entry label was removed: it stops at the next Stage boundary and resumes there when the label returns.
 _Avoid_: pause, cancel
+
+**Event**:
+A change maromflow reacts to: a label, a CI result, a review or comment, a merge conflict, a Gate answer, or the end of a Stage.
+_Avoid_: trigger, signal, notification
+
+**Router**:
+The maromflow process, with no LLM, that turns each Event into the next Stage of a Job.
+_Avoid_: coordinator, daemon, engine, orchestrator
 
 ## Decisions
 
