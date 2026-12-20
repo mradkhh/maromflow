@@ -47,3 +47,17 @@ _Avoid_: exception, flag
 **Escalation**:
 A Policy rule that moves a failing fix loop to a stronger model before raising a Gate.
 _Avoid_: retry, fallback
+
+## Pace
+
+**Ledger**:
+The local record of every Worker attempt: what it used, how long it took, and how it ended.
+_Avoid_: log, history, cost table
+
+**Pace line**:
+The share of the weekly limit window that has passed so far; maromflow's use may run only a set margin above it.
+_Avoid_: budget, quota line
+
+**Pace stop**:
+A state in which maromflow starts no new Stage because a usage limit is near; running Workers finish their Stage.
+_Avoid_: pause, throttle, hold
