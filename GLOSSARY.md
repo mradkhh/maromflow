@@ -34,6 +34,10 @@ _Avoid_: approval, question, inbox item
 The message that a Job's PR is merge-ready; it informs and does not wait.
 _Avoid_: final gate, approval request
 
+**Outbox**:
+The only path by which a Job writes outside the machine: it pushes, opens the draft PR, and sends what a Gate approved.
+_Avoid_: publisher, sender, poster
+
 ## Policy
 
 **Policy**:
