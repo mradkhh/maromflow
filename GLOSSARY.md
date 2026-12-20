@@ -1,0 +1,49 @@
+# maromflow
+
+A personal pipeline on top of Orca that takes a ticket to a merge-ready PR. Agents do the work; the human only decides.
+
+## Work
+
+**Job**:
+One spec with its tickets, or one standalone ticket, moving through the pipeline as one branch and one PR.
+_Avoid_: task, run, pipeline item
+
+**Stage**:
+One step of a Job's chain (Prepare, Build, Verify, Review, Publish, Watch, Exit), done by a script or by one fresh Worker.
+_Avoid_: phase, step
+
+**Worker**:
+One agent session that does one Stage of one Job and then ends.
+_Avoid_: helper, bot, subagent
+
+**Stage report**:
+The short record a Stage leaves on the Job's issue, from which the next Stage and a restarted maromflow pick up.
+_Avoid_: handoff note, summary
+
+**Hold**:
+A Job whose entry label was removed: it stops at the next Stage boundary and resumes there when the label returns.
+_Avoid_: pause, cancel
+
+## Decisions
+
+**Gate**:
+A point where a Job waits for the human's answer: a business ambiguity, a repeated failure, an outbound text, or a ticket-split approval.
+_Avoid_: approval, question, inbox item
+
+**Exit notice**:
+The message that a Job's PR is merge-ready; it informs and does not wait.
+_Avoid_: final gate, approval request
+
+## Policy
+
+**Policy**:
+The user-owned settings that say which agent and model each Stage uses, and the limits maromflow obeys.
+_Avoid_: config, rules
+
+**Override**:
+A label on one Job that replaces a Policy default for that Job only.
+_Avoid_: exception, flag
+
+**Escalation**:
+A Policy rule that moves a failing fix loop to a stronger model before raising a Gate.
+_Avoid_: retry, fallback
