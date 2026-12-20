@@ -38,6 +38,7 @@ shim (`$ORCA_CLI_COMMAND`). A Worker folder has:
 | 3. Env allowlist | **Works.** `env -i` with `PATH`, `TERM`, `LANG`, and `HOME`/`TMPDIR` for `srt` itself. Inside, set `HOME`, `CLAUDE_CONFIG_DIR`, `TMPDIR`, `CLAUDE_CODE_TMPDIR` (and the masked `CLAUDE_CODE_OAUTH_TOKEN`). Claude, `git` and the verify script still run with any one of these removed. `srt` adds its own proxy and CA variables; keep them. No `ORCA_*` or GitHub variable reaches the Worker. |
 | 4. Hooks and status line in `srt` | **Works.** `SessionStart`, `Stop`, `StopFailure` and the status-line command run inside `srt` (from `claude --settings <file>`). They wrote `.maromflow/` in the cwd and the one outside file. `StopFailure` **can** be triggered: a prompt while logged out gives `error: "authentication_failed"`. With a real login, the status line got `rate_limits.five_hour` / `seven_day` and wrote them to the Pace file. |
 | 5. Verify inside `srt` | **Works.** HTTP clients reach a host listener on `127.0.0.1:<port>` through the `srt` proxy with `allowedDomains: ["127.0.0.1:<port>"]` and `NO_PROXY` cleared. Other loopback ports are blocked. A raw-TCP client (the shape of a database driver) needs a small `socat` forwarder inside the sandbox. `github.com` (HTTPS and SSH), `api.github.com`, `gh`, `~/.ssh`, `~/.config/gh`, `~/.claude*` and `/run/user/<uid>` all stay blocked. |
+| 6. Worker in a linked git worktree | **Cannot be made safe; use one `git clone --shared` per Job.** See [Step 6](#step-6--worker-in-a-linked-git-worktree-summary). |
 
 ## Surprises that change the Worker design
 
@@ -368,6 +369,48 @@ python3 socket(AF_UNIX)                                         PermissionError:
 - `network.allowLocalBinding` / `allowLocalPorts` do not help on Linux (ignored / macOS only, README).
 - No real database or service was touched.
 
+## Step 6 — Worker in a linked git worktree (summary)
+
+Run after steps 1–5, as a shell inside `srt` (`env -i`, `~` and `/tmp` denied, no network, no login), git 2.56.1,
+on throwaway repos: a main repo, two linked worktrees (two Jobs) and clones. Every result was checked on the host
+with harmless `touch` marker payloads.
+
+**Verdict:** a linked worktree cannot be made safe. Use one `git clone --shared` per Job.
+
+- **Linked worktree.** A commit there writes into the main repo's shared `.git`. Granting it whole lets the Worker
+  plant code in the shared `config` and `hooks` (run later by host git), change the other Job's worktree state and
+  move other branches; all were planted. The smallest working grants (own `worktrees/<name>`, `objects`, own branch
+  ref and its reflog, the branch in its own folder `refs/heads/mf/<job>/…`) block planting, but the Worker can
+  still delete shared objects: `main` and the other Job became `fatal: bad object`.
+- **Default local clone** (`git clone main x`) hard-links object files, so the Worker corrupted the main repo's
+  object (`inflate: data stream error`). Use `--shared` or `--no-hardlinks`.
+- **Fetching from a poisoned clone is safe.** `git -C <main> fetch <clone>` fired no marker with `core.fsmonitor`,
+  `core.hooksPath`, a filter, `gpg.program`, `uploadpack.packObjectsHook` and hooks planted in the clone.
+- **Host git on a Worker-touched folder.** Plain `status`, `add`, `commit`, `diff`, `log -p` and `fetch origin`
+  fired the planted fsmonitor, filter, textconv, gpg, `ext::` remote and hook markers. This call stopped all of them:
+  pin `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE`, set `GIT_CONFIG_NOSYSTEM=1`, and pass
+  `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.external= -c commit.gpgsign=false -c protocol.allow=never -c protocol.ext.allow=never -c protocol.file.allow=always -c protocol.https.allow=always -c core.pager=cat --attr-source=<trusted tree>`,
+  with `--no-verify` on commit and `--no-ext-diff --no-textconv` on diff and log. `protocol.allow=never` alone loses
+  to a planted `protocol.ext.allow=always`; without `--attr-source` a planted filter still runs (driver names cannot
+  be reset with `-c`). Flags cannot save a poisoned config in general (`url.*.insteadOf` rewrites even an explicit
+  push URL), so the grants must keep the config unwritable.
+- **One more gap in `srt`'s default git protection** was found in this step. It is being reported to the
+  maintainers privately; the details will be added here after a fix. The hardened host call above already blocks it.
+
+**Recommended setup:**
+
+- On the host, per Job: `git clone --shared <main> <job>`; `git -C <job> checkout -b mf/<job>/work <base>`; append
+  `srt`'s placeholder names to `<job>/.git/info/exclude`; set the git identity in `<job>`'s config (read-only
+  inside `srt`).
+- `srt` settings, added to the recipe above with `<job>` as the cwd: `allowRead` `<main>/.git/objects` and
+  `<job>`; `allowWrite` `<job>`; `denyWrite` `<job>/.git/objects/info/alternates` (pre-created, so `srt` can bind
+  it read-only).
+- After the Stage: `git -C <main> fetch <job> mf/<job>/work:refs/heads/<import-ref>`, review and push from
+  `<main>`, then delete `<job>`. Any other host git command in `<job>` uses the hardened call with
+  `GIT_DIR=GIT_COMMON_DIR=<job>/.git`.
+- Caveat: no `git gc --prune=now` on the main repo while a Job runs, or use `--reference … --dissociate` instead of
+  `--shared`.
+
 ## Config that works
 
 The recipe is committed next to this file, in `research/worker-isolation-spike/`, with no machine paths:
@@ -492,9 +535,7 @@ One live test of the proposed token path. Steps (the agent did not do any of the
 ## Open items
 
 1. The user test above: `rate_limits` and the default model with a real setup-token.
-2. A Worker in a real **git worktree**: its `.git` is a file (write-protected by `srt`), and commits write into the
-   main repo's common `.git` dir (objects, refs, `worktrees/<name>`). That needs its own `allowWrite` grant, and
-   `info/exclude` there is shared by all worktrees. Not tested here (all Workers were plain repos).
+2. ~~A Worker in a real git worktree~~: done in Step 6.
 3. Permission mode for #8: `bypassPermissions` inside `srt` was used here; `auto` or `dontAsk` + allow rules are the
    alternatives. A prompt in any mode stops a Worker.
 4. `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` inside `srt` (PID namespace inside `srt`'s sandbox).
