@@ -56,6 +56,10 @@ _Avoid_: publisher, sender, poster
 The user-owned settings that say which agent and model each Stage uses, and the limits maromflow obeys.
 _Avoid_: config, rules
 
+**Repo config**:
+The facts about the target repo that maromflow needs, kept in that repo and valid only once merged into its base branch.
+_Avoid_: settings, project policy
+
 **Override**:
 A label on one Job that replaces a Policy default for that Job only.
 _Avoid_: exception, flag
