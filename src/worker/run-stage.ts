@@ -1,0 +1,402 @@
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { type Agent, claudeAgent } from "./agent.ts";
+import {
+  type ArchiveLimit,
+  advanceBranch,
+  archiveClone,
+  gitMetadata,
+  inspectClone,
+  makeClone,
+  onBranch,
+  openRepo,
+  PROTECTED_GIT_PATHS,
+  type Repo,
+  removeClone,
+  takeCommits,
+} from "./clone.ts";
+import { git } from "./git.ts";
+import type { Launch } from "./launch.ts";
+import { orcaTerminals } from "./orca.ts";
+import { killStage, STAGE_MARKER } from "./process-tree.ts";
+import { quote } from "./quote.ts";
+import { hostMatches, sandboxSettings } from "./sandbox.ts";
+import { readStageResult, readWorkerFile, type StageResult } from "./worker-file.ts";
+
+export interface StageOptions {
+  /** The Job's own folder, outside the repo. Holds one folder per Stage. */
+  jobDir: string;
+  /** The Orca worktree with the Job's branch checked out. */
+  worktree: string;
+  branch: string;
+  /** The branch the Job's branch started from. Git attributes are read from it. */
+  baseBranch: string;
+  /** Files of the Job brief. The Worker reads them and cannot change them. */
+  brief: { name: string; content: string }[];
+  model: string;
+  effort?: string;
+  /** Holds the agent's login token. Only its owner may read it. */
+  tokenFile: string;
+  timeLimitMs: number;
+  /** How long the agent may take to accept its first message before a dialog is assumed. */
+  launchTimeoutMs?: number;
+  /** Orca selector of the worktree that gets the Worker's tab. Default: `worktree`. */
+  tabWorktree?: string;
+  /** Hosts the Worker may reach besides the agent's API, as `host` or `host:port`. */
+  allowedHosts?: string[];
+  agent?: Agent;
+  orcaBin?: string;
+  pollMs?: number;
+  /** Ends the Worker and fails the Stage. */
+  signal?: AbortSignal;
+  /** For the files kept of a Stage that did not end well. Default: 512 MiB in 5 minutes. */
+  archiveLimit?: ArchiveLimit;
+}
+
+const ARCHIVE_LIMIT: ArchiveLimit = { bytes: 512 * 1024 * 1024, timeoutMs: 5 * 60_000 };
+
+/** The longest time a timer can hold. */
+const MAX_TIME_LIMIT_MS = 2 ** 31 - 1;
+
+export type FailureReason =
+  | "launch"
+  | "no-result"
+  | "terminal-closed"
+  | "time-limit"
+  | "interrupted"
+  /** The clone or its commits cannot be taken onto the Job's branch. */
+  | "import"
+  /** Something on the host did not work: git, Orca, the disk. */
+  | "error";
+
+export type StageOutcome = {
+  stageDir: string;
+  /**
+   * Set when the Stage did not end as done and left commits: a ref of the main repo that holds
+   * them. The Job's branch and worktree are as before.
+   */
+  ref?: string;
+  /** The archive of the files of a Stage that did not end as done, without any git folder. */
+  files?: string;
+  /** Why no file was kept of such a Stage. */
+  filesDropped?: string;
+  /** Why the clone is still in `stageDir`. A human should delete it. */
+  notDeleted?: string;
+} & (
+  | { status: "done"; result: StageResult; commits: string[] }
+  | { status: "failed"; reason: FailureReason; detail: string }
+  | { status: "limit-hit" }
+);
+
+type End =
+  | { status: "done" }
+  | { status: "failed"; reason: FailureReason; detail: string }
+  | { status: "limit-hit" };
+
+const failed = (reason: FailureReason, detail: string) =>
+  ({ status: "failed", reason, detail }) as const;
+
+const message = (error: unknown) => (error as Error).message;
+
+const CONTRACT = (result: string) => `# Stage contract
+
+- Work only in your current folder, a clone of the repository, on the branch you were given.
+- Commit your work on that branch. Only its commits leave this folder, and the folder is then
+  deleted. Do not amend or rebase a commit that was there when you started.
+- Write nothing to the outside world: no push, no pull request, no comment.
+- Do not ask questions or wait for an answer. If you cannot go on, end with "blocked".
+- As your last step, write this JSON to ${result} and then stop:
+  {"status": "done" or "blocked", "summary": "<what you did, or what blocks you>"}
+`;
+
+/**
+ * Runs one Worker from start to end and takes its commits into the main repo. Throws only when
+ * what the caller gave is wrong; everything else is an outcome.
+ */
+export async function runStage(options: StageOptions): Promise<StageOutcome> {
+  const agent = options.agent ?? claudeAgent();
+  if (!options.model) throw new Error("a model is required");
+  if (!(options.timeLimitMs > 0 && options.timeLimitMs <= MAX_TIME_LIMIT_MS)) {
+    throw new Error(`the time limit must be above 0 and at most ${MAX_TIME_LIMIT_MS} ms`);
+  }
+  for (const { name } of options.brief) {
+    if (name !== basename(name) || name === "contract.md") {
+      throw new Error(`a file of the brief cannot be named "${name}"`);
+    }
+  }
+  const [apiName = "", apiPort = "443"] = agent.api.host.split(":");
+  const allowedHosts = options.allowedHosts ?? [];
+  if (allowedHosts.some((pattern) => hostMatches(pattern, apiName, Number(apiPort)))) {
+    throw new Error(`${agent.api.host} is the agent's API and cannot be an allowed host`);
+  }
+  const tokenFile = checkTokenFile(options.tokenFile);
+  const repo = await openRepo(options.worktree, options.branch, options.baseBranch);
+
+  mkdirSync(options.jobDir, { recursive: true, mode: 0o700 });
+  const jobDir = realpathSync(options.jobDir);
+  if (repo.hidden.some((dir) => `${jobDir}${sep}`.startsWith(`${dir}${sep}`))) {
+    throw new Error("the Job folder must be outside the repository and its worktrees");
+  }
+  mkdirSync(join(jobDir, "stages"), { recursive: true });
+  const stageDir = mkdtempSync(join(jobDir, "stages", `${Date.now()}-`));
+  const job = basename(jobDir).replace(/[^A-Za-z0-9-]/g, "-");
+  const ref = `refs/maromflow/${job}/${basename(stageDir)}`;
+  const clone = join(stageDir, "clone");
+
+  let outcome: StageOutcome;
+  try {
+    outcome = await runInClone({ options, agent, repo, tokenFile, jobDir, stageDir, clone, ref });
+  } catch (error) {
+    outcome = { ...failed("error", message(error)), stageDir };
+  }
+
+  await clearClone(outcome, clone, options.archiveLimit ?? ARCHIVE_LIMIT);
+  return outcome;
+}
+
+/**
+ * Deletes the clone. Only commits are taken from one; after a Stage that did not end well, its
+ * other files are kept in an archive first.
+ */
+async function clearClone(outcome: StageOutcome, clone: string, limit: ArchiveLimit) {
+  if (outcome.status !== "done" && existsSync(clone)) {
+    const archive = join(outcome.stageDir, "clone.tar");
+    try {
+      await archiveClone(clone, archive, limit);
+      outcome.files = archive;
+    } catch (error) {
+      outcome.filesDropped = message(error);
+    }
+  }
+  try {
+    await removeClone(clone);
+  } catch (error) {
+    outcome.notDeleted = `${clone}: ${message(error)}`;
+  }
+}
+
+interface Stage {
+  options: StageOptions;
+  agent: Agent;
+  repo: Repo;
+  tokenFile: string;
+  jobDir: string;
+  stageDir: string;
+  clone: string;
+  ref: string;
+}
+
+async function runInClone(stage: Stage): Promise<StageOutcome> {
+  const { options, agent, repo, tokenFile, jobDir, stageDir, clone, ref } = stage;
+  await makeClone(clone, repo);
+  const metadata = gitMetadata(clone);
+
+  const dir = (name: string) => {
+    const path = join(stageDir, name);
+    mkdirSync(path, { mode: 0o700 });
+    return path;
+  };
+  const [configDir, home, tmp, out, brief, controlDir] = [
+    dir("config"),
+    dir("home"),
+    dir("tmp"),
+    dir("out"),
+    dir("brief"),
+    dir("control"),
+  ];
+  const resultFile = join(out, "result.json");
+  const eventsFile = join(out, "events");
+  writeFileSync(eventsFile, "");
+  writeFileSync(join(brief, "contract.md"), CONTRACT(resultFile));
+  for (const file of options.brief) {
+    writeFileSync(join(brief, file.name), file.content, { flag: "wx" });
+  }
+
+  const started = agent.prepare({
+    cloneDir: clone,
+    configDir,
+    controlDir,
+    eventsFile,
+    model: options.model,
+    effort: options.effort,
+    message:
+      `Read the Job brief in ${brief}, starting with contract.md. ` +
+      `Branch: ${options.branch}. Stage result: ${resultFile}`,
+  });
+
+  // Short, and in /tmp: `srt` puts Unix sockets in it, and their paths have a small limit.
+  const srtTmp = mkdtempSync("/tmp/mf-");
+  const overFile = join(stageDir, "over");
+  let end: End;
+  let gone: boolean;
+  try {
+    const settings = sandboxSettings({
+      hidden: [jobDir, tokenFile, ...repo.hidden],
+      readable: [...repo.objectDirs, ...started.readPaths, srtTmp],
+      writable: [clone, configDir, home, tmp, out],
+      readOnly: [brief, controlDir],
+      hosts: [agent.api.host, ...(options.allowedHosts ?? [])],
+    });
+    settings.filesystem.denyWrite.push(
+      ...PROTECTED_GIT_PATHS.map((name) => join(clone, ".git", name)),
+    );
+    const launch: Launch = {
+      stageDir,
+      settings,
+      srtTmp,
+      cwd: clone,
+      tokenFile,
+      credentialEnv: agent.credentialEnv,
+      api: agent.api,
+      allowedHosts: options.allowedHosts ?? [],
+      env: { HOME: home, TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp, ...started.env },
+      argv: started.argv,
+      deadline: Date.now() + options.timeLimitMs,
+      overFile,
+      refusedFile: join(stageDir, "refused-requests"),
+    };
+    const launchFile = join(stageDir, "launch.json");
+    writeFileSync(launchFile, JSON.stringify(launch, null, 2));
+    end = await watchWorker(options, {
+      stageDir,
+      launchFile,
+      deadline: launch.deadline,
+      eventsFile,
+      resultFile,
+      title: `maromflow ${basename(jobDir)} ${basename(stageDir)}`,
+      tabWorktree: options.tabWorktree ?? `path:${repo.worktree}`,
+    });
+  } catch (error) {
+    end = failed("error", message(error));
+  } finally {
+    // Whatever happened: nothing of the Stage may start or stay from here on.
+    try {
+      writeFileSync(overFile, "");
+    } catch {} // The launcher's own time limit still holds.
+    gone = await killStage(stageDir);
+    rmSync(srtTmp, { recursive: true, force: true });
+  }
+  if (!gone) return { ...failed("error", "processes of the Worker did not end"), stageDir };
+
+  // The Worker is gone, so what is read from here on can no longer change.
+  let result: StageResult | undefined;
+  if (end.status === "done") {
+    const read = readStageResult(resultFile);
+    if ("problem" in read) end = failed("no-result", read.problem);
+    else result = read.result;
+  }
+
+  let tip: string | null;
+  try {
+    inspectClone(clone, metadata);
+    if (result && !onBranch(clone, repo)) {
+      end = failed("import", `the clone is not on the branch "${repo.branch}"`);
+      result = undefined;
+    }
+    tip = await takeCommits(clone, repo, join(stageDir, "quarantine"), ref);
+  } catch (error) {
+    // Nothing of a refused clone is in the main repo. A Stage that had failed keeps its reason.
+    return { ...(end.status === "done" ? failed("import", message(error)) : end), stageDir };
+  }
+  const kept = tip === null ? {} : { ref };
+  if (end.status !== "done" || !result) {
+    return { ...(end as Exclude<End, { status: "done" }>), ...kept, stageDir };
+  }
+
+  try {
+    const commits = tip === null ? [] : await advanceBranch(repo, tip);
+    if (tip !== null) await git(repo.worktree, ["update-ref", "-d", ref]);
+    return { status: "done", result, commits, stageDir };
+  } catch (error) {
+    return { ...failed("import", message(error)), ...kept, stageDir };
+  }
+}
+
+function checkTokenFile(path: string): string {
+  const file = realpathSync(resolve(path));
+  const stat = statSync(file);
+  if (!stat.isFile() || (stat.mode & 0o077) !== 0) {
+    throw new Error(`${path} must be a file that only its owner can read (chmod 600)`);
+  }
+  return file;
+}
+
+interface Watch {
+  stageDir: string;
+  launchFile: string;
+  deadline: number;
+  eventsFile: string;
+  resultFile: string;
+  title: string;
+  tabWorktree: string;
+}
+
+/** Opens the Worker's terminal, waits for the end of the Stage, and closes the terminal. */
+async function watchWorker(options: StageOptions, watch: Watch): Promise<End> {
+  const orca = orcaTerminals(options.orcaBin ?? process.env.ORCA_CLI_COMMAND ?? "orca");
+  const launcher = join(import.meta.dirname, `launch${import.meta.filename.slice(-3)}`);
+  const words = [process.execPath, launcher, watch.launchFile].map(quote).join(" ");
+  const command = `exec /usr/bin/env ${STAGE_MARKER}=${quote(watch.stageDir)} ${words}`;
+  const interrupted = () => failed("interrupted", "maromflow was told to stop");
+  if (options.signal?.aborted) return interrupted();
+  const launchDeadline = Date.now() + (options.launchTimeoutMs ?? 90_000);
+  const handle = await orca.create(watch.tabWorktree, watch.title, command).catch(async (error) => {
+    // The terminal may be open although the answer did not come.
+    await orca.closeTitled(watch.tabWorktree, watch.title).catch(() => {});
+    throw error;
+  });
+
+  let turnsSeen = 0;
+  let reminded = false;
+  try {
+    for (;;) {
+      if (options.signal?.aborted) return interrupted();
+      // Asked first, so that events written just before the end are not missed.
+      const closed = await orca.isClosed(handle);
+      let events: string[];
+      try {
+        events = (readWorkerFile(watch.eventsFile, 64 * 1024) ?? "").split("\n");
+      } catch (error) {
+        return failed("no-result", `the events file: ${message(error)}`);
+      }
+      if (events.includes("limit")) return { status: "limit-hit" };
+      const turns = events.filter((line) => line === "turn-end" || line === "turn-error").length;
+      if (turns > turnsSeen) {
+        turnsSeen = turns;
+        const read = readStageResult(watch.resultFile);
+        if ("result" in read) return { status: "done" };
+        if (reminded) return failed("no-result", read.problem);
+        reminded = true;
+        await orca.send(
+          handle,
+          `The Stage result at ${watch.resultFile} is not there or not valid: ${read.problem}. ` +
+            "Write it now, then stop.",
+        );
+      }
+      const running = events.includes("started");
+      // The launcher ends the Worker at the deadline too, and its terminal closes with it.
+      if (Date.now() >= watch.deadline) return failed("time-limit", "the Stage time limit passed");
+      if (closed) {
+        return running
+          ? failed("terminal-closed", "the terminal closed before a Stage result")
+          : failed("launch", "the terminal closed before the agent started");
+      }
+      if (!running && Date.now() > launchDeadline) {
+        return failed("launch", "the agent did not start: is a dialog waiting in the terminal?");
+      }
+      await sleep(options.pollMs ?? 1000);
+    }
+  } finally {
+    // A terminal that cannot be closed is no reason to lose the Stage: its processes are killed.
+    await orca.close(handle).catch(() => {});
+  }
+}

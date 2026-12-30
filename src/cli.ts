@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 const USAGE = `Usage: maromflow <command>
 
 Commands:
+  run-worker     Run one Worker in the sandbox (--help for its options)
   outbox-check   Check the GitHub App against a throwaway repo (--help for more)
 
 Options:
@@ -18,6 +19,10 @@ function version(): string {
 }
 
 async function main(args: string[]): Promise<number> {
+  if (args[0] === "run-worker") {
+    const { runWorkerCommand } = await import("./worker/command.ts");
+    return runWorkerCommand(args.slice(1));
+  }
   if (args[0] === "outbox-check") {
     const { outboxCheck } = await import("./outbox/check.ts");
     return outboxCheck(args.slice(1));

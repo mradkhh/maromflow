@@ -29,4 +29,22 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # What the tests with the real sandbox need. Ubuntu's AppArmor rules stop `bwrap` and `srt`
+      # from making user namespaces, so they are switched off on this throwaway runner.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat ripgrep
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          # A folder outside those the sandbox hides, for the test that needs a repository there.
+          sudo install -d -o "$USER" /opt/maromflow-test
+          # A file under /var that this user can read and not everybody.
+          sudo install -d /var/lib/maromflow-test
+          echo secret | sudo install -m 640 -g "$(id -gn)" /dev/stdin /var/lib/maromflow-test/private
       - run: pnpm check
+        env:
+          MAROMFLOW_REQUIRE_SANDBOX: "1"
+          MAROMFLOW_TEST_OUTSIDE: /opt/maromflow-test
+          MAROMFLOW_TEST_PRIVATE: /var/lib/maromflow-test/private
