@@ -6,7 +6,7 @@ Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only d
 
 ## Development
 
-Needs Node 24 or newer and pnpm.
+Needs Node 24 or newer and pnpm. Workers, and the tests with the real sandbox, also need `bubblewrap`, `socat` and `ripgrep`.
 
 ```bash
 pnpm install

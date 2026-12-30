@@ -1,0 +1,50 @@
+// A stand-in for Claude Code, scripted by the Job brief: it runs `script.sh` as its first turn and
+// `reminder.sh` when a message is typed into it, and fires the hooks of its settings file.
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+const args = process.argv.slice(2);
+const message = args.at(-1) as string;
+const brief = message.match(/Read the Job brief in (\S+),/)?.[1] as string;
+const result = message.match(/Stage result: (\S+)$/)?.[1] as string;
+const out = dirname(result);
+const settings = JSON.parse(readFileSync(args[args.indexOf("--settings") + 1] as string, "utf8"));
+const config = JSON.parse(
+  readFileSync(join(process.env.CLAUDE_CONFIG_DIR as string, ".claude.json"), "utf8"),
+);
+writeFileSync(join(out, "argv.json"), JSON.stringify(args));
+
+const fire = (event: string, input: object = {}) =>
+  spawnSync("sh", ["-c", settings.hooks[event][0].hooks[0].command], {
+    input: JSON.stringify(input),
+  });
+
+function turn(name: string) {
+  const script = join(brief, name);
+  fire("UserPromptSubmit");
+  const env = { ...process.env, BRIEF: brief, OUT: out, RESULT: result };
+  const code = existsSync(script)
+    ? spawnSync("bash", [script], { env, stdio: "inherit" }).status
+    : 0;
+  if (code === 7) process.exit(0);
+  if (code === 42) fire("StopFailure", { error: "rate_limit" });
+  else fire("Stop");
+}
+
+// Without the answers given in advance, or when the brief asks for it, a dialog waits for a human.
+const dialog =
+  !config.hasCompletedOnboarding ||
+  !config.projects?.[process.cwd()]?.hasTrustDialogAccepted ||
+  existsSync(join(brief, "dialog"));
+if (!dialog) turn("script.sh");
+
+let seen = "";
+setInterval(() => {
+  const sent = process.env.FAKE_SENT;
+  if (dialog || !sent || !existsSync(sent)) return;
+  const text = readFileSync(sent, "utf8");
+  if (text === seen) return;
+  seen = text;
+  turn("reminder.sh");
+}, 50);

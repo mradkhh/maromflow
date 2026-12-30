@@ -4,6 +4,9 @@ import { parseArgs } from "node:util";
 
 const USAGE = `Usage: maromflow <command>
 
+Commands:
+  run-worker     Run one Worker in the sandbox (--help for its options)
+
 Options:
   -h, --help     Show this help
   -v, --version  Show the version
@@ -14,7 +17,11 @@ function version(): string {
   return (JSON.parse(manifest) as { version: string }).version;
 }
 
-function main(args: string[]): number {
+async function main(args: string[]): Promise<number> {
+  if (args[0] === "run-worker") {
+    const { runWorkerCommand } = await import("./worker/command.ts");
+    return runWorkerCommand(args.slice(1));
+  }
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
@@ -42,4 +49,4 @@ function main(args: string[]): number {
   return 2;
 }
 
-process.exitCode = main(process.argv.slice(2));
+process.exitCode = await main(process.argv.slice(2));
