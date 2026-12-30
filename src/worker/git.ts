@@ -1,0 +1,53 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const run = promisify(execFile);
+
+// Every git call for a Job goes through here. The content it handles came from a Worker.
+const HARDENING = [
+  "core.hooksPath=/dev/null",
+  "core.fsmonitor=false",
+  "diff.external=",
+  "commit.gpgsign=false",
+  "submodule.recurse=false",
+  "gc.auto=0",
+  "maintenance.auto=false",
+].flatMap((setting) => ["-c", setting]);
+
+/** Variables that would point git at another repository than the one asked for. */
+const REDIRECTS = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NAMESPACE",
+];
+
+export async function git(cwd: string, args: string[], env: Record<string, string> = {}) {
+  const inherited = { ...process.env };
+  for (const name of REDIRECTS) delete inherited[name];
+  const { stdout } = await run("git", [...HARDENING, ...args], {
+    cwd,
+    env: { ...inherited, ...env },
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return stdout.trim();
+}
+
+/** Whether `ancestor` is reachable from `commit`. */
+export function isAncestor(
+  cwd: string,
+  ancestor: string,
+  commit: string,
+  env?: Record<string, string>,
+) {
+  return git(cwd, ["merge-base", "--is-ancestor", ancestor, commit], env).then(
+    () => true,
+    (error: { code?: unknown }) => {
+      if (error.code === 1) return false;
+      throw error;
+    },
+  );
+}
