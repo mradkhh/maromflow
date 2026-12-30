@@ -5,7 +5,10 @@ const run = promisify(execFile);
 
 interface Reply {
   ok: boolean;
-  result?: { terminal?: { handle?: string; connected?: boolean; exitCause?: unknown } };
+  result?: {
+    terminal?: { handle?: string; exitCause?: unknown };
+    terminals?: { handle: string; title?: string }[];
+  };
   error?: { code?: string; message?: string };
 }
 
@@ -23,6 +26,13 @@ export function orcaTerminals(bin: string) {
       },
     );
     return JSON.parse(output.stdout) as Reply;
+  }
+
+  async function close(handle: string): Promise<void> {
+    const reply = await call(["close", "--terminal", handle, "--tab"]);
+    if (!reply.ok && !GONE.includes(reply.error?.code ?? "")) {
+      await call(["close", "--terminal", handle]);
+    }
   }
 
   return {
@@ -54,10 +64,13 @@ export function orcaTerminals(bin: string) {
       await call(["send", "--terminal", handle, "--text", text, "--enter"]);
     },
 
-    async close(handle: string): Promise<void> {
-      const reply = await call(["close", "--terminal", handle, "--tab"]);
-      if (!reply.ok && !GONE.includes(reply.error?.code ?? "")) {
-        await call(["close", "--terminal", handle]);
+    close,
+
+    /** Closes the terminals with this title, for one whose handle never came. */
+    async closeTitled(worktree: string, title: string): Promise<void> {
+      const reply = await call(["list", "--worktree", worktree]);
+      for (const terminal of reply.result?.terminals ?? []) {
+        if (terminal.title === title) await close(terminal.handle);
       }
     },
   };

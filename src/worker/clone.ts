@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -5,11 +6,11 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { git, isAncestor } from "./git.ts";
 
 /**
@@ -47,6 +48,11 @@ export interface Repo {
   /** The Orca worktree that has the Job's branch checked out. */
   worktree: string;
   branch: string;
+  /**
+   * The tip of the base branch. Git reads attributes from it, so that the content of the Job's
+   * branch chooses no filter on the host.
+   */
+  base: string;
   /** The main repo's git folder. */
   commonDir: string;
   /** Folders of the main repo that the sandbox hides. */
@@ -55,12 +61,25 @@ export interface Repo {
   objectDirs: string[];
 }
 
-export async function openRepo(worktree: string, branch: string): Promise<Repo> {
+/** Checks what the caller gave. */
+export async function openRepo(
+  worktree: string,
+  branch: string,
+  baseBranch: string,
+): Promise<Repo> {
   const root = realpathSync(worktree);
   const head = await git(root, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => "");
   if (head !== `refs/heads/${branch}`) {
     throw new Error(`${worktree} does not have the branch "${branch}" checked out`);
   }
+  const base = await git(root, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `${baseBranch}^{commit}`,
+  ]).catch(() => {
+    throw new Error(`there is no base branch "${baseBranch}"`);
+  });
   const commonDir = realpathSync(
     await git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
   );
@@ -73,6 +92,7 @@ export async function openRepo(worktree: string, branch: string): Promise<Repo> 
   return {
     worktree: root,
     branch,
+    base,
     commonDir,
     hidden: [...new Set([root, commonDir, ...mainCheckout, ...worktrees])],
     objectDirs: objectDirs(join(commonDir, "objects")),
@@ -93,26 +113,23 @@ function objectDirs(first: string): string[] {
   return found;
 }
 
-/** Makes the Job's shared clone, or brings the one from an earlier Stage up to the Job's branch. */
-export async function prepareClone(jobDir: string, repo: Repo): Promise<string> {
-  const clone = join(jobDir, "clone");
-  if (existsSync(clone)) {
-    await updateClone(clone, repo);
-    return clone;
-  }
-  const partial = `${clone}.partial`;
-  rmSync(partial, { recursive: true, force: true });
-  await git(jobDir, [
+/**
+ * Makes a fresh shared clone for one Stage. The host writes in a clone only here, before a Worker
+ * has touched it.
+ */
+export async function makeClone(clone: string, repo: Repo): Promise<void> {
+  await git(dirname(clone), [
     "clone",
     "--quiet",
     "--shared",
     "--template=",
+    "--no-checkout",
     "--branch",
     repo.branch,
     repo.commonDir,
-    partial,
+    clone,
   ]);
-  const gitDir = join(partial, ".git");
+  const gitDir = join(clone, ".git");
   mkdirSync(join(gitDir, "info"), { recursive: true });
   mkdirSync(join(gitDir, "hooks"), { recursive: true });
   for (const [key, fallback] of [
@@ -120,74 +137,132 @@ export async function prepareClone(jobDir: string, repo: Repo): Promise<string> 
     ["user.email", "maromflow@localhost"],
   ] as const) {
     const value = await git(repo.worktree, ["config", "--get", key]).catch(() => fallback);
-    await git(jobDir, ["config", "--file", join(gitDir, "config"), key, value]);
+    await git(clone, ["config", key, value]);
   }
   writeFileSync(join(gitDir, "info", "exclude"), EXCLUDE);
   writeFileSync(join(gitDir, "info", "attributes"), "");
   writeFileSync(join(gitDir, "config.worktree"), "");
   writeFileSync(join(gitDir, "commondir"), ".\n");
-  renameSync(partial, clone);
-  return clone;
+  await git(clone, [`--attr-source=${repo.base}`, "checkout", "--quiet", "--force", repo.branch]);
 }
 
 /** The content of the protected git metadata, to compare before and after a Worker. */
 export function gitMetadata(clone: string): string {
-  const gitDir = join(clone, ".git");
-  for (const dir of ["", "info", "objects", "objects/info"]) {
-    if (!lstatSync(join(gitDir, dir)).isDirectory()) throw new Error(`clone: ${dir} changed`);
-  }
   const entries = PROTECTED_GIT_PATHS.map((name) => {
-    const path = join(gitDir, name);
-    const stat = lstatSync(path);
-    if (stat.isDirectory()) return [name, readdirSync(path)];
-    if (!stat.isFile()) throw new Error(`clone: .git/${name} is not a regular file`);
-    return [name, readFileSync(path, "utf8")];
+    const path = join(clone, ".git", name);
+    return [name, lstatSync(path).isDirectory() ? readdirSync(path) : readFileSync(path, "utf8")];
   });
   return JSON.stringify(entries);
 }
 
-/** Git in an existing clone, with the paths pinned: its work tree was written by a Worker. */
-async function updateClone(clone: string, repo: Repo): Promise<void> {
-  gitMetadata(clone);
-  const env = {
-    GIT_DIR: join(clone, ".git"),
-    GIT_COMMON_DIR: join(clone, ".git"),
-    GIT_WORK_TREE: clone,
-    GIT_CONFIG_NOSYSTEM: "1",
-  };
-  const local = ["-c", "protocol.allow=never", "-c", "protocol.file.allow=always"];
-  const tip = await git(repo.worktree, ["rev-parse", `refs/heads/${repo.branch}`]);
-  await git(clone, [...local, "fetch", "--quiet", "--no-tags", repo.commonDir, repo.branch], env);
-  const trusted = `--attr-source=${tip}`;
-  const head = await git(clone, ["symbolic-ref", "--quiet", "HEAD"], env).catch(() => "");
-  if (head !== `refs/heads/${repo.branch}`) {
-    await git(clone, [trusted, "checkout", "--quiet", "--force", repo.branch], env);
-  }
-  // Commits the clone has and the main repo does not (an unfinished Stage) stay.
-  if (!(await isAncestor(clone, tip, "HEAD", env))) {
-    await git(clone, [trusted, "merge", "--quiet", "--ff-only", tip], env);
+/** Refuses anything that is not a plain file or folder: a link could lead git out of the clone. */
+function assertPlain(path: string): void {
+  const stat = lstatSync(path);
+  if (stat.isDirectory()) {
+    for (const name of readdirSync(path)) assertPlain(join(path, name));
+  } else if (!stat.isFile()) {
+    throw new Error(`the clone holds something that is no plain file or folder: ${path}`);
   }
 }
 
-/** Fetches the Job's branch from the clone into the main repo and fast-forwards the worktree. */
-export async function importCommits(clone: string, repo: Repo): Promise<string[]> {
+/**
+ * Checks the clone a Worker leaves, before any host git reads it. `metadata` is what
+ * `gitMetadata` gave before the Worker.
+ */
+export function inspectClone(clone: string, metadata: string): void {
+  if (!lstatSync(clone).isDirectory() || !lstatSync(join(clone, ".git")).isDirectory()) {
+    throw new Error("the clone's git folder was replaced");
+  }
+  assertPlain(join(clone, ".git"));
+  if (gitMetadata(clone) !== metadata) throw new Error("the clone's git metadata changed");
+}
+
+/** Whether the Worker left the clone on the Job's branch. Call `inspectClone` first. */
+export function onBranch(clone: string, repo: Repo): boolean {
+  return readFileSync(join(clone, ".git", "HEAD"), "utf8") === `ref: refs/heads/${repo.branch}\n`;
+}
+
+/**
+ * Takes the Job's branch of the clone into the main repo, as `ref`. It is fetched into a
+ * quarantine repository first, so that a refused branch leaves nothing in the main repo. Returns
+ * its tip, or null when it holds nothing new. Call `inspectClone` first.
+ */
+export async function takeCommits(
+  clone: string,
+  repo: Repo,
+  quarantine: string,
+  ref: string,
+): Promise<string | null> {
+  const format = await git(repo.worktree, ["rev-parse", "--show-object-format"]);
+  await git(dirname(quarantine), [
+    "init",
+    "--quiet",
+    "--bare",
+    "--template=",
+    `--object-format=${format}`,
+    quarantine,
+  ]);
+  mkdirSync(join(quarantine, "objects", "info"), { recursive: true });
+  writeFileSync(
+    join(quarantine, "objects", "info", "alternates"),
+    `${repo.objectDirs.join("\n")}\n`,
+  );
+  const fetch = (cwd: string, from: string, refspec: string) =>
+    git(cwd, [
+      "-c",
+      "transfer.fsckObjects=true",
+      "-c",
+      "fetch.fsckObjects=true",
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--no-write-fetch-head",
+      from,
+      refspec,
+    ]);
+  try {
+    await fetch(quarantine, clone, `refs/heads/${repo.branch}:refs/heads/taken`);
+    const tip = await git(quarantine, ["rev-parse", "refs/heads/taken"]);
+    const current = await git(repo.worktree, ["rev-parse", `refs/heads/${repo.branch}`]);
+    if (await isAncestor(quarantine, tip, current)) return null;
+    await fetch(repo.worktree, quarantine, `+refs/heads/taken:${ref}`);
+    return tip;
+  } finally {
+    rmSync(quarantine, { recursive: true, force: true });
+  }
+}
+
+/** Fast-forwards the Job's branch and its worktree to `tip`. No file of the worktree is lost. */
+export async function advanceBranch(repo: Repo, tip: string): Promise<string[]> {
   const { worktree, branch } = repo;
   if ((await git(worktree, ["symbolic-ref", "--quiet", "HEAD"])) !== `refs/heads/${branch}`) {
     throw new Error(`the worktree left the branch "${branch}"`);
   }
-  await git(worktree, [
-    "-c",
-    "transfer.fsckObjects=true",
-    "fetch",
-    "--quiet",
-    "--no-tags",
-    "--no-recurse-submodules",
-    clone,
-    `refs/heads/${branch}`,
-  ]);
-  const fetched = await git(worktree, ["rev-parse", "FETCH_HEAD"]);
   const before = await git(worktree, ["rev-parse", "HEAD"]);
-  if (await isAncestor(worktree, fetched, before)) return [];
-  await git(worktree, [`--attr-source=${before}`, "merge", "--quiet", "--ff-only", fetched]);
-  return (await git(worktree, ["rev-list", "--reverse", `${before}..${fetched}`])).split("\n");
+  if (!(await isAncestor(worktree, before, tip))) {
+    throw new Error("the branch moved on, or a commit it already had was changed");
+  }
+  await git(worktree, [
+    `--attr-source=${repo.base}`,
+    "merge",
+    "--quiet",
+    "--ff-only",
+    "--no-autostash",
+    "--no-overwrite-ignore",
+    tip,
+  ]);
+  return (await git(worktree, ["rev-list", "--reverse", `${before}..${tip}`])).split("\n");
+}
+
+/**
+ * Keeps what a Worker left as one archive, for the human. As a folder it would be a repository
+ * that a Worker wrote, and git run in it would follow it.
+ */
+export async function archiveClone(clone: string, archive: string): Promise<void> {
+  const run = promisify(execFile);
+  // A Worker can take away the permissions that archiving and deleting need.
+  await run("chmod", ["-R", "u+rwX", clone]);
+  await run("tar", ["-cf", archive, "-C", dirname(clone), basename(clone)]);
+  rmSync(clone, { recursive: true, force: true });
 }

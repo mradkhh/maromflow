@@ -25,10 +25,19 @@ export interface AgentLaunch {
 
 /** What maromflow needs to know about an agent to run it as a Worker. */
 export interface Agent {
-  /** The variable that carries the login token. The sandbox masks it. */
+  /** The variable the agent reads its login token from. The Worker gets a placeholder there. */
   credentialEnv: string;
-  /** The hosts the agent talks to. Only they receive the real token. */
-  hosts: string[];
+  /**
+   * The agent's model API. The real token is put, on the host, into the `Authorization` header of
+   * these requests only; every other request to this host is refused. The token stays out of the
+   * sandbox as long as none of these paths sends that header back in its answer.
+   */
+  api: {
+    /** `host`, or `host:port` when the port is not 443. */
+    host: string;
+    /** Each as `METHOD /path`, without the query. */
+    requests: string[];
+  };
   prepare(stage: AgentStage): AgentLaunch;
 }
 
@@ -46,7 +55,10 @@ function findProgram(name: string): string {
 export function claudeAgent(options: { bin?: string; readPaths?: string[] } = {}): Agent {
   return {
     credentialEnv: "CLAUDE_CODE_OAUTH_TOKEN",
-    hosts: ["api.anthropic.com"],
+    api: {
+      host: "api.anthropic.com",
+      requests: ["POST /v1/messages", "POST /v1/messages/count_tokens"],
+    },
     prepare(stage) {
       const bin = findProgram(options.bin ?? "claude");
 

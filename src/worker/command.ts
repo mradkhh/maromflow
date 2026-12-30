@@ -9,6 +9,7 @@ Runs one Worker in the sandbox and prints how its Stage ended.
 
   --worktree <path>      Orca worktree with the Job's branch checked out
   --branch <name>        The Job's branch
+  --base <name>          The branch the Job's branch started from
   --task <file>          A file of the Job brief (repeatable)
   --model <model>        The agent's model
   --effort <level>       The agent's effort level
@@ -26,6 +27,7 @@ export async function runWorkerCommand(args: string[]): Promise<number> {
       options: {
         worktree: { type: "string" },
         branch: { type: "string" },
+        base: { type: "string" },
         task: { type: "string", multiple: true },
         model: { type: "string" },
         effort: { type: "string" },
@@ -41,7 +43,9 @@ export async function runWorkerCommand(args: string[]): Promise<number> {
       process.stdout.write(USAGE);
       return 0;
     }
-    const required = (name: "worktree" | "branch" | "model" | "token-file" | "job-dir") => {
+    const required = (
+      name: "worktree" | "branch" | "base" | "model" | "token-file" | "job-dir",
+    ) => {
       const value = values[name];
       if (!value) throw new Error(`--${name} is required`);
       return value;
@@ -52,6 +56,7 @@ export async function runWorkerCommand(args: string[]): Promise<number> {
     const options: StageOptions = {
       worktree: required("worktree"),
       branch: required("branch"),
+      baseBranch: required("base"),
       model: required("model"),
       tokenFile: required("token-file"),
       jobDir: required("job-dir"),
@@ -64,7 +69,13 @@ export async function runWorkerCommand(args: string[]): Promise<number> {
       ...(values.effort && { effort: values.effort }),
       ...(values["tab-worktree"] && { tabWorktree: values["tab-worktree"] }),
     };
-    const outcome = await runStage(options);
+    // A signal ends the Worker first. It is caught every time, so that a second one cannot cut
+    // that short.
+    const stop = new AbortController();
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      process.on(signal, () => stop.abort());
+    }
+    const outcome = await runStage({ ...options, signal: stop.signal });
     process.stdout.write(`${JSON.stringify(outcome, null, 2)}\n`);
     return outcome.status === "done" ? 0 : outcome.status === "limit-hit" ? 3 : 1;
   } catch (error) {

@@ -13,8 +13,8 @@ export const srtCli = join(
 const HIDDEN = ["/home", "/root", "/run", "/tmp", "/var/tmp", "/mnt", "/media"];
 
 /**
- * `srt` keeps this folder of the host in the sandbox whatever hides `/tmp`. So it is made
- * read-only, and what is in it at launch is hidden entry by entry: hiding the folder has no effect.
+ * Shared temporary space of the host that sandboxes use. The Worker cannot write it, and what is in
+ * it at launch is hidden from it.
  */
 const SRT_SHARED_TMP = "/tmp/claude";
 
@@ -31,19 +31,21 @@ export interface Walls {
   readable: string[];
   writable: string[];
   readOnly: string[];
+  /** Every host the Worker may reach, the agent's API among them. */
   hosts: string[];
-  credentialEnv: string;
-  credentialHosts: string[];
 }
 
-/** The `srt` settings of one Worker. */
+/** The `srt` settings of one Worker. `launch.ts` adds the check of each request. */
 export function sandboxSettings(walls: Walls) {
   return {
     network: {
-      allowedDomains: [...walls.credentialHosts, ...walls.hosts],
+      allowedDomains: walls.hosts,
       deniedDomains: [],
-      // Needed to put the real token back into a request on its way out.
+      // Every request must be one the launcher can read and judge.
       tlsTerminate: {},
+      refuseOpaqueTunnels: true,
+      requireHostMatch: true,
+      stripResponseHeaders: ["authorization"],
     },
     filesystem: {
       denyRead: [...HIDDEN, homedir(), ...sharedTmpEntries(), ...walls.hidden],
@@ -56,8 +58,12 @@ export function sandboxSettings(walls: Walls) {
       allowWrite: walls.writable,
       denyWrite: [SRT_SHARED_TMP, ...walls.readOnly],
     },
-    credentials: {
-      envVars: [{ name: walls.credentialEnv, mode: "mask", injectHosts: walls.credentialHosts }],
-    },
   };
+}
+
+/** `host` or `host:port`, where the host may start with `*.`. */
+export function hostMatches(pattern: string, host: string, port: number): boolean {
+  const [, name = "", only] = /^(.*?)(?::(\d+))?$/.exec(pattern.toLowerCase()) ?? [];
+  if (only !== undefined && Number(only) !== port) return false;
+  return name.startsWith("*.") ? host.endsWith(name.slice(1)) : host === name;
 }
