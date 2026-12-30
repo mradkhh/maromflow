@@ -1,0 +1,336 @@
+/**
+ * The Outbox: the only path by which a Job writes outside the machine, and the only holder of the
+ * GitHub App key and tokens. It runs on the host, never inside a Worker's sandbox.
+ */
+import { OutboxRefusal } from "./errors.ts";
+import { git } from "./git.ts";
+import { createGitHubClient, GitHubError, readPrivateKey } from "./github.ts";
+import { formatMarker, isMarkerWord, type Marker, readMarker } from "./marker.ts";
+import { type Pushed, pushBranch } from "./push.ts";
+
+export { OutboxRefusal, type RefusalReason } from "./errors.ts";
+export { GitHubError } from "./github.ts";
+export type { Pushed } from "./push.ts";
+
+export type OutboxSettings = {
+  appId: string;
+  installationId: string;
+  /** The App's private key file. Refused unless only its owner can read it. */
+  keyFile: string;
+  /** The target repo as `owner/name`. */
+  repository: string;
+  /** The owner's GitHub login, from the Policy. */
+  owner: string;
+  apiUrl?: string;
+  gitUrl?: string;
+};
+
+export type JobSettings = {
+  id: string;
+  /** The Job's issue number. */
+  issue: number;
+  /** The Job's branch, present in the main repo. */
+  branch: string;
+  base: string;
+  /** The main repo. Never the Job's clone. */
+  repoDir: string;
+};
+
+/** Which attempt of which Stage is writing; unique per Job for each distinct thing to be sent. */
+export type Attempt = { stage: string; attempt: number };
+
+/**
+ * What a Gate approved. It names the exact write, so it cannot be spent on another target or text.
+ */
+export type GateAnswer =
+  { send: "comment"; issue: number; text: string } | { send: "resolve-thread"; thread: string };
+
+export type Sent = { sent: boolean; url: string };
+export type PullRequest = Sent & { number: number; state: "open" | "closed" };
+export type ReviewThread = {
+  id: string;
+  path: string;
+  resolved: boolean;
+  author: string | undefined;
+  /** Started by the owner: may be resolved without a Gate. */
+  owners: boolean;
+};
+
+export type JobOutbox = ReturnType<Outbox["job"]>;
+export type Outbox = ReturnType<typeof createOutbox>;
+
+type ApiPull = {
+  number: number;
+  node_id: string;
+  html_url: string;
+  state: "open" | "closed";
+  draft: boolean;
+  body: string | null;
+  user: { login: string } | null;
+};
+type ApiComment = { html_url: string; body?: string; user: { login: string } | null };
+
+const THREADS = `query Threads($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id isResolved path comments(first: 1) { nodes { author { __typename login } } } }
+      }
+    }
+  }
+}`;
+const MARK_READY = `mutation MarkReady($id: ID!) {
+  markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } }
+}`;
+const RESOLVE = `mutation Resolve($id: ID!) {
+  resolveReviewThread(input: { threadId: $id }) { thread { isResolved } }
+}`;
+
+type ThreadPage = {
+  repository: {
+    pullRequest: {
+      reviewThreads: {
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+        nodes: {
+          id: string;
+          isResolved: boolean;
+          path: string;
+          comments: { nodes: { author: { __typename: string; login: string } | null }[] };
+        }[];
+      };
+    };
+  };
+};
+
+/** The token travels to these hosts, so plain HTTP is for this machine only (tests). */
+function checkedUrl(url: string): string {
+  const parsed = new URL(url);
+  const local = ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname);
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && local)) {
+    throw new Error(`${url} must use https`);
+  }
+  if (parsed.username || parsed.password) throw new Error("a GitHub URL must hold no login");
+  return url.replace(/\/+$/, "");
+}
+
+export function createOutbox(settings: OutboxSettings) {
+  const [repoOwner, name, ...rest] = settings.repository.split("/");
+  const part = /^[A-Za-z0-9_.-]+$/;
+  if (!repoOwner || !name || rest.length || !part.test(repoOwner) || !part.test(name)) {
+    throw new Error(`repository must be owner/name, not "${settings.repository}"`);
+  }
+  const gitUrl = checkedUrl(settings.gitUrl ?? "https://github.com");
+  const url = `${gitUrl}/${repoOwner}/${name}.git`;
+  const github = createGitHubClient(
+    checkedUrl(settings.apiUrl ?? "https://api.github.com"),
+    {
+      appId: settings.appId,
+      installationId: settings.installationId,
+      key: readPrivateKey(settings.keyFile),
+    },
+    { owner: repoOwner, name },
+  );
+  const { repoPath } = github;
+  const owner = settings.owner.toLowerCase();
+
+  async function remoteHead(branch: string): Promise<string | undefined> {
+    const ref = branch.split("/").map(encodeURIComponent).join("/");
+    try {
+      const found = await github.request<{ object: { sha: string } }>(
+        "GET",
+        `${repoPath}/git/ref/heads/${ref}`,
+      );
+      return found.object.sha;
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 404) return undefined;
+      throw error;
+    }
+  }
+
+  /** A comment counts as sent only if this App wrote it: anyone can paste a marker. */
+  async function postOnce(issue: number, marker: Marker, text: string): Promise<Sent> {
+    const mark = formatMarker(marker);
+    const bot = await github.botLogin();
+    const path = `${repoPath}/issues/${issue}/comments`;
+    const comments = await github.list<ApiComment>(`${path}?per_page=100`);
+    const sent = comments.find((comment) => {
+      const found = comment.user?.login === bot ? readMarker(comment.body) : undefined;
+      return found !== undefined && formatMarker(found) === mark;
+    });
+    if (sent) return { sent: false, url: sent.html_url };
+    const made = await github.request<ApiComment>("POST", path, { body: `${text}\n\n${mark}` });
+    return { sent: true, url: made.html_url };
+  }
+
+  function job(settingsOfJob: JobSettings) {
+    const { id, issue, branch, base, repoDir } = settingsOfJob;
+    if (!isMarkerWord(id)) throw new Error(`"${id}" cannot be a Job id`);
+
+    async function checkBranches(): Promise<void> {
+      for (const ref of [branch, base]) {
+        const valid = await git(["check-ref-format", `refs/heads/${ref}`]);
+        if (valid.code !== 0 || ref.startsWith("-") || ref.startsWith("refs/")) {
+          throw new Error(`"${ref}" is not a branch name`);
+        }
+      }
+      const repo = await github.request<{ default_branch: string }>("GET", repoPath);
+      if (branch === base || branch === repo.default_branch) {
+        throw new OutboxRefusal("base-branch", `the Outbox never writes to ${branch}`);
+      }
+    }
+
+    /** The pull requests from the Job's branch into its base. */
+    function pulls(): Promise<ApiPull[]> {
+      const query = new URLSearchParams({
+        state: "all",
+        head: `${repoOwner}:${branch}`,
+        base,
+        per_page: "100",
+      });
+      return github.list<ApiPull>(`${repoPath}/pulls?${query}`);
+    }
+
+    async function jobPull(all: ApiPull[]): Promise<ApiPull | undefined> {
+      const bot = await github.botLogin();
+      const mine = all.filter((pull) => {
+        const marker = pull.user?.login === bot ? readMarker(pull.body) : undefined;
+        return marker?.kind === "pr" && marker.job === id;
+      });
+      return mine.find((pull) => pull.state === "open") ?? mine[0];
+    }
+
+    async function openPull(): Promise<ApiPull> {
+      const pull = await jobPull(await pulls());
+      if (pull?.state !== "open") {
+        throw new OutboxRefusal("no-pull-request", `Job ${id} has no open pull request`);
+      }
+      return pull;
+    }
+
+    async function threadsOf(pull: ApiPull): Promise<ReviewThread[]> {
+      const threads: ReviewThread[] = [];
+      let after: string | null = null;
+      do {
+        const page: ThreadPage = await github.graphql<ThreadPage>(THREADS, {
+          owner: repoOwner,
+          name,
+          number: pull.number,
+          after,
+        });
+        const { nodes, pageInfo } = page.repository.pullRequest.reviewThreads;
+        for (const node of nodes) {
+          const author = node.comments.nodes[0]?.author;
+          threads.push({
+            id: node.id,
+            path: node.path,
+            resolved: node.isResolved,
+            author: author?.login,
+            owners: author?.__typename === "User" && author.login.toLowerCase() === owner,
+          });
+        }
+        after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+      } while (after !== null);
+      return threads;
+    }
+
+    return {
+      async push(): Promise<Pushed> {
+        await checkBranches();
+        return pushBranch({
+          repoDir,
+          url,
+          branch,
+          base,
+          token: github.token,
+          remoteHead,
+        });
+      },
+
+      /** One Job has one pull request: an existing one of this Job is returned as it is. */
+      async openDraftPullRequest(
+        request: Attempt & { title: string; body: string },
+      ): Promise<PullRequest> {
+        const { stage, attempt, title, body } = request;
+        const mark = formatMarker({ kind: "pr", job: id, stage, attempt });
+        await checkBranches();
+        const all = await pulls();
+        const existing = await jobPull(all);
+        const answer = (pull: ApiPull, sent: boolean): PullRequest => ({
+          sent,
+          number: pull.number,
+          url: pull.html_url,
+          state: pull.state,
+        });
+        if (existing) return answer(existing, false);
+        const foreign = all.find((pull) => pull.state === "open");
+        if (foreign) {
+          throw new OutboxRefusal(
+            "foreign-pull-request",
+            `${foreign.html_url} is already open from ${branch} and is not this Job's`,
+          );
+        }
+        const made = await github.request<ApiPull>("POST", `${repoPath}/pulls`, {
+          title,
+          head: branch,
+          base,
+          body: `${body}\n\n${mark}`,
+          draft: true,
+        });
+        return answer(made, true);
+      },
+
+      stageReport(report: Attempt & { text: string }): Promise<Sent> {
+        const { stage, attempt, text } = report;
+        return postOnce(issue, { kind: "report", job: id, stage, attempt }, text);
+      },
+
+      /** Any comment that is not a Stage report on the Job's issue needs a Gate's answer. */
+      async comment(
+        request: Attempt & { issue: number; text: string },
+        answer?: GateAnswer,
+      ): Promise<Sent> {
+        const { stage, attempt, text } = request;
+        if (answer?.send !== "comment" || answer.issue !== request.issue || answer.text !== text) {
+          throw new OutboxRefusal(
+            "needs-gate",
+            `a comment on #${request.issue} needs a Gate that approved this text for it`,
+          );
+        }
+        return postOnce(request.issue, { kind: "comment", job: id, stage, attempt }, text);
+      },
+
+      async markReady(): Promise<Sent> {
+        const pull = await openPull();
+        if (!pull.draft) return { sent: false, url: pull.html_url };
+        await github.graphql(MARK_READY, { id: pull.node_id });
+        return { sent: true, url: pull.html_url };
+      },
+
+      async reviewThreads(): Promise<ReviewThread[]> {
+        return threadsOf(await openPull());
+      },
+
+      /** The owner's threads need no Gate. Only threads of the Job's pull request are in reach. */
+      async resolveThread(thread: string, answer?: GateAnswer): Promise<Sent> {
+        const pull = await openPull();
+        const found = (await threadsOf(pull)).find((candidate) => candidate.id === thread);
+        if (!found) {
+          throw new OutboxRefusal("unknown-thread", `${pull.html_url} has no thread ${thread}`);
+        }
+        if (found.resolved) return { sent: false, url: pull.html_url };
+        const approved = answer?.send === "resolve-thread" && answer.thread === thread;
+        if (!found.owners && !approved) {
+          throw new OutboxRefusal(
+            "needs-gate",
+            `thread ${thread} was started by ${found.author ?? "a deleted user"}, not the owner`,
+          );
+        }
+        await github.graphql(RESOLVE, { id: thread });
+        return { sent: true, url: pull.html_url };
+      },
+    };
+  }
+
+  return { job };
+}
