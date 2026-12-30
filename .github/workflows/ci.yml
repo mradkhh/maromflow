@@ -29,4 +29,12 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # What the tests with the real sandbox need. Ubuntu lets no program make a user namespace
+      # without this setting.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat ripgrep
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: pnpm check
+        env:
+          MAROMFLOW_REQUIRE_SANDBOX: "1"
