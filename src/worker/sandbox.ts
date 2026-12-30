@@ -9,8 +9,13 @@ export const srtCli = join(
   "cli.js",
 );
 
-/** Folders with a user's files or with sockets of running programs. */
-const HIDDEN = ["/home", "/root", "/run", "/tmp", "/var/tmp", "/mnt", "/media"];
+/**
+ * Hidden as a whole: the homes; `/run` and `/tmp`, with sockets and files of running programs;
+ * `/var`, with logs, dumps and the state of the host's services, some of it readable through the
+ * user's groups; and the places where data is kept outside home. Nothing under them is opened
+ * again but what `sandboxSettings` is given: an agent needs nothing from `/var`.
+ */
+const HIDDEN = ["/home", "/root", "/run", "/tmp", "/var", "/mnt", "/media", "/srv"];
 
 /**
  * Shared temporary space of the host that sandboxes use. The Worker cannot write it, and what is in

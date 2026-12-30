@@ -1,7 +1,15 @@
 // What a Worker leaves behind must not reach the host, or the next Worker, except as commits of
 // the Job's branch. The fake agent runs without the sandbox here, so it can leave anything.
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
@@ -254,4 +262,102 @@ describe.concurrent("errors and leftovers", { timeout: 30_000 }, () => {
     },
     30_000,
   );
+});
+
+describe("what a Stage leaves on the disk", { timeout: 30_000 }, () => {
+  const archived = (file: string) => execFileSync("tar", ["-tf", file], { encoding: "utf8" });
+
+  test("the files of a failed Stage are kept without any git folder", async () => {
+    const f = setup();
+    const outcome = await stage(
+      f,
+      `${commit("kept")} && git init -q sub && echo x > sub/file; exit 7`,
+    );
+    const { files } = outcome as { files?: string };
+    const names = archived(files as string).split("\n");
+    expect(names).toContain("clone/kept");
+    expect(names).toContain("clone/sub/file");
+    expect(names.filter((name) => name.split("/").includes(".git"))).toEqual([]);
+    expect(existsSync(join(outcome.stageDir, "clone"))).toBe(false);
+  });
+
+  test("a large sparse file does not make the archive large", async () => {
+    const f = setup();
+    const outcome = await stage(f, "truncate -s 1G big; exit 7", {
+      archiveLimit: { bytes: 1024 * 1024, timeoutMs: 60_000 },
+    });
+    const { files } = outcome as { files?: string };
+    expect(statSync(files as string).size).toBeLessThan(1024 * 1024);
+  });
+
+  test.each([
+    ["is too large", { bytes: 64 * 1024, timeoutMs: 60_000 }],
+    ["takes too long", { bytes: 1024 ** 3, timeoutMs: 1 }],
+  ])("nothing is kept of files whose archive %s, and the outcome says so", async (_, limit) => {
+    const f = setup();
+    const outcome = await stage(f, "head -c 3000000 /dev/urandom > big; exit 7", {
+      archiveLimit: limit,
+    });
+    expect(outcome).toMatchObject({ status: "failed", filesDropped: expect.any(String) });
+    expect(outcome).not.toHaveProperty("files");
+    expect(readdirSync(outcome.stageDir).filter((n) => n.startsWith("clone"))).toEqual([]);
+  });
+
+  test.each(["done", "exit 7"])("a folder without permissions does not stay (%s)", async (end) => {
+    const f = setup();
+    const outcome = await stage(
+      f,
+      `${WORK}\nmkdir -p locked/inner && chmod 000 locked; ${end === "done" ? "true" : end}`,
+    );
+    expect(existsSync(join(outcome.stageDir, "clone"))).toBe(false);
+    expect(outcome).not.toHaveProperty("notDeleted");
+  });
+
+  test("a clone that cannot be deleted is reported", async () => {
+    const f = setup();
+    const outcome = await stage(f, `${WORK}\nchmod 500 "$OUT/.."`);
+    chmodSync(outcome.stageDir, 0o700);
+    expect(outcome).toMatchObject({ notDeleted: expect.stringContaining("clone") });
+  });
+});
+
+// These set variables of this process, which git inherits, so they run on their own.
+describe("the user's own git settings", { timeout: 30_000 }, () => {
+  async function withEnv(env: Record<string, string>, run: () => Promise<void>) {
+    Object.assign(process.env, env);
+    try {
+      await run();
+    } finally {
+      for (const name of Object.keys(env)) delete process.env[name];
+    }
+  }
+
+  test("a default ref format other than files", async () => {
+    const f = setup();
+    await withEnv({ GIT_DEFAULT_REF_FORMAT: "reftable" }, async () => {
+      expect(await stage(f, WORK)).toMatchObject({ status: "done" });
+    });
+  });
+
+  test("the first checkout takes attributes from the base branch too", async () => {
+    const f = setup();
+    const ran = join(f.root, "filter-ran");
+    const settings = join(f.root, "gitconfig");
+    writeFileSync(settings, `[filter "mark"]\n\tsmudge = tee -a '${ran}'\n`);
+    writeFileSync(join(f.worktree, ".gitattributes"), "*.dat filter=mark\n");
+    writeFileSync(join(f.worktree, "a.dat"), "data\n");
+    git(f.worktree, "add", "-A");
+    git(f.worktree, "commit", "-qm", "attributes on the Job's branch");
+    await withEnv({ GIT_CONFIG_GLOBAL: settings }, async () => {
+      expect(await stage(f, WORK)).toMatchObject({ status: "done" });
+    });
+    expect(existsSync(ran)).toBe(false);
+  });
+});
+
+describe("wrong input", () => {
+  test.each([2 ** 31, Number.NaN, 0, -1])("refuses a time limit of %s ms", async (timeLimitMs) => {
+    const f = setup();
+    await expect(stage(f, WORK, { timeLimitMs })).rejects.toThrow("time limit");
+  });
 });

@@ -2,8 +2,6 @@
 // "succeeds" inside proves nothing, so every wall is checked on the host.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
-  accessSync,
-  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -51,21 +49,16 @@ if (why && process.env.MAROMFLOW_REQUIRE_SANDBOX) {
 if (why) process.stderr.write(`\nSKIPPED: the tests with the real sandbox cannot run: ${why}\n`);
 
 /**
- * A folder outside those the sandbox hides as a whole, that the tests may write to. The mail spool
- * is open to every user on many systems; CI names a folder of its own.
+ * A writable folder outside those the sandbox hides as a whole. CI makes one; without it the test
+ * that needs it is skipped.
  */
-const outside = [process.env.MAROMFLOW_TEST_OUTSIDE, "/var/spool/mail"].find((dir) => {
-  try {
-    accessSync(dir ?? "", constants.W_OK);
-    return true;
-  } catch {
-    return false;
-  }
-});
+const outside = process.env.MAROMFLOW_TEST_OUTSIDE;
 if (!outside && process.env.MAROMFLOW_REQUIRE_SANDBOX) {
   throw new Error("MAROMFLOW_TEST_OUTSIDE must name a writable folder");
 }
-if (!outside) process.stderr.write("\nSKIPPED: no writable folder outside home and /tmp\n");
+if (!outside) {
+  process.stderr.write("\nSKIPPED: MAROMFLOW_TEST_OUTSIDE names no folder outside those hidden\n");
+}
 
 const made: ReturnType<typeof fixture>[] = [];
 const cleanup: (() => void)[] = [];
@@ -139,11 +132,10 @@ describe.skipIf(why)("a Worker in the real sandbox", () => {
       writeFileSync(path, "secret\n");
     }
     // Temporary space that sandboxes of the host share.
-    const hadShared = existsSync("/tmp/claude");
     mkdirSync("/tmp/claude", { recursive: true });
     const shared = mkdtempSync("/tmp/claude/mf-test-");
     writeFileSync(join(shared, "file"), "secret\n");
-    cleanup.push(() => rmSync(hadShared ? shared : "/tmp/claude", { recursive: true }));
+    cleanup.push(() => rmSync(shared, { recursive: true }));
 
     // Stand-ins for the Orca socket: one hidden, one in a folder the Worker can read.
     mkdirSync(join(f.root, "seen"));
@@ -280,6 +272,55 @@ describe.skipIf(why)("a Worker in the real sandbox", () => {
     expect(readFileSync(join(outcome.stageDir, "out", "report"), "utf8")).toBe("kept=all\n");
   }, 60_000);
 
+  test("cannot read the host's /var or the data folders outside home", async () => {
+    const f = setup();
+    // Files that this user can read and not everybody: a stand-in, and some of the host's own.
+    const standIns = mkdtempSync("/var/tmp/mf-test-");
+    cleanup.push(() => rmSync(standIns, { recursive: true }));
+    writeFileSync(join(standIns, "private"), "secret\n", { mode: 0o640 });
+    const hosts = spawnSync("find", ["/var", "-type", "f", "-readable", "!", "-perm", "-o+r"], {
+      encoding: "utf8",
+    }).stdout.split("\n");
+    const files = [
+      join(standIns, "private"),
+      process.env.MAROMFLOW_TEST_PRIVATE,
+      ...hosts.filter((path) => path && !/[\s'"$]/.test(path)).slice(0, 20),
+    ].filter((path) => path !== undefined);
+    const probe = `
+      for path in ${files.map((path) => `'${path}'`).join(" ")}; do
+        head -c1 "$path" >/dev/null 2>&1 && echo "read $path"
+      done > "$OUT/report"
+      for dir in /var/log /var/lib /var/spool /var/cache; do [ -e "$dir" ] && echo "seen $dir"; done >> "$OUT/report"
+      for dir in /root /mnt /media /srv; do [ -n "$(ls -A "$dir" 2>/dev/null)" ] && echo "listed $dir"; done >> "$OUT/report"
+      ${WORK}`;
+    const outcome = await runStage(f.stage({ "script.sh": probe }));
+
+    expect(outcome).toMatchObject({ status: "done" });
+    expect(readFileSync(join(outcome.stageDir, "out", "report"), "utf8")).toBe("");
+  }, 60_000);
+
+  test("does not start once its Stage is over", async () => {
+    const f = setup();
+    const outcome = await runStage(f.stage({ "script.sh": WORK }));
+    expect(outcome).toMatchObject({ status: "done" });
+    const launchFile = join(outcome.stageDir, "launch.json");
+    const launch = JSON.parse(readFileSync(launchFile, "utf8"));
+    // The folders it needs are made again, so that only the end of the Stage holds it back.
+    mkdirSync(launch.cwd);
+    mkdirSync(launch.srtTmp);
+    cleanup.push(() => rmSync(launch.srtTmp, { recursive: true, force: true }));
+    const started = join(outcome.stageDir, "out", "argv.json");
+    rmSync(started);
+    const launcher = join(import.meta.dirname, "../../src/worker/launch.ts");
+    spawnSync(process.execPath, [launcher, launchFile], {
+      timeout: 4000,
+      env: { ...process.env, MAROMFLOW_STAGE: outcome.stageDir },
+    });
+    for (const pid of processesWith(f.root)) process.kill(pid, "SIGKILL");
+
+    expect(existsSync(started)).toBe(false);
+  }, 60_000);
+
   // The sandbox hides the folders of the home folder and of /tmp as a whole. A repository that is
   // somewhere else is hidden only because maromflow names it.
   test.skipIf(!outside)(
@@ -299,13 +340,15 @@ describe.skipIf(why)("a Worker in the real sandbox", () => {
         join(jobDir, "earlier-stage"),
         f.tokenFile,
       ];
+      // A file of the same folder that nothing hides: the Worker must be able to read it.
+      const unhidden = f.orcaBin;
       const probe = `
-      for path in ${paths.join(" ")}; do [ -n "$(cat "$path" 2>/dev/null)" ] && echo "$path"; done > "$OUT/read"
+      for path in ${[...paths, unhidden].join(" ")}; do [ -n "$(cat "$path" 2>/dev/null)" ] && echo "$path"; done > "$OUT/read"
       ${WORK}`;
       const outcome = await runStage(f.stage({ "script.sh": probe }));
 
       expect(outcome).toMatchObject({ status: "done" });
-      expect(readFileSync(join(outcome.stageDir, "out", "read"), "utf8")).toBe("");
+      expect(readFileSync(join(outcome.stageDir, "out", "read"), "utf8")).toBe(`${unhidden}\n`);
     },
     60_000,
   );
@@ -377,6 +420,7 @@ describe.skipIf(why)("the login token of a Worker in the real sandbox", () => {
 
     // Echoes everything but the Authorization header, and notes that one for the test.
     const received: { line: string; authorization: string | undefined }[] = [];
+    const logins: string[] = [];
     const server = tlsServer(
       { key: readFileSync(key), cert: readFileSync(cert) },
       (request, response) => {
@@ -386,6 +430,9 @@ describe.skipIf(why)("the login token of a Worker in the real sandbox", () => {
         });
         request.on("end", () => {
           const { authorization, ...headers } = request.headers;
+          logins.push(
+            ...["x-api-key", "cookie", "proxy-authorization"].filter((n) => n in headers),
+          );
           received.push({
             line: `${request.method} ${request.url}`,
             authorization,
@@ -427,6 +474,7 @@ describe.skipIf(why)("the login token of a Worker in the real sandbox", () => {
     expect(filesWith(outcome.stageDir, f.token)).toEqual([]);
     expect(out("placeholder")).toContain("placeholder");
     expect(out("environ")).not.toContain(f.token);
+    expect(logins).toEqual([]);
     // Only the two listed requests arrived, with maromflow's Authorization in place of any other.
     expect(received).toEqual([
       {

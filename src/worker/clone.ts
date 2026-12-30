@@ -124,6 +124,8 @@ export async function makeClone(clone: string, repo: Repo): Promise<void> {
     "--shared",
     "--template=",
     "--no-checkout",
+    // A Stage reads `HEAD` as a file, whatever format the user's git makes by default.
+    "--ref-format=files",
     "--branch",
     repo.branch,
     repo.commonDir,
@@ -200,6 +202,7 @@ export async function takeCommits(
     "--bare",
     "--template=",
     `--object-format=${format}`,
+    "--ref-format=files",
     quarantine,
   ]);
   mkdirSync(join(quarantine, "objects", "info"), { recursive: true });
@@ -255,14 +258,45 @@ export async function advanceBranch(repo: Repo, tip: string): Promise<string[]> 
   return (await git(worktree, ["rev-list", "--reverse", `${before}..${tip}`])).split("\n");
 }
 
+/** How large the archive of a clone may be, and how long making it may take. */
+export interface ArchiveLimit {
+  bytes: number;
+  timeoutMs: number;
+}
+
+const run = promisify(execFile);
+
+/** A Worker can take away the permissions that reading and deleting need. */
+const unlock = (path: string) => run("chmod", ["-R", "u+rwX", path]);
+
 /**
- * Keeps what a Worker left as one archive, for the human. As a folder it would be a repository
- * that a Worker wrote, and git run in it would follow it.
+ * Keeps the files a Worker left as one archive, for the human, without any git folder: git run in a
+ * copy would trust what a Worker wrote. Throws, and leaves no archive, when a limit is passed.
  */
-export async function archiveClone(clone: string, archive: string): Promise<void> {
-  const run = promisify(execFile);
-  // A Worker can take away the permissions that archiving and deleting need.
-  await run("chmod", ["-R", "u+rwX", clone]);
-  await run("tar", ["-cf", archive, "-C", dirname(clone), basename(clone)]);
+export async function archiveClone(
+  clone: string,
+  archive: string,
+  limit: ArchiveLimit,
+): Promise<void> {
+  await unlock(clone);
+  const tar = ["--sparse", "--exclude=.git", "-cf", archive, "-C", dirname(clone), basename(clone)];
+  // The shell's limit on the size of a file it writes is in blocks of 1024 bytes.
+  const script = 'ulimit -f "$1" && shift && exec tar "$@"';
+  try {
+    await run("bash", ["-c", script, "bash", `${Math.ceil(limit.bytes / 1024)}`, ...tar], {
+      timeout: limit.timeoutMs,
+      killSignal: "SIGKILL",
+    });
+  } catch {
+    rmSync(archive, { force: true });
+    throw new Error(
+      `the files were over ${limit.bytes} bytes, took over ${limit.timeoutMs} ms, or could not be read`,
+    );
+  }
+}
+
+export async function removeClone(clone: string): Promise<void> {
+  if (!existsSync(clone)) return;
+  await unlock(clone);
   rmSync(clone, { recursive: true, force: true });
 }

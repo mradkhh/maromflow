@@ -11,6 +11,7 @@ import { basename, join, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { type Agent, claudeAgent } from "./agent.ts";
 import {
+  type ArchiveLimit,
   advanceBranch,
   archiveClone,
   gitMetadata,
@@ -20,6 +21,7 @@ import {
   openRepo,
   PROTECTED_GIT_PATHS,
   type Repo,
+  removeClone,
   takeCommits,
 } from "./clone.ts";
 import { git } from "./git.ts";
@@ -56,7 +58,14 @@ export interface StageOptions {
   pollMs?: number;
   /** Ends the Worker and fails the Stage. */
   signal?: AbortSignal;
+  /** For the files kept of a Stage that did not end well. Default: 512 MiB in 5 minutes. */
+  archiveLimit?: ArchiveLimit;
 }
+
+const ARCHIVE_LIMIT: ArchiveLimit = { bytes: 512 * 1024 * 1024, timeoutMs: 5 * 60_000 };
+
+/** The longest time a timer can hold. */
+const MAX_TIME_LIMIT_MS = 2 ** 31 - 1;
 
 export type FailureReason =
   | "launch"
@@ -76,6 +85,12 @@ export type StageOutcome = {
    * them. The Job's branch and worktree are as before.
    */
   ref?: string;
+  /** The archive of the files of a Stage that did not end as done, without any git folder. */
+  files?: string;
+  /** Why no file was kept of such a Stage. */
+  filesDropped?: string;
+  /** Why the clone is still in `stageDir`. A human should delete it. */
+  notDeleted?: string;
 } & (
   | { status: "done"; result: StageResult; commits: string[] }
   | { status: "failed"; reason: FailureReason; detail: string }
@@ -110,6 +125,9 @@ const CONTRACT = (result: string) => `# Stage contract
 export async function runStage(options: StageOptions): Promise<StageOutcome> {
   const agent = options.agent ?? claudeAgent();
   if (!options.model) throw new Error("a model is required");
+  if (!(options.timeLimitMs > 0 && options.timeLimitMs <= MAX_TIME_LIMIT_MS)) {
+    throw new Error(`the time limit must be above 0 and at most ${MAX_TIME_LIMIT_MS} ms`);
+  }
   for (const { name } of options.brief) {
     if (name !== basename(name) || name === "contract.md") {
       throw new Error(`a file of the brief cannot be named "${name}"`);
@@ -141,12 +159,29 @@ export async function runStage(options: StageOptions): Promise<StageOutcome> {
     outcome = { ...failed("error", message(error)), stageDir };
   }
 
-  // Only commits are taken from a clone. After a Stage that did not end well, the rest is kept.
-  try {
-    if (outcome.status === "done") rmSync(clone, { recursive: true, force: true });
-    else if (existsSync(clone)) await archiveClone(clone, join(stageDir, "clone.tar"));
-  } catch {}
+  await clearClone(outcome, clone, options.archiveLimit ?? ARCHIVE_LIMIT);
   return outcome;
+}
+
+/**
+ * Deletes the clone. Only commits are taken from one; after a Stage that did not end well, its
+ * other files are kept in an archive first.
+ */
+async function clearClone(outcome: StageOutcome, clone: string, limit: ArchiveLimit) {
+  if (outcome.status !== "done" && existsSync(clone)) {
+    const archive = join(outcome.stageDir, "clone.tar");
+    try {
+      await archiveClone(clone, archive, limit);
+      outcome.files = archive;
+    } catch (error) {
+      outcome.filesDropped = message(error);
+    }
+  }
+  try {
+    await removeClone(clone);
+  } catch (error) {
+    outcome.notDeleted = `${clone}: ${message(error)}`;
+  }
 }
 
 interface Stage {
@@ -244,7 +279,9 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
     end = failed("error", message(error));
   } finally {
     // Whatever happened: nothing of the Stage may start or stay from here on.
-    writeFileSync(overFile, "");
+    try {
+      writeFileSync(overFile, "");
+    } catch {} // The launcher's own time limit still holds.
     gone = await killStage(stageDir);
     rmSync(srtTmp, { recursive: true, force: true });
   }

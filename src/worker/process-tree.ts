@@ -15,22 +15,39 @@ function read(path: string): string {
   }
 }
 
-/** The parent of a live process. A dead one that waits to be collected is not live. */
-function parentOf(pid: number): number | undefined {
+/**
+ * The parent of a live process, and when it started, which tells it from a later one with the same
+ * number. A dead process that waits to be collected is not live.
+ */
+function statOf(pid: number): { parent: number; start: string } | undefined {
   const stat = read(`/proc/${pid}/stat`);
-  // The command name is in brackets and may hold spaces. State and parent follow it.
-  const [state, parent] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-  return !parent || state === "Z" || state === "X" ? undefined : Number(parent);
+  // The command name is in brackets and may hold spaces. The state, third field of all, follows it.
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  const [state, parent] = fields;
+  const start = fields[19];
+  if (!parent || !start || state === "Z" || state === "X") return undefined;
+  return { parent: Number(parent), start };
+}
+
+export const startTime = (pid: number): string | undefined => statOf(pid)?.start;
+
+/** Kills the process that has this number and this start time. False if it is gone. */
+export function killProcess(pid: number, start: string): boolean {
+  if (startTime(pid) !== start) return false;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {}
+  return true;
 }
 
 /** The live processes of a Stage: the marked ones and everything started by them. */
-function stageProcesses(stageDir: string): number[] {
+function stageProcesses(stageDir: string): { pid: number; start: string }[] {
   const marker = `${STAGE_MARKER}=${stageDir}`;
   const processes = readdirSync("/proc")
     .filter((name) => /^\d+$/.test(name))
     .flatMap((name) => {
-      const parent = parentOf(Number(name));
-      return parent === undefined ? [] : [{ pid: Number(name), parent }];
+      const stat = statOf(Number(name));
+      return stat ? [{ pid: Number(name), ...stat }] : [];
     });
   const found = new Set(
     processes
@@ -47,20 +64,16 @@ function stageProcesses(stageDir: string): number[] {
     }
   }
   found.delete(process.pid);
-  return [...found];
+  return processes.filter(({ pid }) => found.has(pid));
 }
 
 /** Kills every process of a Stage. Resolves to true once none of them is left. */
 export async function killStage(stageDir: string): Promise<boolean> {
-  const seen = new Set<number>();
+  const seen = new Map<number, string>();
   for (const deadline = Date.now() + 15_000; ; ) {
-    for (const pid of stageProcesses(stageDir)) seen.add(pid);
-    for (const pid of seen) {
-      if (parentOf(pid) === undefined) seen.delete(pid);
-      else
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {}
+    for (const { pid, start } of stageProcesses(stageDir)) seen.set(pid, start);
+    for (const [pid, start] of seen) {
+      if (!killProcess(pid, start)) seen.delete(pid);
     }
     if (seen.size === 0) return true;
     if (Date.now() > deadline) return false;
