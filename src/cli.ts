@@ -4,6 +4,9 @@ import { parseArgs } from "node:util";
 
 const USAGE = `Usage: maromflow <command>
 
+Commands:
+  outbox-check   Check the GitHub App against a throwaway repo (--help for more)
+
 Options:
   -h, --help     Show this help
   -v, --version  Show the version
@@ -14,7 +17,12 @@ function version(): string {
   return (JSON.parse(manifest) as { version: string }).version;
 }
 
-function main(args: string[]): number {
+async function main(args: string[]): Promise<number> {
+  if (args[0] === "outbox-check") {
+    const { outboxCheck } = await import("./outbox/check.ts");
+    return outboxCheck(args.slice(1));
+  }
+
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
@@ -42,4 +50,9 @@ function main(args: string[]): number {
   return 2;
 }
 
-process.exitCode = main(process.argv.slice(2));
+try {
+  process.exitCode = await main(process.argv.slice(2));
+} catch (error) {
+  process.stderr.write(`maromflow: ${error instanceof Error ? error.message : error}\n`);
+  process.exitCode = 1;
+}
