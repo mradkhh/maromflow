@@ -29,12 +29,16 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # What the tests with the real sandbox need. Ubuntu lets no program make a user namespace
-      # without this setting.
+      # What the tests with the real sandbox need. Ubuntu's AppArmor rules stop `bwrap` and `srt`
+      # from making user namespaces, so they are switched off on this throwaway runner.
       - run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap socat ripgrep
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          ls /etc/apparmor.d | grep -i -e bwrap -e userns || true
       - run: pnpm check
         env:
           MAROMFLOW_REQUIRE_SANDBOX: "1"
