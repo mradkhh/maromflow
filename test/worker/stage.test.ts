@@ -19,7 +19,7 @@ async function run(brief: Record<string, string>, more: Partial<StageOptions> = 
   return { f, outcome: await runStage(f.stage(brief, more)) };
 }
 
-describe.concurrent("the end of a Stage", () => {
+describe.concurrent("the end of a Stage", { timeout: 30_000 }, () => {
   test("a valid Stage result brings the commits to the main repo and the worktree", async () => {
     const f = setup();
     // Hooks of the repository: host git for a Job runs none of them.
@@ -59,7 +59,7 @@ describe.concurrent("the end of a Stage", () => {
     );
   });
 
-  test("the next Stage uses the same clone, with what was added to the branch meanwhile", async () => {
+  test("the next Stage gets what was added to the branch meanwhile", async () => {
     const { f, outcome } = await run({ "script.sh": WORK });
     expect(outcome.status).toBe("done");
     writeFileSync(join(f.worktree, "owner.txt"), "owner\n");

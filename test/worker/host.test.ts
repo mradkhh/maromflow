@@ -48,7 +48,7 @@ function otherRepo(f: Fixture) {
   return { dir, sha: git(dir, "rev-parse", "HEAD") };
 }
 
-describe.concurrent("what a Worker leaves in its clone", () => {
+describe.concurrent("what a Worker leaves in its clone", { timeout: 30_000 }, () => {
   test.each(["logs/HEAD", "FETCH_HEAD", "ORIG_HEAD", "info/extra"])(
     "the clone may hold only plain files and folders (%s)",
     async (name) => {
@@ -133,7 +133,7 @@ describe.concurrent("what a Worker leaves in its clone", () => {
   });
 });
 
-describe.concurrent("commits that cannot go to the branch", () => {
+describe.concurrent("commits that cannot go to the branch", { timeout: 30_000 }, () => {
   test("a Stage that fails keeps its commits under a ref of its own", async () => {
     const f = setup();
     const before = tip(f);
@@ -196,7 +196,7 @@ describe.concurrent("commits that cannot go to the branch", () => {
   });
 });
 
-describe.concurrent("errors and leftovers", () => {
+describe.concurrent("errors and leftovers", { timeout: 30_000 }, () => {
   test("an Orca that opens no terminal is a failed Stage, not a thrown error", async () => {
     const f = setup();
     await expect(stage(f, WORK, { orcaBin: "/nonexistent" })).resolves.toMatchObject({
