@@ -3,9 +3,10 @@
  * GitHub App key and tokens. It runs on the host, never inside a Worker's sandbox.
  */
 import { OutboxRefusal } from "./errors.ts";
-import { git } from "./git.ts";
+import { gitAsk } from "./git.ts";
 import { createGitHubClient, GitHubError, readPrivateKey } from "./github.ts";
 import { formatMarker, isMarkerWord, type Marker, readMarker } from "./marker.ts";
+import { neutralise } from "./neutralise.ts";
 import { type Pushed, pushBranch } from "./push.ts";
 
 export { OutboxRefusal, type RefusalReason } from "./errors.ts";
@@ -23,6 +24,8 @@ export type OutboxSettings = {
   owner: string;
   apiUrl?: string;
   gitUrl?: string;
+  /** How long one git command may take; ten minutes if not given. */
+  gitTimeoutMs?: number;
 };
 
 export type JobSettings = {
@@ -66,6 +69,7 @@ type ApiPull = {
   state: "open" | "closed";
   draft: boolean;
   body: string | null;
+  base: { ref: string };
   user: { login: string } | null;
 };
 type ApiComment = { html_url: string; body?: string; user: { login: string } | null };
@@ -134,6 +138,14 @@ export function createOutbox(settings: OutboxSettings) {
   const { repoPath } = github;
   const owner = settings.owner.toLowerCase();
 
+  // Writes run one at a time: each looks at GitHub before it sends, so two at once could both send.
+  let last: Promise<unknown> = Promise.resolve();
+  function inTurn<T>(write: () => Promise<T>): Promise<T> {
+    const done = last.then(write);
+    last = done.catch(() => {});
+    return done;
+  }
+
   async function remoteHead(branch: string): Promise<string | undefined> {
     const ref = branch.split("/").map(encodeURIComponent).join("/");
     try {
@@ -158,8 +170,20 @@ export function createOutbox(settings: OutboxSettings) {
       const found = comment.user?.login === bot ? readMarker(comment.body) : undefined;
       return found !== undefined && formatMarker(found) === mark;
     });
-    if (sent) return { sent: false, url: sent.html_url };
-    const made = await github.request<ApiComment>("POST", path, { body: `${text}\n\n${mark}` });
+    const body = `${mark}\n\n${text}`;
+    if (sent) {
+      // An edit on the web may rewrite line endings.
+      const same = (value: string) => value.replaceAll("\r\n", "\n").trimEnd();
+      if (same(sent.body ?? "") !== same(body)) {
+        throw new OutboxRefusal(
+          "different-text",
+          `${sent.html_url} already holds another text for ${marker.stage} attempt ` +
+            `${marker.attempt}; a new text needs a new attempt`,
+        );
+      }
+      return { sent: false, url: sent.html_url };
+    }
+    const made = await github.request<ApiComment>("POST", path, { body });
     return { sent: true, url: made.html_url };
   }
 
@@ -169,8 +193,8 @@ export function createOutbox(settings: OutboxSettings) {
 
     async function checkBranches(): Promise<void> {
       for (const ref of [branch, base]) {
-        const valid = await git(["check-ref-format", `refs/heads/${ref}`]);
-        if (valid.code !== 0 || ref.startsWith("-") || ref.startsWith("refs/")) {
+        const valid = await gitAsk(["check-ref-format", `refs/heads/${ref}`]);
+        if (!valid || ref.startsWith("-") || ref.startsWith("refs/")) {
           throw new Error(`"${ref}" is not a branch name`);
         }
       }
@@ -180,12 +204,11 @@ export function createOutbox(settings: OutboxSettings) {
       }
     }
 
-    /** The pull requests from the Job's branch into its base. */
+    /** The pull requests from the Job's branch, into any base: the human may have changed it. */
     function pulls(): Promise<ApiPull[]> {
       const query = new URLSearchParams({
         state: "all",
         head: `${repoOwner}:${branch}`,
-        base,
         per_page: "100",
       });
       return github.list<ApiPull>(`${repoPath}/pulls?${query}`);
@@ -197,7 +220,26 @@ export function createOutbox(settings: OutboxSettings) {
         const marker = pull.user?.login === bot ? readMarker(pull.body) : undefined;
         return marker?.kind === "pr" && marker.job === id;
       });
-      return mine.find((pull) => pull.state === "open") ?? mine[0];
+      const found = mine.find((pull) => pull.state === "open") ?? mine[0];
+      if (found && found.base.ref !== base) {
+        throw new OutboxRefusal(
+          "wrong-base",
+          `${found.html_url} is this Job's pull request, but it goes into ${found.base.ref}, ` +
+            `not ${base}`,
+        );
+      }
+      if (found) return found;
+      const unmarked = all.find(
+        (pull) => pull.state === "open" && pull.user?.login === bot && !readMarker(pull.body),
+      );
+      if (unmarked) {
+        throw new OutboxRefusal(
+          "missing-marker",
+          `${unmarked.html_url} was opened by the App, but the maromflow marker is missing ` +
+            "from its body; put it back to go on",
+        );
+      }
+      return undefined;
     }
 
     async function openPull(): Promise<ApiPull> {
@@ -235,54 +277,67 @@ export function createOutbox(settings: OutboxSettings) {
     }
 
     return {
-      async push(): Promise<Pushed> {
-        await checkBranches();
-        return pushBranch({
-          repoDir,
-          url,
-          branch,
-          base,
-          token: github.token,
-          remoteHead,
+      push(): Promise<Pushed> {
+        return inTurn(async () => {
+          await checkBranches();
+          return pushBranch({
+            repoDir,
+            url,
+            branch,
+            base,
+            token: github.token,
+            remoteHead,
+            timeoutMs: settings.gitTimeoutMs,
+          });
         });
       },
 
-      /** One Job has one pull request: an existing one of this Job is returned as it is. */
-      async openDraftPullRequest(
-        request: Attempt & { title: string; body: string },
+      /**
+       * One Job has one pull request: an existing one of this Job is returned as it is. `title` and
+       * `body` are neutralised; `closes` names the issues the pull request really closes.
+       */
+      openDraftPullRequest(
+        request: Attempt & { title: string; body: string; closes?: number[] },
       ): Promise<PullRequest> {
-        const { stage, attempt, title, body } = request;
-        const mark = formatMarker({ kind: "pr", job: id, stage, attempt });
-        await checkBranches();
-        const all = await pulls();
-        const existing = await jobPull(all);
-        const answer = (pull: ApiPull, sent: boolean): PullRequest => ({
-          sent,
-          number: pull.number,
-          url: pull.html_url,
-          state: pull.state,
+        return inTurn(async () => {
+          const { stage, attempt, title, body, closes = [] } = request;
+          if (!closes.every((number) => Number.isInteger(number) && number > 0)) {
+            throw new Error("closes must hold issue numbers");
+          }
+          const mark = formatMarker({ kind: "pr", job: id, stage, attempt });
+          const head = [mark, ...closes.map((number) => `Closes #${number}`)].join("\n");
+          await checkBranches();
+          const all = await pulls();
+          const existing = await jobPull(all);
+          const answer = (pull: ApiPull, sent: boolean): PullRequest => ({
+            sent,
+            number: pull.number,
+            url: pull.html_url,
+            state: pull.state,
+          });
+          if (existing) return answer(existing, false);
+          const foreign = all.find((pull) => pull.state === "open" && pull.base.ref === base);
+          if (foreign) {
+            throw new OutboxRefusal(
+              "foreign-pull-request",
+              `${foreign.html_url} is already open from ${branch} and is not this Job's`,
+            );
+          }
+          const made = await github.request<ApiPull>("POST", `${repoPath}/pulls`, {
+            title: neutralise(title, settings.repository),
+            head: branch,
+            base,
+            body: `${head}\n\n${neutralise(body, settings.repository)}`,
+            draft: true,
+          });
+          return answer(made, true);
         });
-        if (existing) return answer(existing, false);
-        const foreign = all.find((pull) => pull.state === "open");
-        if (foreign) {
-          throw new OutboxRefusal(
-            "foreign-pull-request",
-            `${foreign.html_url} is already open from ${branch} and is not this Job's`,
-          );
-        }
-        const made = await github.request<ApiPull>("POST", `${repoPath}/pulls`, {
-          title,
-          head: branch,
-          base,
-          body: `${body}\n\n${mark}`,
-          draft: true,
-        });
-        return answer(made, true);
       },
 
       stageReport(report: Attempt & { text: string }): Promise<Sent> {
         const { stage, attempt, text } = report;
-        return postOnce(issue, { kind: "report", job: id, stage, attempt }, text);
+        const safe = neutralise(text, settings.repository);
+        return inTurn(() => postOnce(issue, { kind: "report", job: id, stage, attempt }, safe));
       },
 
       /** Any comment that is not a Stage report on the Job's issue needs a Gate's answer. */
@@ -297,14 +352,17 @@ export function createOutbox(settings: OutboxSettings) {
             `a comment on #${request.issue} needs a Gate that approved this text for it`,
           );
         }
-        return postOnce(request.issue, { kind: "comment", job: id, stage, attempt }, text);
+        const marker = { kind: "comment", job: id, stage, attempt } as const;
+        return inTurn(() => postOnce(request.issue, marker, text));
       },
 
-      async markReady(): Promise<Sent> {
-        const pull = await openPull();
-        if (!pull.draft) return { sent: false, url: pull.html_url };
-        await github.graphql(MARK_READY, { id: pull.node_id });
-        return { sent: true, url: pull.html_url };
+      markReady(): Promise<Sent> {
+        return inTurn(async () => {
+          const pull = await openPull();
+          if (!pull.draft) return { sent: false, url: pull.html_url };
+          await github.graphql(MARK_READY, { id: pull.node_id });
+          return { sent: true, url: pull.html_url };
+        });
       },
 
       async reviewThreads(): Promise<ReviewThread[]> {
@@ -312,22 +370,24 @@ export function createOutbox(settings: OutboxSettings) {
       },
 
       /** The owner's threads need no Gate. Only threads of the Job's pull request are in reach. */
-      async resolveThread(thread: string, answer?: GateAnswer): Promise<Sent> {
-        const pull = await openPull();
-        const found = (await threadsOf(pull)).find((candidate) => candidate.id === thread);
-        if (!found) {
-          throw new OutboxRefusal("unknown-thread", `${pull.html_url} has no thread ${thread}`);
-        }
-        if (found.resolved) return { sent: false, url: pull.html_url };
-        const approved = answer?.send === "resolve-thread" && answer.thread === thread;
-        if (!found.owners && !approved) {
-          throw new OutboxRefusal(
-            "needs-gate",
-            `thread ${thread} was started by ${found.author ?? "a deleted user"}, not the owner`,
-          );
-        }
-        await github.graphql(RESOLVE, { id: thread });
-        return { sent: true, url: pull.html_url };
+      resolveThread(thread: string, answer?: GateAnswer): Promise<Sent> {
+        return inTurn(async () => {
+          const pull = await openPull();
+          const found = (await threadsOf(pull)).find((candidate) => candidate.id === thread);
+          if (!found) {
+            throw new OutboxRefusal("unknown-thread", `${pull.html_url} has no thread ${thread}`);
+          }
+          if (found.resolved) return { sent: false, url: pull.html_url };
+          const approved = answer?.send === "resolve-thread" && answer.thread === thread;
+          if (!found.owners && !approved) {
+            throw new OutboxRefusal(
+              "needs-gate",
+              `thread ${thread} was started by ${found.author ?? "a deleted user"}, not the owner`,
+            );
+          }
+          await github.graphql(RESOLVE, { id: thread });
+          return { sent: true, url: pull.html_url };
+        });
       },
     };
   }

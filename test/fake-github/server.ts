@@ -87,7 +87,24 @@ export async function startFakeGitHub(
   const lose: ((request: FakeRequest) => boolean)[] = [];
   let ids = 0;
   let url = "";
-  const settings = { pageSize: 100, rejectPush: false };
+  const settings = {
+    /** A cap below GitHub's own, to make paging happen with few items. */
+    pageSize: 100,
+    rejectPush: false,
+    /** Git requests are accepted and never answered. */
+    stallGit: false,
+    /** Every git or API request is answered with a redirect to this origin. */
+    redirectTo: undefined as string | undefined,
+    /** `Link` headers point at this origin in place of the API's. */
+    linkOrigin: undefined as string | undefined,
+    graphqlError: undefined as string | undefined,
+    /** Only git requests are answered with a redirect to this origin. */
+    redirectGitTo: undefined as string | undefined,
+    /** Every POST to the repo is refused like this. */
+    failWith: undefined as { status: number; headers: Record<string, string> } | undefined,
+  };
+  /** Stalled connections the client has not yet closed. */
+  const stalled = new Set<IncomingMessage>();
 
   const branchHead = (branch: string): string | undefined => {
     try {
@@ -116,19 +133,28 @@ export async function startFakeGitHub(
 
   function page<T>(items: T[], at: URL): Answer {
     const number = Number(at.searchParams.get("page") ?? 1);
-    const start = (number - 1) * settings.pageSize;
+    // GitHub's default is 30 a page, and it gives no more than 100.
+    const asked = Math.min(Number(at.searchParams.get("per_page") ?? 30), 100);
+    const size = Math.min(asked, settings.pageSize);
+    const start = (number - 1) * size;
     const headers: Record<string, string> = {};
-    if (start + settings.pageSize < items.length) {
+    if (start + size < items.length) {
       const next = new URL(at);
       next.searchParams.set("page", String(number + 1));
-      headers.link = `<${url}${next.pathname}${next.search}>; rel="next"`;
+      const origin = settings.linkOrigin ?? url;
+      headers.link = `<${origin}${next.pathname}${next.search}>; rel="next"`;
     }
-    return { status: 200, body: items.slice(start, start + settings.pageSize), headers };
+    return { status: 200, body: items.slice(start, start + size), headers };
   }
 
   function graphql(query: string, variables: Record<string, unknown>): Answer {
     const ok = (data: object): Answer => ({ status: 200, body: { data } });
-    const failed = (message: string): Answer => ({ status: 200, body: { errors: [{ message }] } });
+    // As GitHub does it: the refused field is null, next to the errors.
+    const failed = (message: string): Answer => ({
+      status: 200,
+      body: { data: { refused: null }, errors: [{ message }] },
+    });
+    if (settings.graphqlError) return failed(settings.graphqlError);
     if (query.includes("markPullRequestReadyForReview")) {
       const pull = pulls.find((candidate) => candidate.node_id === variables.id);
       if (!pull) return failed("no such pull request");
@@ -187,6 +213,11 @@ export async function startFakeGitHub(
       return graphql(body.query as string, body.variables as Record<string, unknown>);
     }
 
+    if (settings.failWith && method === "POST") {
+      const { status, headers } = settings.failWith;
+      return { status, body: { message: "refused" }, headers };
+    }
+
     const prefix = `/repos/${repository}`;
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return missing;
     const rest = path.slice(prefix.length);
@@ -212,12 +243,19 @@ export async function startFakeGitHub(
 
     if (rest === "/pulls") {
       const owner = repository.split("/")[0];
-      const shape = (pull: FakePull) => pull;
+      const shape = (pull: FakePull) => ({
+        ...pull,
+        head: { ref: pull.head },
+        base: { ref: pull.base },
+      });
       if (method === "GET") {
+        const state = at.searchParams.get("state") ?? "open";
+        const wanted = at.searchParams.get("base");
         const found = pulls.filter(
           (pull) =>
             `${owner}:${pull.head}` === at.searchParams.get("head") &&
-            pull.base === at.searchParams.get("base"),
+            (wanted === null || pull.base === wanted) &&
+            (state === "all" || pull.state === state),
         );
         return page(found.map(shape), at);
       }
@@ -237,7 +275,7 @@ export async function startFakeGitHub(
         user: bot,
       });
       writes.push(`pull #${pull.number}`);
-      return { status: 201, body: pull };
+      return { status: 201, body: shape(pull) };
     }
     return missing;
   }
@@ -354,6 +392,19 @@ export async function startFakeGitHub(
       authorization: request.headers.authorization ?? "",
     };
     requests.push(seen);
+    const to = at.pathname.startsWith("/api/")
+      ? settings.redirectTo
+      : (settings.redirectGitTo ?? settings.redirectTo);
+    if (to) {
+      response.writeHead(301, { location: `${to}${seen.path}` });
+      response.end();
+      return;
+    }
+    if (settings.stallGit && !at.pathname.startsWith("/api/")) {
+      stalled.add(request);
+      request.socket.once("close", () => stalled.delete(request));
+      return;
+    }
     const handle = async () => {
       if (!at.pathname.startsWith("/api/")) return serveGit(request, response, at, seen);
       const text = (await read(request)).toString();
@@ -397,6 +448,7 @@ export async function startFakeGitHub(
     requests,
     tokens,
     tokenRequests,
+    stalled,
     pulls,
     threads,
     branchHead,

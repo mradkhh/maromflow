@@ -198,6 +198,56 @@ describe.concurrent("CI workflow files", () => {
     t.expect(await job().push()).toMatchObject({ sent: true });
   });
 
+  test("refuses a merge of the base that keeps our side over the base's new workflow", async (t) => {
+    const made = await setUp(t);
+    const { github, repo, job, onGitHub } = made;
+    await job().push();
+    onGitHub("main", "main", WORKFLOW, "on: push\n");
+    hostGit(repo, "fetch", "--quiet", github.bare, "main");
+    hostGit(repo, "merge", "--quiet", "--no-edit", "-s", "ours", "FETCH_HEAD");
+    await refused(t, made);
+  });
+
+  test("refuses a merge that keeps our side over the base's changed workflow", async (t) => {
+    const made = await setUp(t);
+    const { github, repo, job, onGitHub } = made;
+    onGitHub("main", "main", WORKFLOW, "on: push\n");
+    hostGit(repo, "fetch", "--quiet", github.bare, "main");
+    hostGit(repo, "merge", "--quiet", "--no-edit", "FETCH_HEAD");
+    await job().push();
+    onGitHub("main", "main", WORKFLOW, "on: pull_request\n");
+    hostGit(repo, "fetch", "--quiet", github.bare, "main");
+    hostGit(repo, "merge", "--quiet", "--no-edit", "-s", "ours", "FETCH_HEAD");
+    await refused(t, made);
+  });
+
+  test("refuses one slipped into a merge and removed by a later commit", async (t) => {
+    const made = await setUp(t);
+    const { github, repo, job, onGitHub } = made;
+    await job().push();
+    const base = onGitHub("main", "main", "base.txt", "base\n");
+    hostGit(repo, "fetch", "--quiet", github.bare, "main");
+    hostGit(repo, "merge", "--quiet", "--no-commit", base);
+    commitFile(repo, WORKFLOW, "on: push\n");
+    hostGit(repo, "rm", "--quiet", WORKFLOW);
+    hostGit(repo, "commit", "--quiet", "-m", "remove");
+    await refused(t, made);
+  });
+
+  test("refuses a shallow main repo and says so", async (t) => {
+    const { github, job } = await setUp(t);
+    const shallow = join(github.root, "shallow");
+    hostGit(github.root, "clone", "--quiet", "--depth=1", `file://${github.bare}`, shallow);
+    hostGit(shallow, "checkout", "--quiet", "-b", BRANCH);
+    commitFile(shallow, "x.txt", "x\n");
+
+    await t.expect(job({ repoDir: shallow }).push()).rejects.toMatchObject({
+      reason: "shallow-repo",
+      message: t.expect.stringContaining("shallow"),
+    });
+    t.expect(github.writes).toEqual([]);
+  });
+
   test("goes on after the human pushed the workflow change", async (t) => {
     const { github, repo, job } = await setUp(t);
     commitFile(repo, WORKFLOW, "on: push\n");

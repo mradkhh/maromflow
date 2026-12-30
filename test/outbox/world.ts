@@ -6,7 +6,7 @@ export const OWNER = { login: "octo-owner", type: "User" } as const;
 export const STRANGER = { login: "someone-else", type: "User" } as const;
 export const BRANCH = "job/7-widgets";
 export const PUBLISH = { stage: "publish", attempt: 1 };
-export const PULL = { ...PUBLISH, title: "Widgets", body: "Closes #7" };
+export const PULL = { ...PUBLISH, title: "Widgets", body: "Widgets for all.", closes: [7] };
 
 /** A fake GitHub, a main repo cloned from it with the Job's branch fetched in, and an Outbox. */
 export async function world(options: Parameters<typeof startFakeGitHub>[0] = {}) {
@@ -34,8 +34,11 @@ export async function world(options: Parameters<typeof startFakeGitHub>[0] = {})
     repoDir: repo,
   };
   /** A new Outbox each time, as after a restart. */
-  const job = (overrides: Partial<typeof jobSettings> = {}) =>
-    createOutbox(settings).job({ ...jobSettings, ...overrides });
+  const job = Object.assign(
+    (overrides: Partial<typeof jobSettings> = {}) =>
+      createOutbox(settings).job({ ...jobSettings, ...overrides }),
+    { settings: jobSettings },
+  );
 
   /** Commits on a GitHub branch that did not come through the main repo. */
   const onGitHub = (branch: string, from: string, path: string, content: string) => {

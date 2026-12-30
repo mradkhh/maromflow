@@ -95,3 +95,31 @@ test("ignores the user's own git config, which could send the push elsewhere", a
 
   expect(await job().push()).toEqual({ sent: true, head });
 });
+
+test("takes a failed git question for an error, not for a no", async () => {
+  const made = await setUp();
+  const { github, repo, job } = made;
+  await job().push();
+  execFileSync("git", ["-C", repo, "commit", "--quiet", "--allow-empty", "-m", "more"], {
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@t",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@t",
+    },
+  });
+  const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  writeFileSync(
+    join(github.root, "git"),
+    `#!/bin/sh\ncase "$*" in *--is-ancestor*) echo broken >&2; exit 128;; esac\nexec ${real} "$@"\n`,
+    { mode: 0o755 },
+  );
+  const before = process.env.PATH;
+  process.env.PATH = `${github.root}:${before}`;
+  onTestFinished(() => {
+    process.env.PATH = before;
+  });
+
+  await expect(job().push()).rejects.toThrow(/broken/);
+});

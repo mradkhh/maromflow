@@ -21,15 +21,20 @@ export function formatMarker({ kind, job, stage, attempt }: Marker): string {
 }
 
 /**
- * The marker a body was sent with: the last one in it. The Outbox appends its own after the text,
- * so a marker that a Worker wrote into the text never counts.
+ * The marker a body was sent with: the first one in it. The Outbox puts its own before the text,
+ * so a marker inside the text never counts, and no open code fence in the text can expose it.
  */
 export function readMarker(body: string | null | undefined): Marker | undefined {
-  const all = body?.matchAll(
-    /<!-- maromflow:(pr|report|comment) job=(\S+) stage=(\S+) attempt=(\d+) -->/g,
+  const first = body?.match(
+    /<!-- maromflow:(pr|report|comment) job=(\S+) stage=(\S+) attempt=(\d+) -->/,
   );
-  const last = [...(all ?? [])].at(-1);
-  if (!last) return undefined;
-  const [, kind, job, stage, attempt] = last as unknown as [string, string, string, string, string];
+  if (!first) return undefined;
+  const [, kind, job, stage, attempt] = first as unknown as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
   return { kind: kind as Marker["kind"], job, stage, attempt: Number(attempt) };
 }

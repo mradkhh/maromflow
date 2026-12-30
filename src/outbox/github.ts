@@ -9,11 +9,24 @@ const TOKEN_PERMISSIONS = { contents: "write", pull_requests: "write", issues: "
 
 export class GitHubError extends Error {
   readonly status: number;
+  /** Seconds GitHub asks to wait, from `retry-after`. */
+  readonly retryAfter: number | undefined;
+  /** From `x-ratelimit-*`; `remaining` 0 means a rate limit, not a missing permission. */
+  readonly rateLimit: { remaining: number; reset: number } | undefined;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, headers?: Headers) {
     super(message);
     this.name = "GitHubError";
     this.status = status;
+    const number = (name: string) => {
+      const value = headers?.get(name);
+      return value ? Number(value) : undefined;
+    };
+    this.retryAfter = number("retry-after");
+    const remaining = number("x-ratelimit-remaining");
+    const reset = number("x-ratelimit-reset");
+    this.rateLimit =
+      remaining === undefined || reset === undefined ? undefined : { remaining, reset };
   }
 }
 
@@ -84,9 +97,10 @@ export function createGitHubClient(
       throw new GitHubError(
         response.status,
         `GitHub ${method} ${path} answered ${response.status}: ${message.replaceAll(bearer, "***")}`,
+        response.headers,
       );
     }
-    return { data: JSON.parse(text) as unknown, link: response.headers.get("link") };
+    return { data: JSON.parse(text) as unknown, headers: response.headers };
   }
 
   async function token(): Promise<string> {
@@ -104,8 +118,23 @@ export function createGitHubClient(
 
   const repoPath = `/repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}`;
 
+  /**
+   * A call as the installation. A 401 did nothing on GitHub's side, so it is repeated once with a
+   * new token; nothing else is.
+   */
+  async function authed(method: string, url: string, body?: object) {
+    const used = await token();
+    try {
+      return await send(method, url, used, body);
+    } catch (error) {
+      if (!(error instanceof GitHubError && error.status === 401)) throw error;
+      if (cached?.token === used) cached = undefined;
+      return send(method, url, await token(), body);
+    }
+  }
+
   async function request<T>(method: string, path: string, body?: object): Promise<T> {
-    const { data } = await send(method, `${apiUrl}${path}`, await token(), body);
+    const { data } = await authed(method, `${apiUrl}${path}`, body);
     return data as T;
   }
 
@@ -129,22 +158,19 @@ export function createGitHubClient(
       while (url !== undefined) {
         // The token goes to the API only, wherever a `Link` header points.
         if (!url.startsWith(`${apiUrl}/`)) throw new Error("GitHub paged outside its API");
-        const page: { data: unknown; link: string | null } = await send("GET", url, await token());
+        const page: { data: unknown; headers: Headers } = await authed("GET", url);
         items.push(...(page.data as T[]));
-        url = page.link?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+        url = page.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
       }
       return items;
     },
 
     async graphql<T>(query: string, variables: object): Promise<T> {
-      const result = await request<{ data?: T; errors?: { message: string }[] }>(
-        "POST",
-        "/graphql",
-        { query, variables },
-      );
+      const { data, headers } = await authed("POST", `${apiUrl}/graphql`, { query, variables });
+      const result = data as { data?: T; errors?: { message: string }[] };
       if (result.errors?.length || result.data === undefined) {
         const reasons = result.errors?.map((error) => error.message).join("; ");
-        throw new GitHubError(200, `GitHub GraphQL failed: ${reasons}`);
+        throw new GitHubError(200, `GitHub GraphQL failed: ${reasons}`, headers);
       }
       return result.data;
     },

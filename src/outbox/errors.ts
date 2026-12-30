@@ -7,6 +7,10 @@ export type RefusalReason =
   | "no-pull-request"
   | "unknown-thread"
   | "no-branch"
+  | "shallow-repo"
+  | "wrong-base"
+  | "missing-marker"
+  | "different-text"
   | "unsafe-key";
 
 /** The Outbox decided not to send something. Nothing left the machine. */

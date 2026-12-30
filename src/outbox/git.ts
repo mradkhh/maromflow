@@ -14,11 +14,17 @@ const PASSED_ON = [
   "SSL_CERT_FILE",
 ];
 
+const TIMEOUT_MS = 600_000;
+
 /**
  * Git with an environment built from nothing: no user or system config (which could rewrite the
  * remote URL to one that uses the user's own login), no tracing and no inherited `GIT_*`.
  */
-export function git(args: string[], env: Record<string, string> = {}): Promise<GitResult> {
+export function git(
+  args: string[],
+  env: Record<string, string> = {},
+  timeoutMs = TIMEOUT_MS,
+): Promise<GitResult> {
   const clean: Record<string, string> = {
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
@@ -34,8 +40,19 @@ export function git(args: string[], env: Record<string, string> = {}): Promise<G
     const child = spawn("git", ["-c", "core.hooksPath=/dev/null", ...args], {
       env: { ...clean, ...env },
       stdio: ["ignore", "pipe", "pipe"],
-      timeout: 600_000,
+      // Its own process group, so that a timeout also ends helpers such as `git-remote-http`,
+      // which hold the pipes open and the token in their environment.
+      detached: true,
     });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // The group is already gone.
+      }
+    }, timeoutMs);
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -44,13 +61,34 @@ export function git(args: string[], env: Record<string, string> = {}): Promise<G
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr += chunk;
     });
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) stderr += `git timed out after ${timeoutMs} ms`;
+      // Killed by a signal is a failure too, and never the "no" of a yes/no command.
+      resolve({ code: code ?? 128, stdout, stderr });
+    });
   });
 }
 
-export async function gitOk(args: string[], env?: Record<string, string>): Promise<string> {
-  const result = await git(args, env);
+/** A yes/no command: exit 0 is yes, 1 is no, and anything else is a failure. */
+export async function gitAsk(args: string[], timeoutMs?: number): Promise<boolean> {
+  const result = await git(args, {}, timeoutMs);
+  if (result.code > 1) {
+    throw new Error(`git ${args.join(" ")} failed (exit ${result.code}): ${result.stderr.trim()}`);
+  }
+  return result.code === 0;
+}
+
+export async function gitOk(
+  args: string[],
+  env?: Record<string, string>,
+  timeoutMs?: number,
+): Promise<string> {
+  const result = await git(args, env, timeoutMs);
   if (result.code !== 0) {
     throw new Error(`git ${args.join(" ")} failed: ${result.stderr.trim()}`);
   }

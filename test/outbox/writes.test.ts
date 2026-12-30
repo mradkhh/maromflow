@@ -27,7 +27,7 @@ describe.concurrent("draft pull request", () => {
       draft: true,
       head: BRANCH,
       base: "main",
-      body: "Closes #7\n\n<!-- maromflow:pr job=7 stage=publish attempt=1 -->",
+      body: "<!-- maromflow:pr job=7 stage=publish attempt=1 -->\nCloses #7\n\nWidgets for all.",
     });
     for (const attempt of [1, 2]) {
       const again = await job().openDraftPullRequest({ ...PULL, attempt });
@@ -85,7 +85,7 @@ describe.concurrent("Stage report", () => {
     t.expect(await job().stageReport(REPORT)).toMatchObject({ sent: false });
 
     t.expect(github.comments(7).map((comment) => comment.body)).toEqual([
-      "Pushed and opened.\n\n<!-- maromflow:report job=7 stage=publish attempt=1 -->",
+      "<!-- maromflow:report job=7 stage=publish attempt=1 -->\n\nPushed and opened.",
     ]);
   });
 
