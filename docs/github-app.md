@@ -24,7 +24,8 @@ Press **Create GitHub App**. Note the **App ID** on the page that opens.
 
 ## 2. Make a throwaway repo
 
-Create a new **public** repo with **Add a README** on, so that it has a `main` branch. It must be
+Create a new **public** repo with **Add a README** on, so that it has a first
+commit. If its branch is not `main`, add `--base BRANCH` to the check in step 5. The repo must be
 public: the check reads it without a login, and free private repos have no draft pull requests.
 In it, open one issue (it will be `#1`).
 
