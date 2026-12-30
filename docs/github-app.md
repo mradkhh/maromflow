@@ -10,15 +10,15 @@ Open this link while signed in, and change `YOURNAME` (App names are unique on G
 
 Check the form before you create it:
 
-| Field | Value |
-| :- | :- |
-| Homepage URL | any URL |
-| Webhook, "Active" | off |
-| Repository permissions: Contents, Issues, Pull requests | Read and write |
-| Repository permissions: Actions, Checks, Commit statuses | Read-only |
-| Repository permissions: Metadata | Read-only (set by GitHub) |
-| Repository permissions: Workflows and all others | No access |
-| Where can this GitHub App be installed? | Only on this account |
+| Field                                                    | Value                     |
+| :------------------------------------------------------- | :------------------------ |
+| Homepage URL                                             | any URL                   |
+| Webhook, "Active"                                        | off                       |
+| Repository permissions: Contents, Issues, Pull requests  | Read and write            |
+| Repository permissions: Actions, Checks, Commit statuses | Read-only                 |
+| Repository permissions: Metadata                         | Read-only (set by GitHub) |
+| Repository permissions: Workflows and all others         | No access                 |
+| Where can this GitHub App be installed?                  | Only on this account      |
 
 Press **Create GitHub App**. Note the **App ID** on the page that opens.
 
