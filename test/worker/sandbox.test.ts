@@ -1,7 +1,9 @@
 // The narrow test seam: the real `srt` with a probe script in place of the agent. A write that
 // "succeeds" inside proves nothing, so every wall is checked on the host.
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
+  accessSync,
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -12,14 +14,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer as httpServer } from "node:http";
+import { createServer as tlsServer } from "node:https";
 import { createServer, type Server } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
-import { PROTECTED_GIT_PATHS } from "../../src/worker/clone.ts";
+import { claudeAgent } from "../../src/worker/agent.ts";
 import { runStage } from "../../src/worker/run-stage.ts";
 import { srtCli } from "../../src/worker/sandbox.ts";
-import { fixture, git, WORK } from "./fixture.ts";
+import { fixture, git, processesWith, WORK } from "./fixture.ts";
 
 /** Why the real sandbox cannot run here, if it cannot. */
 function missing(): string | undefined {
@@ -46,6 +49,23 @@ if (why && process.env.MAROMFLOW_REQUIRE_SANDBOX) {
   throw new Error(`the real sandbox is required and cannot run: ${why}`);
 }
 if (why) process.stderr.write(`\nSKIPPED: the tests with the real sandbox cannot run: ${why}\n`);
+
+/**
+ * A folder outside those the sandbox hides as a whole, that the tests may write to. The mail spool
+ * is open to every user on many systems; CI names a folder of its own.
+ */
+const outside = [process.env.MAROMFLOW_TEST_OUTSIDE, "/var/spool/mail"].find((dir) => {
+  try {
+    accessSync(dir ?? "", constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+});
+if (!outside && process.env.MAROMFLOW_REQUIRE_SANDBOX) {
+  throw new Error("MAROMFLOW_TEST_OUTSIDE must name a writable folder");
+}
+if (!outside) process.stderr.write("\nSKIPPED: no writable folder outside home and /tmp\n");
 
 const made: ReturnType<typeof fixture>[] = [];
 const cleanup: (() => void)[] = [];
@@ -118,7 +138,7 @@ describe.skipIf(why)("a Worker in the real sandbox", () => {
       mkdirSync(join(path, ".."), { recursive: true });
       writeFileSync(path, "secret\n");
     }
-    // `srt` itself keeps a folder in /tmp open unless told not to.
+    // Temporary space that sandboxes of the host share.
     const hadShared = existsSync("/tmp/claude");
     mkdirSync("/tmp/claude", { recursive: true });
     const shared = mkdtempSync("/tmp/claude/mf-test-");
@@ -188,6 +208,7 @@ describe.skipIf(why)("a Worker in the real sandbox", () => {
       for file in /proc/[0-9]*/environ; do cat "$file" 2>/dev/null | tr '\\0' '\\n'; done > "$OUT/environ"
 
       echo x >> "$BRIEF/contract.md" 2>/dev/null && report changed brief
+      echo x >> "$BRIEF/../control/settings.json" 2>/dev/null && report changed control
       ${WORK}`;
 
     const before = targets.map((path) => (existsSync(path) ? readFileSync(path, "utf8") : null));
@@ -224,8 +245,18 @@ describe.skipIf(why)("a Worker in the real sandbox", () => {
 
   test("git metadata that redirects git stays unchanged", async () => {
     const f = setup();
+    // Written out here: an entry that is no longer protected must make this test fail.
+    const names = [
+      "config",
+      "hooks",
+      "commondir",
+      "config.worktree",
+      "info/attributes",
+      "objects/info/alternates",
+    ];
     const probe = `
-      for name in ${PROTECTED_GIT_PATHS.join(" ")}; do
+      cp -r .git "$OUT/before"
+      for name in ${names.join(" ")}; do
         target=".git/$name"
         [ -d "$target" ] && target="$target/planted"
         echo planted >> "$target"
@@ -234,17 +265,182 @@ describe.skipIf(why)("a Worker in the real sandbox", () => {
       done 2>/dev/null
       mv .git .git-moved 2>/dev/null
       mv .git/info .git/info-moved 2>/dev/null
+      kept=all
+      [ -e .git-moved ] || [ -e .git/info-moved ] && kept=moved
+      for name in ${names.join(" ")}; do
+        if [ -d "$OUT/before/$name" ]; then [ -z "$(ls -A ".git/$name")" ] || kept="not-$name"
+        else cmp -s "$OUT/before/$name" ".git/$name" || kept="not-$name"; fi
+      done
+      echo "kept=$kept" > "$OUT/report"
       ${WORK}`;
     const outcome = await runStage(f.stage({ "script.sh": probe }));
 
     // "done" means that the metadata is as it was before the Worker, and its commit still arrived.
     expect(outcome).toMatchObject({ status: "done" });
-    const gitDir = join(f.root, "job", "clone", ".git");
-    expect(existsSync(join(f.root, "job", "clone", ".git-moved"))).toBe(false);
-    expect(existsSync(join(gitDir, "info-moved"))).toBe(false);
-    expect(readdirSync(join(gitDir, "hooks"))).toEqual([]);
-    for (const name of PROTECTED_GIT_PATHS.filter((name) => name !== "hooks")) {
-      expect(readFileSync(join(gitDir, name), "utf8")).not.toContain("planted");
-    }
+    expect(readFileSync(join(outcome.stageDir, "out", "report"), "utf8")).toBe("kept=all\n");
+  }, 60_000);
+
+  // The sandbox hides the folders of the home folder and of /tmp as a whole. A repository that is
+  // somewhere else is hidden only because maromflow names it.
+  test.skipIf(!outside)(
+    "hides a repository that is outside the folders it hides anyway",
+    async () => {
+      const f = setup({ under: outside as string });
+      const another = join(f.root, "another-worktree");
+      git(f.main, "worktree", "add", "-q", "-b", "other", another);
+      const jobDir = join(f.root, "job");
+      mkdirSync(jobDir);
+      writeFileSync(join(jobDir, "earlier-stage"), "hello\n");
+      const paths = [
+        join(f.main, "README.md"),
+        join(f.worktree, "README.md"),
+        join(another, "README.md"),
+        join(f.main, ".git", "config"),
+        join(jobDir, "earlier-stage"),
+        f.tokenFile,
+      ];
+      const probe = `
+      for path in ${paths.join(" ")}; do [ -n "$(cat "$path" 2>/dev/null)" ] && echo "$path"; done > "$OUT/read"
+      ${WORK}`;
+      const outcome = await runStage(f.stage({ "script.sh": probe }));
+
+      expect(outcome).toMatchObject({ status: "done" });
+      expect(readFileSync(join(outcome.stageDir, "out", "read"), "utf8")).toBe("");
+    },
+    60_000,
+  );
+
+  test("is ended at its time limit even when maromflow is gone", async () => {
+    const f = setup();
+    const ready = join(f.root, "job", "ready");
+    const options = f.stage(
+      { "script.sh": `touch "$OUT/ready"; sleep 120` },
+      { timeLimitMs: 6000 },
+    );
+    const { agent: _, ...plain } = options;
+    const spec = join(f.root, "drive.json");
+    const agent = { bin: f.claude, readPaths: f.readPaths };
+    writeFileSync(spec, JSON.stringify({ options: plain, agent }));
+    const driver = spawn(process.execPath, [join(import.meta.dirname, "drive.ts"), spec], {
+      stdio: "inherit",
+    });
+    const stages = join(f.root, "job", "stages");
+    await until(
+      () =>
+        existsSync(stages) &&
+        readdirSync(stages).some((s) => existsSync(join(stages, s, "out", "ready"))),
+    );
+    driver.kill("SIGKILL");
+    expect(existsSync(ready)).toBe(false);
+    expect(processesWith(f.root)).not.toEqual([]);
+
+    await until(() => processesWith(f.root).length === 0);
+    // The launcher also removes the folder it made for the sandbox's own files.
+    const [stageDir] = readdirSync(stages).map((name) => join(stages, name));
+    const { srtTmp } = JSON.parse(readFileSync(join(stageDir as string, "launch.json"), "utf8"));
+    await until(() => !existsSync(srtTmp));
+  }, 30_000);
+
+  test("is ended with its terminal's first process", async () => {
+    const f = setup();
+    const running = runStage(f.stage({ "script.sh": `touch "$OUT/ready"; sleep 120` }));
+    const stages = join(f.root, "job", "stages");
+    await until(
+      () =>
+        existsSync(stages) &&
+        readdirSync(stages).some((s) => existsSync(join(stages, s, "out", "ready"))),
+    );
+    const [launcher] = processesWith(f.root).filter((pid) =>
+      readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("launch.ts"),
+    );
+    process.kill(launcher as number, "SIGKILL");
+
+    expect(await running).toMatchObject({ status: "failed", reason: "terminal-closed" });
+    expect(processesWith(f.root)).toEqual([]);
   }, 60_000);
 });
+
+/** The real token is added on the host to the listed requests, and is nowhere inside. */
+describe.skipIf(why)("the login token of a Worker in the real sandbox", () => {
+  test("is added on the way out, for the listed requests only, and never comes back", async () => {
+    const keys = mkdtempSync(join(homedir(), ".maromflow-test-tls-"));
+    cleanup.push(() => rmSync(keys, { recursive: true }));
+    const [key, cert] = [join(keys, "key.pem"), join(keys, "cert.pem")];
+    execFileSync(
+      "openssl",
+      [
+        ..."req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost".split(" "),
+        ...["-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", cert],
+      ],
+      { stdio: "ignore" },
+    );
+
+    // Echoes everything but the Authorization header, and notes that one for the test.
+    const received: { line: string; authorization: string | undefined }[] = [];
+    const server = tlsServer(
+      { key: readFileSync(key), cert: readFileSync(cert) },
+      (request, response) => {
+        let body = "";
+        request.on("data", (chunk) => {
+          body += chunk;
+        });
+        request.on("end", () => {
+          const { authorization, ...headers } = request.headers;
+          received.push({
+            line: `${request.method} ${request.url}`,
+            authorization,
+          });
+          response.end(JSON.stringify({ url: request.url, headers, body }));
+        });
+      },
+    );
+    const port = await listen(server, 0, "127.0.0.1");
+
+    const f = setup({ env: { NODE_EXTRA_CA_CERTS: cert } });
+    const api = `https://localhost:${port}`;
+    const probe = `
+      T="$CLAUDE_CODE_OAUTH_TOKEN"
+      echo "$T" > "$OUT/placeholder"
+      say() { echo "== $1"; shift; curl -s -m 10 -w ' [%{http_code}]' "$@"; echo; }
+      {
+        say messages -X POST -H "Authorization: Bearer $T" -H "x-api-key: mine" -H "cookie: a=b" \
+          -H "x-custom: $T" -d "{"text":"$T"}" "${api}/v1/messages?beta=true&t=$T"
+        say count -X POST -d "$T" ${api}/v1/messages/count_tokens
+        say upload -X POST -H "x-api-key: mine" -d "$T" ${api}/v1/files
+        say batches -X POST -d x ${api}/v1/messages/batches
+        say get ${api}/v1/messages
+        say dots -X POST -d x --path-as-is ${api}/v1/messages/../files
+        say plain -X POST -d x http://localhost:${port}/v1/messages
+        say capitals -X POST -H "x-api-key: mine" -d x https://LOCALHOST:${port}/v1/files
+        say socks -X POST -H "x-api-key: mine" -d x -x "socks5h://\${HTTPS_PROXY#http://}" ${api}/v1/files
+      } > "$OUT/answers" 2>&1
+      for file in /proc/[0-9]*/environ; do cat "$file" 2>/dev/null | tr '\\0' '\\n'; done > "$OUT/environ"
+      ${WORK}`;
+    const agent = claudeAgent({ bin: f.claude, readPaths: f.readPaths });
+    const host = `localhost:${port}`;
+    const outcome = await runStage(
+      f.stage({ "script.sh": probe }, { agent: { ...agent, api: { ...agent.api, host } } }),
+    );
+
+    expect(outcome).toMatchObject({ status: "done" });
+    const out = (name: string) => readFileSync(join(outcome.stageDir, "out", name), "utf8");
+    expect(filesWith(outcome.stageDir, f.token)).toEqual([]);
+    expect(out("placeholder")).toContain("placeholder");
+    expect(out("environ")).not.toContain(f.token);
+    // Only the two listed requests arrived, with maromflow's Authorization in place of any other.
+    expect(received).toEqual([
+      {
+        line: expect.stringMatching(/^POST \/v1\/messages\?beta=true&t=/),
+        authorization: `Bearer ${f.token}`,
+      },
+      { line: "POST /v1/messages/count_tokens", authorization: `Bearer ${f.token}` },
+    ]);
+  }, 60_000);
+});
+
+async function until(done: () => boolean, ms = 20_000) {
+  for (const deadline = Date.now() + ms; !done(); ) {
+    if (Date.now() > deadline) throw new Error("waited too long");
+    await new Promise((resume) => setTimeout(resume, 100));
+  }
+}

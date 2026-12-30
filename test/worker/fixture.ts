@@ -1,6 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,8 +39,10 @@ echo '{"status":"done","summary":"added work.txt"}' > "$RESULT"
  * A repository with an Orca worktree on the Job's branch, a token file, and fake `orca` and
  * `claude` programs. It is under the home folder, which the sandbox hides, as real ones are.
  */
-export function fixture(options: { sandbox?: boolean; env?: Record<string, string> } = {}) {
-  const root = mkdtempSync(join(homedir(), ".maromflow-test-"));
+export function fixture(
+  options: { sandbox?: boolean; env?: Record<string, string>; under?: string } = {},
+) {
+  const root = mkdtempSync(join(options.under ?? homedir(), ".maromflow-test-"));
   const main = join(root, "main");
   const worktree = join(root, "worktree");
   mkdirSync(main);
@@ -65,6 +75,7 @@ export function fixture(options: { sandbox?: boolean; env?: Record<string, strin
   });
   const claude = program("claude", here("fake-claude.ts"));
 
+  const agentReads = [here("fake-claude.ts"), process.execPath];
   const stage = (
     brief: Record<string, string>,
     more: Partial<StageOptions> & { readPaths?: string[] } = {},
@@ -74,16 +85,14 @@ export function fixture(options: { sandbox?: boolean; env?: Record<string, strin
       jobDir: join(root, "job"),
       worktree,
       branch: "job/1",
+      baseBranch: "main",
       brief: Object.entries(brief).map(([name, content]) => ({ name, content })),
       model: "test-model",
       tokenFile,
       timeLimitMs: 60_000,
       pollMs: 50,
       orcaBin,
-      agent: claudeAgent({
-        bin: claude,
-        readPaths: [here("fake-claude.ts"), process.execPath, ...readPaths],
-      }),
+      agent: claudeAgent({ bin: claude, readPaths: [...agentReads, ...readPaths] }),
       ...rest,
     };
   };
@@ -106,6 +115,9 @@ export function fixture(options: { sandbox?: boolean; env?: Record<string, strin
       });
 
   return {
+    orcaBin,
+    claude,
+    readPaths: agentReads,
     root,
     main,
     worktree,
@@ -116,4 +128,20 @@ export function fixture(options: { sandbox?: boolean; env?: Record<string, strin
     terminals,
     remove: () => rmSync(root, { recursive: true, force: true }),
   };
+}
+
+/** The host's processes whose command line or environment holds `text`. */
+export function processesWith(text: string): number[] {
+  return readdirSync("/proc")
+    .filter((pid) => /^\d+$/.test(pid) && Number(pid) !== process.pid)
+    .filter((pid) =>
+      ["cmdline", "environ"].some((file) => {
+        try {
+          return readFileSync(`/proc/${pid}/${file}`, "utf8").includes(text);
+        } catch {
+          return false;
+        }
+      }),
+    )
+    .map(Number);
 }
