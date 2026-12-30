@@ -291,17 +291,19 @@ describe("what a Stage leaves on the disk", { timeout: 30_000 }, () => {
   });
 
   test.each([
-    ["is too large", { bytes: 64 * 1024, timeoutMs: 60_000 }],
-    ["takes too long", { bytes: 1024 ** 3, timeoutMs: 1 }],
-  ])("nothing is kept of files whose archive %s, and the outcome says so", async (_, limit) => {
-    const f = setup();
-    const outcome = await stage(f, "head -c 3000000 /dev/urandom > big; exit 7", {
-      archiveLimit: limit,
-    });
-    expect(outcome).toMatchObject({ status: "failed", filesDropped: expect.any(String) });
-    expect(outcome).not.toHaveProperty("files");
-    expect(readdirSync(outcome.stageDir).filter((n) => n.startsWith("clone"))).toEqual([]);
-  });
+    ["is too large", "head -c 3000000 /dev/urandom > big", { bytes: 64 * 1024, timeoutMs: 60_000 }],
+    // So many files that the archive cannot be made within the time.
+    ["takes too long", "seq 40000 | xargs touch", { bytes: 1024 ** 3, timeoutMs: 10 }],
+  ])(
+    "nothing is kept of files whose archive %s, and the outcome says so",
+    async (_, make, limit) => {
+      const f = setup();
+      const outcome = await stage(f, `${make}; exit 7`, { archiveLimit: limit });
+      expect(outcome).toMatchObject({ status: "failed", filesDropped: expect.any(String) });
+      expect(outcome).not.toHaveProperty("files");
+      expect(readdirSync(outcome.stageDir).filter((n) => n.startsWith("clone"))).toEqual([]);
+    },
+  );
 
   test.each(["done", "exit 7"])("a folder without permissions does not stay (%s)", async (end) => {
     const f = setup();
