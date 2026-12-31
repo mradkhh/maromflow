@@ -19,34 +19,8 @@ import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import { claudeAgent } from "../../src/worker/agent.ts";
 import { runStage } from "../../src/worker/run-stage.ts";
-import { srtCli } from "../../src/worker/sandbox.ts";
 import { fixture, git, processesWith, WORK } from "./fixture.ts";
-
-/** Why the real sandbox cannot run here, if it cannot. */
-function missing(): string | undefined {
-  const dir = mkdtempSync("/tmp/mf-check-");
-  const settings = join(dir, "srt.json");
-  writeFileSync(
-    settings,
-    JSON.stringify({
-      network: { allowedDomains: [], deniedDomains: [] },
-      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
-    }),
-  );
-  const run = spawnSync(process.execPath, [srtCli, "--settings", settings, "--", "true"], {
-    cwd: dir,
-    encoding: "utf8",
-    timeout: 30_000,
-  });
-  rmSync(dir, { recursive: true, force: true });
-  return run.status === 0 ? undefined : `${run.stderr}`.trim().split("\n").slice(-3).join(" ");
-}
-
-const why = missing();
-if (why && process.env.MAROMFLOW_REQUIRE_SANDBOX) {
-  throw new Error(`the real sandbox is required and cannot run: ${why}`);
-}
-if (why) process.stderr.write(`\nSKIPPED: the tests with the real sandbox cannot run: ${why}\n`);
+import { sandboxMissing } from "./sandbox-here.ts";
 
 /**
  * A writable folder outside those the sandbox hides as a whole. CI makes one; without it the test
@@ -100,7 +74,7 @@ async function listen(server: Server, ...where: [number, string] | [string]) {
   return (server.address() as { port: number }).port;
 }
 
-describe.skipIf(why)("a Worker in the real sandbox", () => {
+describe.skipIf(sandboxMissing)("a Worker in the real sandbox", () => {
   test("commits, and the commits arrive while the token stays outside", async () => {
     const f = setup();
     const seen: string[] = [];
@@ -404,7 +378,7 @@ describe.skipIf(why)("a Worker in the real sandbox", () => {
 });
 
 /** The real token is added on the host to the listed requests, and is nowhere inside. */
-describe.skipIf(why)("the login token of a Worker in the real sandbox", () => {
+describe.skipIf(sandboxMissing)("the login token of a Worker in the real sandbox", () => {
   test("is added on the way out, for the listed requests only, and never comes back", async () => {
     const keys = mkdtempSync(join(homedir(), ".maromflow-test-tls-"));
     cleanup.push(() => rmSync(keys, { recursive: true }));

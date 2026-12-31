@@ -48,6 +48,8 @@ export async function advanceJob(
           : { kind: "failed", why: "maromflow met an error.", detail: message };
     }
     if (ended.kind === "failed") {
+      // A signal to the whole process group also ends the commands a Stage runs.
+      if (signal.aborted) return "wait";
       log(`#${job.issue}: ${stage.title} failed: ${ended.detail ?? ended.why}`);
       // Orca closing under a Stage is not the Stage's failure.
       if (!(await orcaRunning(context.orcaBin))) return "wait";

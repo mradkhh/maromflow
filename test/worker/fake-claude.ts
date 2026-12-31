@@ -1,5 +1,6 @@
-// A stand-in for Claude Code, scripted by the Job brief: it runs `script.sh` as its first turn and
-// `reminder.sh` when a message is typed into it, and fires the hooks of its settings file.
+// A stand-in for Claude Code, scripted by files of the Job brief, or of the folder FAKE_SCRIPTS:
+// it runs `script.sh` as its first turn and `reminder.sh` when a message is typed into it, and
+// fires the hooks of its settings file.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -21,7 +22,8 @@ const fire = (event: string, input: object = {}) =>
   });
 
 function turn(name: string) {
-  const script = join(brief, name);
+  const inBrief = join(brief, name);
+  const script = existsSync(inBrief) ? inBrief : join(process.env.FAKE_SCRIPTS ?? brief, name);
   fire("UserPromptSubmit");
   const env = { ...process.env, BRIEF: brief, OUT: out, RESULT: result };
   const code = existsSync(script)

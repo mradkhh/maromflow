@@ -1,0 +1,248 @@
+/**
+ * The main test seam: the whole Router as a process of its own, against a fake GitHub, a fake
+ * `orca` command and a scripted fake agent, with real git and a clock the test moves.
+ */
+import { type ChildProcess, spawn } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { commitFile, type FakeIssue, hostGit, startFakeGitHub } from "../fake-github/server.ts";
+import { processesWith, program } from "../worker/fixture.ts";
+
+export const OWNER = { login: "octo-owner", type: "User" } as const;
+export const STRANGER = { login: "someone-else", type: "User" } as const;
+export const ENTRY = "ready-for-agent";
+export const CONFIG = { baseBranch: "main", entryLabel: ENTRY };
+
+const here = (name: string) => fileURLToPath(new URL(name, import.meta.url));
+
+/** A script of the fake agent: commits one file and writes a `done` result. */
+export const WORK = `
+set -e
+echo work > work.txt
+git add -A
+git commit -qm "Add work.txt"
+echo '{"status":"done","summary":"Added work.txt."}' > "$RESULT"
+`;
+
+export interface WorldOptions {
+  /** Merged over the Policy of the test. */
+  policy?: Record<string, unknown>;
+  /** The Repo config on the default branch. */
+  repoConfig?: object | string;
+  /** Run Workers in the real sandbox. */
+  sandbox?: boolean;
+}
+
+export type World = Awaited<ReturnType<typeof world>>;
+
+const worlds: { remove(): Promise<void> }[] = [];
+export async function removeWorlds(): Promise<void> {
+  for (const made of worlds.splice(0)) await made.remove();
+}
+
+export async function world(options: WorldOptions = {}) {
+  const github = await startFakeGitHub();
+  const root = mkdtempSync(join(homedir(), ".maromflow-test-"));
+  const dir = (name: string) => {
+    const path = join(root, name);
+    mkdirSync(path);
+    return path;
+  };
+  const [configDir, orcaDir, scripts] = [dir("config"), dir("orca"), dir("scripts")];
+
+  /** Commits files to a branch of the repository on GitHub, made from `from` if it is new. */
+  function onGitHub(branch: string, files: Record<string, string>, from = branch): void {
+    const other = mkdtempSync(join(github.root, "other-"));
+    hostGit(github.root, "clone", "--quiet", github.bare, other);
+    hostGit(other, "checkout", "--quiet", "-B", branch, `origin/${from}`);
+    for (const [path, content] of Object.entries(files)) commitFile(other, path, content);
+    hostGit(other, "push", "--quiet", "origin", branch);
+  }
+  const text = (value: object | string) =>
+    typeof value === "string" ? value : JSON.stringify(value);
+  onGitHub("main", { ".maromflow.json": text(options.repoConfig ?? CONFIG) });
+
+  const checkout = join(root, "checkout");
+  hostGit(root, "clone", "--quiet", github.bare, checkout);
+  hostGit(checkout, "config", "user.name", "Test Owner");
+  hostGit(checkout, "config", "user.email", "owner@example.com");
+
+  writeFileSync(join(configDir, "claude-token"), "sk-ant-oat01-test\n", { mode: 0o600 });
+  copyFileSync(github.app.keyFile, join(configDir, "github-app.pem"));
+  chmodSync(join(configDir, "github-app.pem"), 0o600);
+  const policy = {
+    repository: github.repository,
+    checkout,
+    owner: OWNER.login,
+    app: { id: github.app.appId, installationId: github.app.installationId },
+    tokenFile: "claude-token",
+    stages: { build: { model: "test-model", effort: "low" } },
+    ...options.policy,
+  };
+  writeFileSync(join(configDir, "policy.json"), JSON.stringify(policy));
+
+  const orcaBin = program(root, "fake-orca", here("../worker/fake-orca.ts"), {
+    FAKE_ORCA_DIR: orcaDir,
+    ...(!options.sandbox && { FAKE_ORCA_DIRECT: "1" }),
+  });
+  const bin = program(root, "claude", here("../worker/fake-claude.ts"), { FAKE_SCRIPTS: scripts });
+  const agent = {
+    bin,
+    readPaths: [here("../worker/fake-claude.ts"), process.execPath, scripts],
+  };
+  const script = (content: string) => writeFileSync(join(scripts, "script.sh"), content);
+  script(WORK);
+
+  const routers: ChildProcess[] = [];
+
+  /** Starts a Router. `idle` resolves each time it has done all it can and sleeps. */
+  function start() {
+    const args = { configDir, apiUrl: github.apiUrl, gitUrl: github.url, orcaBin, agent };
+    const child = spawn(process.execPath, [here("drive.ts"), JSON.stringify(args)], {
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    });
+    routers.push(child);
+    let log = "";
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+      log += chunk;
+    });
+    const sleeps: number[] = [];
+    let waiting: (() => void) | undefined;
+    let code: number | null | undefined;
+    child.on("message", ({ sleeping }: { sleeping: number }) => {
+      sleeps.push(sleeping);
+      waiting?.();
+    });
+    const exited = new Promise<number | null>((resolve) =>
+      child.on("close", (status) => {
+        code = status;
+        waiting?.();
+        resolve(status);
+      }),
+    );
+    let asked = 0;
+
+    /** How long the Router now sleeps. */
+    async function idle(): Promise<number> {
+      while (sleeps.length === 0) {
+        if (code !== undefined) throw new Error(`the Router ended (${code}):\n${log}`);
+        await new Promise<void>((resolve) => {
+          waiting = resolve;
+        });
+      }
+      asked = sleeps.shift() as number;
+      return asked;
+    }
+
+    return {
+      idle,
+      exited,
+      log: () => log,
+      /** Moves the clock, by default to the end of the sleep, and waits for the next one. */
+      async tick(ms = asked): Promise<number> {
+        child.send({ advance: ms });
+        return idle();
+      },
+      kill: (signal: NodeJS.Signals = "SIGTERM") => child.kill(signal),
+      async stop(signal: NodeJS.Signals = "SIGTERM"): Promise<number | null> {
+        child.kill(signal);
+        return exited;
+      },
+    };
+  }
+
+  /** What Orca was asked to open for Workers. */
+  const terminals = () => {
+    const created = join(orcaDir, "created");
+    if (!existsSync(created)) return [];
+    return readFileSync(created, "utf8")
+      .trim()
+      .split("\n")
+      .map((handle) => {
+        const file = join(orcaDir, `${handle}.json`);
+        const { worktree, command } = JSON.parse(readFileSync(file, "utf8"));
+        const launchFile = (command as string).match(/'([^']*launch\.json)'/)?.[1] as string;
+        return {
+          worktree: worktree as string,
+          closed: existsSync(`${file}.closed`),
+          launch: JSON.parse(readFileSync(launchFile, "utf8")) as {
+            stageDir: string;
+            allowedHosts: string[];
+            argv: string[];
+          },
+        };
+      });
+  };
+
+  /** The files of the Job brief that the Worker in the n-th terminal was given. */
+  const brief = (n = 0) => {
+    const folder = join(terminals()[n]?.launch.stageDir as string, "brief");
+    return Object.fromEntries(
+      readdirSync(folder).map((name) => [name, readFileSync(join(folder, name), "utf8")]),
+    );
+  };
+
+  /** An issue with the entry label. */
+  function ticket(number: number, more: Partial<FakeIssue> = {}): FakeIssue {
+    const issue = github.addIssue({ number, title: `Ticket ${number}`, body: "Do it.", ...more });
+    github.label(number, ENTRY);
+    return issue;
+  }
+
+  const worktreeCreations = () => {
+    const file = join(orcaDir, "worktrees");
+    if (!existsSync(file)) return [];
+    return readFileSync(file, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+  };
+
+  const made = {
+    github,
+    root,
+    configDir,
+    checkout,
+    orcaDir,
+    scripts,
+    script,
+    onGitHub,
+    start,
+    terminals,
+    brief,
+    ticket,
+    worktreeCreations,
+    /** The bodies of the comments on an issue. */
+    reports: (issue: number) => github.comments(issue).map((comment) => comment.body),
+    orcaClosed(closed: boolean): void {
+      const flag = join(orcaDir, "closed");
+      if (closed) writeFileSync(flag, "");
+      else rmSync(flag, { force: true });
+    },
+    async remove(): Promise<void> {
+      for (const router of routers) router.kill("SIGKILL");
+      for (const pid of processesWith(root)) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+      await github.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+  worlds.push(made);
+  return made;
+}

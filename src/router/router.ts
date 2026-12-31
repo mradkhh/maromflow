@@ -110,8 +110,11 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       if (issue.pull_request) continue;
       const job = readJob(configDir, issue.number);
       if (job?.status === "open") return [job, issue];
-      if (job) continue;
       const subject = `#${issue.number}`;
+      if (job) {
+        note(subject, `#${issue.number}: its Job is ${job.status}`);
+        continue;
+      }
       if (issue.parent_issue_url) {
         note(subject, `#${issue.number} is a child ticket; its label starts nothing`);
       } else if (issue.sub_issues_summary?.total) {
