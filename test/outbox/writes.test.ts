@@ -36,6 +36,16 @@ describe.concurrent("draft pull request", () => {
     t.expect(github.pulls).toHaveLength(1);
   });
 
+  test("has a description that GitHub takes, however long the text was", async (t) => {
+    const { github, job } = await setUp(t);
+    await job().push();
+    await job().openDraftPullRequest({ ...PULL, body: "<a ".repeat(30_000) });
+    const body = github.pulls[0]?.body ?? "";
+    t.expect(body.length).toBeLessThanOrEqual(65_536);
+    t.expect(body).toContain("Closes #7");
+    t.expect(body).toContain("(Cut here");
+  });
+
   test("is not opened twice when the answer was lost", async (t) => {
     const { github, job } = await setUp(t);
     await job().push();

@@ -176,6 +176,10 @@ export async function startFakeGitHub(
     return { status: 200, body: items.slice(start, start + size), headers };
   }
 
+  /** GitHub's limit for a comment and for the description of a pull request. */
+  const tooLong = (body: unknown) => [...String(body)].length > 65_536;
+  const tooLongAnswer: Answer = { status: 422, body: { message: "Body is too long" } };
+
   function graphql(query: string, variables: Record<string, unknown>): Answer {
     const ok = (data: object): Answer => ({ status: 200, body: { data } });
     // As GitHub does it: the refused field is null, next to the errors.
@@ -317,6 +321,7 @@ export async function startFakeGitHub(
       const list = comments.get(number) ?? [];
       comments.set(number, list);
       if (method === "GET") return page(list, at);
+      if (tooLong(body.body)) return tooLongAnswer;
       const comment = addComment(number, bot, body.body as string);
       writes.push(`comment #${number}`);
       return { status: 201, body: comment };
@@ -340,6 +345,7 @@ export async function startFakeGitHub(
         );
         return page(found.map(shape), at);
       }
+      if (tooLong(body.body)) return tooLongAnswer;
       const { head, base } = body as { head: string; base: string };
       if (!branchHead(head) || !branchHead(base)) {
         return { status: 422, body: { message: "Validation Failed" } };
