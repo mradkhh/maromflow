@@ -49,12 +49,15 @@ async function run(w: World, done: () => boolean, ticks = 10) {
 }
 
 const published = (w: World) => () => w.github.pulls.length > 0;
-const stopped = (w: World) => () => w.reports(1).at(-1)?.includes("the Job is stopped") === true;
+const gated = (w: World) => () =>
+  w.reports(1).at(-1)?.includes("waiting for you at a Gate") === true;
 
 /** The markers of the reports, as `stage attempt`. */
 const rounds = (w: World) =>
   w.reports(1).map((body) =>
     body
+      // A Gate's report has a name of its own in each Gate.
+      .replace(/\.gate-\w+/, ".gate")
       .match(/stage=(\S+) attempt=(\d+)/)
       ?.slice(1)
       .join(" "),
@@ -110,11 +113,11 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     expect(w.github.pulls[0]?.body).toContain("Changed after a failed check:** F");
   });
 
-  test("stops at the limit with no push and no PR, with a report for every round", async () => {
+  test("opens a Gate at the limit, with no push and no PR and a report for every round", async () => {
     const w = await withRepo({ verify: "exit 3" });
     w.script(workers(commit("try-$RANDOM.txt", "Tried.")));
     w.ticket(1);
-    const router = await run(w, stopped(w), 0);
+    const router = await run(w, gated(w), 0);
     for (let tick = 0; tick < 3; tick++) await router.tick();
 
     expect(rounds(w)).toEqual([
@@ -124,9 +127,9 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
       "fix 1",
       "verify 2",
       "fix 2",
-      "verify 3",
+      "verify.gate 3",
     ]);
-    expect(w.reports(1).at(-1)).toMatch(/Verify: the Job is stopped[\s\S]*exit code 3/);
+    expect(w.reports(1).at(-1)).toMatch(/Verify: waiting for you at a Gate[\s\S]*exit code 3/);
     expect(w.reports(1).at(-1)).toContain("Failed attempts: 3.");
     expect(w.terminals()).toHaveLength(3);
     expect(w.github.writes.every((write) => write === "comment #1")).toBe(true);
@@ -139,12 +142,12 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     const w = await withRepo({ verify: "false" });
     w.script(workers(fix));
     w.ticket(1);
-    const router = await run(w, stopped(w));
+    const router = await run(w, gated(w));
     for (let tick = 0; tick < 3; tick++) await router.tick();
 
     // One failed Verify and two failed fix Workers.
     expect(w.terminals()).toHaveLength(3);
-    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "fix 2"]);
+    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "fix.gate 2"]);
     expect(w.reports(1).at(-1)).toContain("Failed attempts: 3.");
     expect(w.github.pulls).toEqual([]);
   });
@@ -153,10 +156,10 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     const w = await withRepo({ verify: "false" });
     w.script(workers(`echo '{"status":"blocked","summary":"The base is broken."}' > "$RESULT"`));
     w.ticket(1);
-    await run(w, stopped(w), 0);
+    await run(w, gated(w), 0);
     // The Outbox breaks the word "Fix" invisibly, as it does every closing keyword.
     expect(w.reports(1).at(-1)?.replaceAll("\u200B", "")).toMatch(
-      /Fix: the Job is stopped[\s\S]*The base is broken\./,
+      /Fix: waiting for you at a Gate[\s\S]*The base is broken\./,
     );
     expect(w.github.pulls).toEqual([]);
   });
@@ -175,7 +178,7 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
       { policy: { limits: { scriptSeconds: 3, attempts: 1 } } },
     );
     w.ticket(1);
-    await run(w, stopped(w), 0);
+    await run(w, gated(w), 0);
 
     expect(w.reports(1).at(-1)).toContain("The verify command ran out of time.");
     const [verify] = w.runs(1);
@@ -187,9 +190,11 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     const w = await withRepo({ verify: "true" }, { policy: { limits: { attempts: 2 } } });
     writeFileSync(join(w.scripts, "no-sandbox"), "");
     w.ticket(1);
-    await run(w, stopped(w), 1);
+    await run(w, gated(w), 1);
 
-    expect(w.reports(1).at(-1)).toMatch(/Verify: the Job is stopped[\s\S]*maromflow met an error/);
+    expect(w.reports(1).at(-1)).toMatch(
+      /Verify: waiting for you at a Gate[\s\S]*maromflow met an error/,
+    );
     // No fix Worker.
     expect(w.terminals()).toHaveLength(1);
     expect(w.github.pulls).toEqual([]);
@@ -274,7 +279,10 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
       { policy: { limits: { attempts: 1 } } },
     );
     w.ticket(1);
-    await run(w, stopped(w), 0);
+    const router = await run(w, gated(w), 0);
+    // While the Job waits, its cache stays for a "retry"; it goes when the Job ends.
+    await w.answer("stop", "yes");
+    await router.tick(2000);
 
     const job = join(w.configDir, "jobs", "1");
     const left = readdirSync(job, { recursive: true, encoding: "utf8" });
@@ -300,7 +308,7 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
       { policy: { limits: { attempts: 1, scriptSeconds: 2 } } },
     );
     w.ticket(1);
-    await run(w, stopped(w), 0);
+    await run(w, gated(w), 0);
     const steps = w.runs(1).map(({ dir }) => dir.split("/").at(-1));
     expect(steps.filter((step) => step === "install-again")).toHaveLength(0);
     expect(w.reports(1).at(-1)).toContain("The install command ran out of time.");
@@ -347,10 +355,10 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
       { policy: { limits: { attempts: 2 } } },
     );
     w.ticket(1);
-    await run(w, stopped(w), 1);
+    await run(w, gated(w), 1);
     expect(w.reports(1)).toEqual([
       expect.stringMatching(
-        /Prepare: the Job is stopped[\s\S]*install command failed with exit code 5/,
+        /Prepare: waiting for you at a Gate[\s\S]*install command failed with exit code 5/,
       ),
     ]);
     expect(w.reports(1)[0]).not.toContain("registry");

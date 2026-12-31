@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { git, gitAsk, gitOk } from "../outbox/git.ts";
-import type { GitHubClient } from "../outbox/github.ts";
+import { type GitHubClient, GitHubError } from "../outbox/github.ts";
 import type { JobOutbox } from "../outbox/index.ts";
 import { readMarker } from "../outbox/marker.ts";
 import { neutraliseCommit } from "../outbox/neutralise.ts";
@@ -17,6 +17,7 @@ import { runStage } from "../worker/run-stage.ts";
 import { type baseBranches, baseRef } from "./base.ts";
 import { brief, type Failure, type Issue } from "./brief.ts";
 import { type JobState, jobDir, type StageName } from "./state.ts";
+import { takeOut } from "./takeout.ts";
 
 export interface StageContext {
   configDir: string;
@@ -39,14 +40,17 @@ export interface StageContext {
 export type Ended =
   | { kind: "done"; report: string; summary?: string; next?: StageName }
   /** The Job cannot go on, and another attempt would not help. */
-  | { kind: "stop"; why: string }
-  /** Another attempt may help. `why` goes to GitHub, `detail` stays here. */
-  | { kind: "failed"; why: string; detail?: string }
+  | { kind: "stop"; why: string; detail?: string; workflow?: string[] }
+  /**
+   * Another attempt may help. `why` goes to GitHub, `detail` stays here, and `output` is a file
+   * that holds more.
+   */
+  | { kind: "failed"; why: string; detail?: string; output?: string }
   /**
    * The Job's code did not pass, or could not be fixed. Counted over all rounds. With a `report`
    * a fix Worker is next; without one the Stage runs again.
    */
-  | { kind: "rejected"; why: string; detail?: string; report?: string }
+  | { kind: "rejected"; why: string; detail?: string; output?: string; report?: string }
   | { kind: "limit" }
   | { kind: "interrupted" };
 
@@ -72,7 +76,7 @@ async function worktrees(checkout: string): Promise<{ path: string; branch?: str
 }
 
 /** The folder of the worktree that has `branch` checked out. */
-async function worktreeOf(checkout: string, branch: string): Promise<string | undefined> {
+export async function worktreeOf(checkout: string, branch: string): Promise<string | undefined> {
   return (await worktrees(checkout)).find((worktree) => worktree.branch === branch)?.path;
 }
 
@@ -156,7 +160,8 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
     if (checked.ended === "interrupted") return { kind: "interrupted" };
     if (checked.failed) {
       const { how, output } = checked.failed;
-      return { kind: "failed", why: `The install command ${how}.`, detail: `see ${output}` };
+      const why = `The install command ${how}.`;
+      return { kind: "failed", why, detail: `see ${output}`, output };
     }
   }
   // A worktree of an earlier attempt may start at an older commit of the base.
@@ -212,7 +217,9 @@ async function stageBrief(context: StageContext, job: JobState, failure?: Failur
   );
   const report = comments.findLast((comment) => {
     const marker = comment.user?.login === bot ? readMarker(comment.body) : undefined;
-    return marker?.kind === "report" && marker.job === String(job.issue);
+    // Not a Gate's report or an answer's record, whose names have a dot.
+    const stage = marker?.kind === "report" && !marker.stage.includes(".");
+    return stage && marker.job === String(job.issue);
   });
   // The owner's only: anyone can comment.
   const owners = comments
@@ -222,7 +229,8 @@ async function stageBrief(context: StageContext, job: JobState, failure?: Failur
         comment.user.login.toLowerCase() === policy.owner.toLowerCase(),
     )
     .map((comment) => comment.body ?? "");
-  return brief(issue, owners, report?.body, context.config, failure);
+  const owner = job.note && { note: job.note, fix: job.stage === "fix" };
+  return brief(issue, owners, report?.body, context.config, failure, owner);
 }
 
 /** Runs the Worker of Build or of Fix, and says how it ended. */
@@ -274,14 +282,17 @@ async function work(
     if (outcome.reason === "interrupted") return { kind: "interrupted" };
     // A fix Worker that fails counts against the Job's code, unless the host did not work.
     const kind = failure && outcome.reason !== "error" ? "rejected" : "failed";
-    return { kind, why: `The Worker failed: ${outcome.reason}.`, detail: outcome.detail };
+    const why = `The Worker failed: ${outcome.reason}.`;
+    return { kind, why, detail: outcome.detail };
   }
   const { status, summary } = outcome.result;
   if (status === "blocked") return { kind: "stop", why: `The Worker is blocked.\n\n${summary}` };
-  if (outcome.commits.length === 0) {
+  // With the workflow changes taken out there may be nothing left to do.
+  if (outcome.commits.length === 0 && !job.note?.tookOut) {
     const why = "The Worker ended without a commit.";
     return { kind: failure ? "rejected" : "failed", why };
   }
+  delete job.note;
   return { kind: "done", summary, report: `${summary}\n\nCommits: ${outcome.commits.length}` };
 }
 
@@ -291,18 +302,46 @@ const build = (context: StageContext, job: JobState) => work(context, job, conte
 const OUTPUT_FOR_FIX = 32 * 1024;
 
 async function fix(context: StageContext, job: JobState): Promise<Ended> {
-  if (!job.failed) return { kind: "done", report: "No failure is on record.", next: "verify" };
-  const { command, how, output } = job.failed;
-  let text = "(it is no longer there)";
-  try {
-    text = outputTail(readFileSync(output, "utf8"), OUTPUT_FOR_FIX);
-  } catch {}
-  const ended = await work(context, job, context.policy.fix, { command, how, output: text });
+  if (!job.failed && !job.note) {
+    return { kind: "done", report: "No failure is on record.", next: "verify" };
+  }
+  if (job.note?.takeOut) await takeOutWorkflows(context, job, job.note.takeOut);
+  let failure: Failure | undefined;
+  if (job.failed) {
+    const { command, how, output } = job.failed;
+    let text = "(it is no longer there)";
+    try {
+      text = outputTail(readFileSync(output, "utf8"), OUTPUT_FOR_FIX);
+    } catch {}
+    failure = { command, how, output: text };
+  }
+  const why = failure ? "after a failed check" : "at the owner's request";
+  const ended = await work(context, job, context.policy.fix, failure);
   // The description of the pull request starts with Build's, which is no longer the whole truth.
   if (ended.kind === "done") {
-    ended.summary = `${job.summary ?? ""}\n\n**Changed after a failed check:** ${ended.summary}`;
+    ended.summary = `${job.summary ?? ""}\n\n**Changed ${why}:** ${ended.summary}`;
   }
   return ended;
+}
+
+/** Unless GitHub already has the branch: the owner has then pushed it, and it stays as it is. */
+async function takeOutWorkflows(context: StageContext, job: JobState, files: string[]) {
+  const { github, policy, configDir } = context;
+  const worktree = await worktreeOf(policy.checkout, job.branch);
+  if (worktree === undefined || !job.note) return;
+  const branch = job.branch.split("/").map(encodeURIComponent).join("/");
+  try {
+    await github.request("GET", `${github.repoPath}/git/ref/heads/${branch}`);
+    delete job.note.takeOut;
+    return;
+  } catch (error) {
+    if (!(error instanceof GitHubError && error.status === 404)) throw error;
+  }
+  const base = baseRef(job.base);
+  const dir = jobDir(configDir, job.issue);
+  await takeOut({ worktree, branch: job.branch, base, files, jobDir: dir, issue: job.issue });
+  delete job.note.takeOut;
+  job.note.tookOut = files;
 }
 
 async function verify(context: StageContext, job: JobState): Promise<Ended> {
@@ -321,7 +360,7 @@ async function verify(context: StageContext, job: JobState): Promise<Ended> {
     const { step, how, output } = checked.failed;
     // The output stays here: it can hold what must not be public.
     const why = `The ${step} command ${how}.`;
-    return { kind: "rejected", why, detail: `see ${output}`, report: why };
+    return { kind: "rejected", why, detail: `see ${output}`, output, report: why };
   }
   job.verified = checked.commit;
   delete job.failed;
