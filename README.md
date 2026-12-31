@@ -46,6 +46,8 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
 
 `allowedHosts` (optional) lists what a Worker may reach besides its model's API.
 
+A Job stops, with a report where one can still be sent, when its Stage keeps failing, when GitHub refuses one of its writes, or when its writes keep failing for some eight hours while the rest of GitHub answers. The next Job then runs.
+
 A stopped or finished Job is not run again. Its state is in `jobs/<issue>/` of the config folder.
 
 ## Development
