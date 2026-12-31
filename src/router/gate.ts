@@ -34,6 +34,8 @@ export interface Stopped {
   detail?: string | undefined;
   /** The file with the whole output, when there is one. */
   output?: string | undefined;
+  /** Of `detail`, the start says the most. */
+  fromStart?: true | undefined;
   workflow?: string[] | undefined;
   worktree?: string | undefined;
   checkout: string;
@@ -59,7 +61,11 @@ export function openGate(configDir: string, job: JobState, stopped: Stopped): Fa
     why,
     tried: job.tried ?? [],
     ...(detail !== undefined &&
-      file !== undefined && { error: { text: detail.slice(-ERROR_CHARS), file } }),
+      file !== undefined && {
+        error: stopped.fromStart
+          ? { text: detail.slice(0, ERROR_CHARS), file, fromStart: true as const }
+          : { text: detail.slice(-ERROR_CHARS), file },
+      }),
     ...(workflow !== undefined && { workflow, checkout }),
     ...(worktree !== undefined && { worktree }),
   };
@@ -145,9 +151,11 @@ export function resume(job: JobState, stage: StageName, note?: Note): void {
     if (!note || job.report.next === "build" || job.report.next === "fix") return;
     delete job.report;
     job.stage = "fix";
-  } else if (job.note) {
-    // A note that no Worker has finished with yet goes to the next one.
-    job.stage = stage === "prepare" || stage === "build" ? stage : "fix";
+  } else if (job.note && !job.note.had) {
+    // A note that no Worker has finished with yet goes to the next one. A Review that left
+    // nothing open, being blocked or having failed, runs again with it.
+    const same = stage === "prepare" || stage === "build" || (stage === "review" && !job.findings);
+    job.stage = same ? stage : "fix";
   } else {
     // The owner may have repaired what the check ran on, so it runs before any Worker.
     job.stage = stage === "fix" ? "verify" : stage;

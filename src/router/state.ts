@@ -26,7 +26,8 @@ export interface FailureGate extends GateBase {
   why: string;
   /** The Job's attempts so far, each with its outcome. */
   tried: string[];
-  error?: { text: string; file: string };
+  /** `fromStart`: its start says the most, not its end. */
+  error?: { text: string; file: string; fromStart?: true };
   /** The CI workflow files of a refused push; empty when GitHub did not name them. */
   workflow?: string[];
   /** The checkout, where the owner can push such a branch. */
@@ -110,7 +111,7 @@ export type Unsent = ({ stage: string; attempt: number; text: string } | { unlab
   notBefore?: number;
 };
 
-/** What the owner sent the Job back with, until a Worker that had it has ended "done". */
+/** What the owner sent the Job back with, until a Review has given its verdict. */
 export interface Note {
   text: string;
   /** Why maromflow had asked. */
@@ -118,6 +119,8 @@ export interface Note {
   /** CI workflow files whose changes are to leave the branch before the next Worker. */
   takeOut?: string[];
   tookOut?: string[];
+  /** A Worker that had it has ended "done". The note stays until a Review has given its verdict. */
+  had?: true;
 }
 
 /** What the Router keeps of one Job, in the Job's folder under the config folder. */
@@ -138,6 +141,8 @@ export interface JobState {
   reviewFailures?: number;
   /** The open findings of the last Review, for the fix Worker. */
   findings?: Finding[];
+  /** The commit that last failed Verify or got findings. A fix Worker's commits lead past it. */
+  rejectedAt?: string;
   /** The commit that a Review left no finding open on. Only this one is published. */
   reviewed?: string;
   /** The last failure of Verify, for the fix Worker. */

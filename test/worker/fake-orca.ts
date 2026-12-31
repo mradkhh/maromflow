@@ -147,6 +147,12 @@ if (sub === "create") {
     reply({ ok: false, error: { code: "internal" } });
     process.exit(1);
   }
+  // A test acts while a Stage's terminal is closing, between the Stage's result and its end.
+  if (sub === "close" && existsSync(join(dir, "slow-close"))) {
+    rmSync(join(dir, "slow-close"));
+    writeFileSync(join(dir, "closing"), "");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+  }
   if (sub === "close") {
     if (alive(pid)) process.kill(-pid, "SIGHUP");
     writeFileSync(`${state}.closed`, "");

@@ -156,7 +156,10 @@ export async function advanceJob(
             : { kind: "failed", why: "maromflow met an error.", detail: explain(error) };
       }
     }
-    if (ended.kind === "failed" || ended.kind === "rejected") {
+    const verdict = ended.kind === "rejected" && ended.verdict;
+    if (ended.kind === "rejected" && verdict) {
+      log(`#${job.issue}: ${stage.title}: ${ended.why}`);
+    } else if (ended.kind === "failed" || ended.kind === "rejected") {
       // A signal to the whole process group also ends the commands a Stage runs.
       if (signal.aborted) return "wait";
       log(`#${job.issue}: ${stage.title} failed: ${ended.detail ?? ended.why}`);
@@ -230,7 +233,8 @@ export async function advanceJob(
         if (count >= limit) {
           const tail = `\n\nFailed attempts: ${count}. maromflow's log has the details.`;
           const said = ended.public === undefined ? {} : { public: `${ended.public}${tail}` };
-          await stop({ ...ended, why: `${ended.why}${tail}`, ...said });
+          const fromStart = ended.verdict && { fromStart: true as const };
+          await stop({ ...ended, why: `${ended.why}${tail}`, ...said, ...fromStart });
           break;
         }
         if (ended.report === undefined) {

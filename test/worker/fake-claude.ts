@@ -5,6 +5,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+// An agent that cannot start.
+if (existsSync(join(process.env.FAKE_SCRIPTS ?? "", "no-start"))) process.exit(1);
+
 const args = process.argv.slice(2);
 const message = args.at(-1) as string;
 const brief = message.match(/Read the Job brief in (\S+),/)?.[1] as string;

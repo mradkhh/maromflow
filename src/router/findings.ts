@@ -1,9 +1,10 @@
 /** The findings of a Review as text: for the issue, the Gate and the fix Worker. */
+import { neutralise } from "../outbox/neutralise.ts";
 import type { Finding } from "../worker/stage-result.ts";
 import { quoted } from "./decision.ts";
 
-/** Room for what neutralising adds, below GitHub's limit for a comment. */
-const MAX_PUBLIC_CHARS = 40_000;
+/** Below GitHub's limit for a comment, with room for what stands around the findings. */
+const MAX_PUBLIC_CHARS = 55_000;
 
 /** Each finding under a number, its words marked as a Worker's. */
 export function findingsText(findings: Finding[]): string {
@@ -15,8 +16,17 @@ export function findingsText(findings: Finding[]): string {
     .join("\n\n");
 }
 
-export function publicFindings(findings: Finding[]): string {
-  const text = findingsText(findings);
-  if (text.length <= MAX_PUBLIC_CHARS) return text;
-  return `${text.slice(0, MAX_PUBLIC_CHARS)}\n\n(Cut here. The fix Worker gets all of them.)`;
+/**
+ * The findings for a report: as many of the first as still fit once the Outbox has made them
+ * inert, which adds characters.
+ */
+export function publicFindings(findings: Finding[], repository: string): string {
+  for (let shown = findings.length; ; shown--) {
+    const left = findings.length - shown;
+    const note = left
+      ? `\n\n${left} more findings are left out here. The fix Worker gets all.`
+      : "";
+    const text = `${findingsText(findings.slice(0, shown))}${note}`;
+    if (shown === 0 || neutralise(text, repository).length <= MAX_PUBLIC_CHARS) return text;
+  }
 }

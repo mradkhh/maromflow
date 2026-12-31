@@ -34,7 +34,8 @@ export async function readSkill(checkout: string, ref: string, path: string): Pr
       continue;
     }
     const name = [...at, part].join("/");
-    const listed = await gitOk(["-C", checkout, "ls-tree", "-z", ref, "--", name]);
+    const tree = ["ls-tree", "--full-tree", "-z", ref, "--", name];
+    const listed = await gitOk(["-C", checkout, "--literal-pathspecs", ...tree]);
     const [, mode, sha] = listed.match(/^(\d+) \w+ ([0-9a-f]+)\t/) ?? [];
     if (!mode || !sha) return { problem: "does not exist" };
     if (mode !== "120000") {

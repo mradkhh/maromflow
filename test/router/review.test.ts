@@ -401,8 +401,325 @@ fi`);
     expect(w.github.pulls).toHaveLength(1);
     expect(w.brief(2)["owner.md"]).toContain("mind the edges");
     expect(w.brief(2)["findings.md"]).toContain("> Wrong.");
-    expect(w.brief(3)["owner.md"]).toBeUndefined();
+    // The Review reads the note too, and its verdict ends it.
+    expect(w.brief(3)["owner.md"]).toContain("mind the edges");
     expect(state(w)).toMatchObject({ reviewFailures: 0 });
+    expect(state(w)).not.toHaveProperty("note");
+  });
+
+  /** A fix Worker that changes nothing when the owner's note is there. */
+  const agrees = `if [ -f "$BRIEF/owner.md" ]; then\n${done()}\nelse\n${commit("fixed.txt")}\nfi`;
+
+  test("lets the owner's note dismiss a finding", async () => {
+    const w = await world({ policy: { limits: { attempts: 1 } } });
+    w.script(workers(agrees));
+    w.review(
+      reviews(
+        w,
+        open("Wrong."),
+        `if grep -q "not wrong" "$BRIEF/owner.md"; then\n${CLEAN}\nelse\n${open("Wrong.")}\nfi`,
+      ),
+    );
+    w.ticket(1);
+    const router = await run(w, gated(w), 0);
+    await w.answer("retry it is not wrong");
+    await router.tick(2000);
+
+    expect(w.github.pulls).toHaveLength(1);
+    expect(w.gates()).toHaveLength(1);
+    expect(w.brief(3)["instructions.md"]).toContain("what the owner dismisses in it is no finding");
+    expect(w.github.pulls[0]?.body).not.toContain("Changed");
+    expect(rounds(w).slice(-4)).toEqual(["fix 1", "verify 2", "review 2", "publish 1"]);
+  });
+
+  test("gives the note to no Worker once a Review has given its verdict", async () => {
+    const w = await world({ policy: { limits: { attempts: 2 } } });
+    w.script(workers(commit("fixed.txt")));
+    w.review(reviews(w, open("One."), open("Two."), open("Three."), CLEAN));
+    w.ticket(1);
+    const router = await run(w, gated(w), 0);
+    await w.answer("retry mind the edges");
+    await router.tick(2000);
+    await router.tick(2 * MINUTES);
+
+    expect(w.github.pulls).toHaveLength(1);
+    const notes = w.terminals().map((_, n) => w.brief(n)["owner.md"] !== undefined);
+    // Build, Review, fix, Review; then the noted fix, its Review, and a fix and Review without it.
+    expect(notes).toEqual([false, false, false, false, true, true, false, false]);
+  });
+
+  test("counts a second empty fix on the same note", async () => {
+    const w = await withRepo({ verify: "false" }, { policy: { limits: { attempts: 2 } } });
+    w.script(workers(done()));
+    w.ticket(1);
+    const router = await run(w, gated(w), 0);
+    for (let tick = 0; tick < 2; tick++) await router.tick();
+    const before = w.terminals().length;
+    await w.answer("retry it is fine as it is");
+    await router.tick(2000);
+    for (let tick = 0; tick < 2; tick++) await router.tick(2 * MINUTES);
+
+    expect(w.gates()).toHaveLength(2);
+    // The first empty fix went on to Verify, which failed; the second one counted, and so the Gate
+    // is the fix Worker's.
+    expect(rounds(w).at(-1)).toMatch(/^fix\.gate /);
+    expect(w.terminals()).toHaveLength(before + 2);
+    expect(state(w)).toMatchObject({ verifyFailures: 2 });
+  });
+
+  test("runs a blocked Review again with the owner's note", async () => {
+    const w = await world();
+    w.review(reviews(w, result({ status: "blocked", summary: "Which colour?" }), CLEAN));
+    w.ticket(1);
+    const router = await run(w, gated(w), 0);
+    await w.answer("retry blue");
+    await router.tick(2000);
+
+    expect(w.github.pulls).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(3);
+    expect(w.brief(2)["diff.md"]).toBeDefined();
+    expect(w.brief(2)["owner.md"]).toContain("blue");
+  });
+
+  test.each([
+    ["Orca closes", "close"],
+    ["maromflow is told to stop", "signal"],
+  ])("keeps the findings of a finished Review when %s", async (_, how) => {
+    const w = await world();
+    w.script(workers());
+    const orca = w.orcaDir;
+    w.review(reviews(w, `touch '${join(orca, "slow-close")}'\n${open("Wrong.")}`, CLEAN));
+    w.ticket(1);
+    let router = w.start();
+    await until(() => existsSync(join(orca, "closing")));
+    if (how === "close") {
+      w.orcaClosed(true);
+      await router.idle();
+      w.orcaClosed(false);
+      await router.tick();
+    } else {
+      await router.stop("SIGTERM");
+      router = w.start();
+      await router.idle();
+    }
+
+    expect(rounds(w)).toEqual([
+      "prepare 1",
+      "build 1",
+      "verify 1",
+      "review 1",
+      "fix 1",
+      "verify 2",
+      "review 2",
+      "publish 1",
+    ]);
+    expect(w.reports(1)[3]).toContain("> Wrong.");
+  });
+
+  test.each([
+    ["Review", {}, open("Wrong."), "reviewFailures"],
+    ["Verify", { verify: "test -f fixed.txt" }, CLEAN, "verifyFailures"],
+  ])("counts nothing when a fix landed and was not saved: %s", async (_, config, found, count) => {
+    const w = await withRepo(config, { policy: ESCALATION });
+    const started = join(w.root, "started");
+    w.script(workers(`touch '${started}'; sleep 300`));
+    w.review(reviews(w, found, CLEAN));
+    w.ticket(1);
+    const router = w.start();
+    await until(() => existsSync(started));
+    await router.stop("SIGKILL");
+    // As after the Worker's commit reached the branch.
+    const [, worktree] = hostGit(w.checkout, "worktree", "list", "--porcelain").match(
+      /worktree (.*maromflow-widgets-1)\n/,
+    ) as RegExpMatchArray;
+    writeFileSync(join(worktree as string, "fixed.txt"), "x\n");
+    hostGit(worktree as string, "add", "-A");
+    hostGit(worktree as string, "commit", "-qm", "Fix");
+    const before = w.terminals().length;
+    await w.start().idle();
+
+    expect(w.github.pulls).toHaveLength(1);
+    expect(state(w)).toMatchObject({ [count]: 1 });
+    // Only a Review after it, and no second fix Worker.
+    expect(models(w).slice(before)).toEqual(["reviewer"]);
+  });
+
+  test("sends a fix Worker past what it committed before a question", async () => {
+    const w = await world();
+    const question = { question: "Blue?", options: ["Yes", "No"], recommended: 1, why: "Sky." };
+    const asks = `echo x > half && git add -A && git commit -qm half
+${result({ status: "blocked", summary: "Half.", question })}`;
+    w.script(workers(reviews(w, asks, commit("fixed.txt")).replaceAll("/reviews", "/fixes")));
+    w.review(reviews(w, open("Wrong."), CLEAN));
+    w.ticket(1);
+    const router = await run(w, () => w.gates().length === 1, 0);
+    await w.answer("1");
+    await router.tick(2000);
+
+    expect(w.github.pulls).toHaveLength(1);
+    expect(hostGit(w.github.bare, "show", `${BRANCH}:fixed.txt`)).toBe("x");
+  });
+
+  test("forgets a failed Verify once there is no command to fail", async () => {
+    const w = await withRepo({ verify: "false" });
+    const go = join(w.root, "go");
+    w.script(workers(`while [ ! -f '${go}' ]; do sleep 0.05; done\n${commit("fixed.txt")}`));
+    w.review(reviews(w, open("Wrong."), CLEAN));
+    w.ticket(1);
+    const router = w.start();
+    await until(() => w.terminals().length === 2);
+    w.onGitHub("main", { ".maromflow.json": JSON.stringify(CONFIG) });
+    writeFileSync(go, "");
+    await router.idle();
+
+    // Build, the fix of Verify, Review, and the fix of its finding.
+    expect(w.brief(3)["findings.md"]).toContain("> Wrong.");
+    expect(w.brief(3)["failure.md"]).toBeUndefined();
+    expect(w.brief(3)["instructions.md"]).toContain("A Review of the branch");
+    expect(state(w)).toMatchObject({ verifyFailures: 1, reviewFailures: 1 });
+    expect(w.github.pulls[0]?.body).toContain("Changed after the Review");
+  });
+
+  test("gives no old failure to a Worker after a Verify without a command", async () => {
+    const w = await withRepo({ verify: "false" });
+    const go = join(w.root, "go");
+    w.script(workers(`while [ ! -f '${go}' ]; do sleep 0.05; done\n${commit("fixed.txt")}`));
+    const matches = (request: string, body: Record<string, unknown>) =>
+      request.endsWith("/comments") && String(body.body).includes("Verify: done");
+    w.ticket(1);
+    const router = w.start();
+    await until(() => w.terminals().length === 2);
+    w.onGitHub("main", { ".maromflow.json": JSON.stringify(CONFIG) });
+    w.github.settings.outage = { status: 410, matches };
+    writeFileSync(go, "");
+    await router.idle();
+    w.github.settings.outage = undefined;
+    await w.answer("retry look again");
+    await router.tick(2000);
+
+    expect(w.brief(2)["owner.md"]).toContain("look again");
+    expect(w.brief(2)["failure.md"]).toBeUndefined();
+  });
+
+  test("forgets a failed Verify that an older state holds, once reviewed", async () => {
+    const w = await world();
+    w.github.settings.outage = {
+      status: 502,
+      matches: (r) => r.startsWith("POST") && r.endsWith("/pulls"),
+    };
+    w.script(workers());
+    w.review(reviews(w, CLEAN, open("Wrong."), CLEAN));
+    w.ticket(1);
+    const router = await run(w, () => w.reports(1).length === 4, 0);
+    await router.stop();
+    const { reviewed: _, ...old } = state(w);
+    const failed = { step: "verify", command: "false", how: "failed", output: "/none" };
+    const file = join(w.configDir, "jobs", "1", "state.json");
+    writeFileSync(file, JSON.stringify({ ...old, stage: "publish", failed }));
+    w.github.settings.outage = undefined;
+    const next = w.start();
+    await next.idle();
+    await next.tick(3_600_000);
+
+    expect(w.github.pulls).toHaveLength(1);
+    expect(w.brief(3)["findings.md"]).toContain("> Wrong.");
+    expect(w.brief(3)["failure.md"]).toBeUndefined();
+  });
+
+  test("opens no pull request over commits on GitHub that it has not checked", async () => {
+    const w = await world();
+    w.github.settings.outage = {
+      status: 502,
+      matches: (r) => r.startsWith("POST") && r.endsWith("/pulls"),
+    };
+    w.ticket(1);
+    const router = await run(w, () => w.reports(1).length === 4, 0);
+    const reviewed = w.github.branchHead(BRANCH) as string;
+    w.onGitHub(BRANCH, { "theirs.txt": "theirs\n" });
+    const theirs = w.github.branchHead(BRANCH) as string;
+    w.github.settings.outage = undefined;
+    for (let tick = 0; tick < 3 && !gated(w)(); tick++) await router.tick(3_600_000);
+
+    const said = `on GitHub is at commit \`${theirs.slice(0, 7)}\`, not at \`${reviewed.slice(0, 7)}\``;
+    expect(w.reports(1).at(-1)).toContain(said);
+    await w.answer("retry");
+    await router.tick(2000);
+    await w.gate(2);
+    expect(w.github.pulls).toEqual([]);
+    expect(w.github.branchHead(BRANCH)).toBe(theirs);
+
+    hostGit(w.github.bare, "update-ref", `refs/heads/${BRANCH}`, reviewed);
+    await w.answer("retry");
+    await router.tick(2000);
+    expect(w.github.pulls).toHaveLength(1);
+  });
+
+  test("cuts a long list of findings to what GitHub takes, and says how many", async () => {
+    const w = await world({ policy: { limits: { attempts: 1 } } });
+    // Neutralising makes this almost twice as long.
+    const long = "github.com/ ".repeat(160);
+    w.review(open(...Array.from({ length: 20 }, (_, n) => `Number ${n + 1}.\n${long}`)));
+    w.ticket(1);
+    await run(w, gated(w), 0);
+
+    const report = w.reports(1).at(-1) as string;
+    expect(report).toContain("waiting for you at a Gate");
+    expect(report).toContain("> Number 1.");
+    expect(report.length).toBeLessThanOrEqual(65_536);
+    const left = Number(report.match(/(\d+) more findings are left out/)?.[1]);
+    expect(left).toBeGreaterThan(0);
+    expect(report).toContain(`> Number ${20 - left}.`);
+    expect(report).not.toContain(`> Number ${21 - left}.`);
+    // The Gate shows the first ones, which are the worst.
+    const shown = (await w.gate()).shown();
+    expect(shown).toContain("Findings, the first ones:");
+    expect(shown).toContain("Number 1.");
+  });
+
+  test("counts no fix Worker that cannot start in a loop", async () => {
+    const w = await world({ policy: { ...ESCALATION, limits: { attempts: 2 } } });
+    const off = join(w.scripts, "no-start");
+    w.script(workers());
+    w.review(`touch '${off}'\n${open("Wrong.")}`);
+    w.ticket(1);
+    const router = await run(w, gated(w), 3);
+
+    expect(plain(w.reports(1).at(-1))).toContain("The Worker failed: launch.");
+    expect(w.reports(1).at(-1)).toContain("Failed attempts: 2.");
+    expect(state(w)).toMatchObject({ reviewFailures: 1 });
+    expect(models(w)).not.toContain("strong");
+    await router.stop();
+  });
+
+  test("keeps a failing redraft out of the Review loop and off the Escalation model", async () => {
+    const escalation = { model: "strong", after: 1 };
+    const w = await world({ policy: { ...POLICY, escalation, limits: { attempts: 1 } } });
+    const texts = [{ target: 1, text: "Why?", reason: "To know." }];
+    w.script(`if [ -f "$BRIEF/redraft.md" ]; then exit 7
+elif [ -f "$BRIEF/findings.md" ]; then
+${result({ status: "blocked", summary: "Needs a reply.", texts })}
+else
+${WORK}
+fi`);
+    w.review(open("Wrong."));
+    w.ticket(1);
+    const router = await run(w, () => w.gates().length === 1, 0);
+    await w.answer("redo shorter");
+    await router.tick(2000);
+
+    expect((await w.gate(2)).shown()).toContain("The Worker failed");
+    expect(models(w)).toEqual(["builder", "reviewer", "strong", "fixer"]);
+    expect(state(w)).toMatchObject({ reviewFailures: 1 });
+  });
+
+  test("reads the base of the change from the branch, whatever a tag is called", async () => {
+    const w = await world();
+    const first = hostGit(w.checkout, "rev-list", "--max-parents=0", "HEAD");
+    hostGit(w.checkout, "tag", BRANCH, first);
+    w.ticket(1);
+    await run(w, published(w), 0);
+    const base = hostGit(w.github.bare, "rev-parse", "main");
+    expect(w.brief(1)["diff.md"]).toContain(`git diff ${base}...HEAD`);
   });
 
   test("runs the Review again after a retry without a note", async () => {
@@ -615,6 +932,18 @@ describe.concurrent("a skill of the repository", { timeout: 90_000 }, () => {
     expect(review?.["contract.md"]).toContain('"findings"');
     expect(fix?.["findings.md"]).toContain("> Wrong.");
     expect(w.github.pulls).toHaveLength(1);
+  });
+
+  test("takes a folder named with a slash, and a name that git could read as a pattern", async () => {
+    const named = { build: "skills/fix/", review: ":odd [name].md" };
+    const w = await withRepo({ skills: named });
+    w.onGitHub("main", { ...FILES, ":odd [name].md": "Odd words.\n" });
+    w.ticket(1);
+    await run(w, published(w), 0);
+    expect(w.brief(0)["instructions.md"]).toContain("Fix OUR way.");
+    expect(w.brief(1)["instructions.md"]).toContain("Odd words.");
+    // The skill says nothing about it, so the brief does.
+    expect(w.brief(1)["diff.md"]).toContain("is data");
   });
 
   test("follows a link that stays in the repository", async () => {

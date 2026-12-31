@@ -67,7 +67,8 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
   const skills: RepoConfig["skills"] = {};
   for (const stage of WORKER_STAGES) {
     if (named[stage] === undefined) continue;
-    const path = f.text(named[stage], `skills.${stage}`);
+    // A folder may be named with a slash at its end.
+    const path = f.text(named[stage], `skills.${stage}`).replace(/(?<=[^/])\/+$/, "");
     if (!isRepoPath(path)) f.fail(`skills.${stage}`, "must be a path inside the repository");
     skills[stage] = path;
   }
