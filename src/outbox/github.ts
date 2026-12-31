@@ -165,7 +165,12 @@ export function createGitHubClient(
     if (answer.unchanged && before) return before;
     const page = { data: answer.data, next: nextPage(answer.headers) };
     const etag = answer.headers.get("etag");
-    if (etag) seen.set(url, { etag, ...page });
+    // The ETag is of the body alone, and a 304 has no `Link`: a full last page would stay the last
+    // one for ever.
+    const size = Number(new URL(url).searchParams.get("per_page") ?? 30);
+    const mayGrow = !page.next && Array.isArray(page.data) && page.data.length >= size;
+    if (etag && !mayGrow) seen.set(url, { etag, ...page });
+    else seen.delete(url);
     return page;
   }
 
