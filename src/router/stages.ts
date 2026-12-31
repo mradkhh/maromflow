@@ -150,8 +150,9 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
     if (ended) return ended;
   }
   if (context.config.install !== undefined) {
-    // Shows a broken install before a Worker is paid for, and fills the Worker's cache.
-    const checked = await check(context, job, "work", { install: context.config.install });
+    // Shows a broken install before a Worker is paid for, and fills the cache.
+    const { install } = context.config;
+    const checked = await check(context, job, { fill: true, install });
     if (checked.ended === "interrupted") return { kind: "interrupted" };
     if (checked.failed) {
       const { how, output } = checked.failed;
@@ -168,9 +169,9 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
 
 type Comment = { body?: string; user: { login: string; type: string } | null };
 
-/** What installing keeps: one for Workers and one for Verify, which no Worker can write. */
-const cache = (context: StageContext, job: JobState, name: "work" | "check") =>
-  join(jobDir(context.configDir, job.issue), "cache", name);
+/** What installing keeps of a Job. Only Prepare, which runs code of the base only, fills it. */
+const cache = (context: StageContext, job: JobState) =>
+  join(jobDir(context.configDir, job.issue), "cache");
 
 /** What no script and no Worker may read. */
 const secrets = ({ configDir, policy }: StageContext) => [configDir, policy.app.keyFile];
@@ -179,8 +180,7 @@ const secrets = ({ configDir, policy }: StageContext) => [configDir, policy.app.
 async function check(
   context: StageContext,
   job: JobState,
-  name: "work" | "check",
-  commands: { install?: string; verify?: string; localPorts?: number[] },
+  commands: { fill?: boolean; install?: string; verify?: string; localPorts?: number[] },
 ) {
   const { policy, config, scriptLauncher } = context;
   const worktree = await worktreeOf(policy.checkout, job.branch);
@@ -191,7 +191,7 @@ async function check(
     worktree,
     branch: job.branch,
     baseBranch: baseRef(job.base),
-    cache: cache(context, job, name),
+    cache: cache(context, job),
     hidden: [policy.tokenFile, ...secrets(context)],
     allowedHosts: config.allowedHosts,
     timeLimitMs: policy.scriptTimeLimitMs,
@@ -249,7 +249,7 @@ async function work(
     ...(config.install !== undefined && {
       install: {
         command: config.install,
-        cache: cache(context, job, "work"),
+        cache: cache(context, job),
         timeLimitMs: policy.scriptTimeLimitMs,
         ...(scriptLauncher !== undefined && { launcher: scriptLauncher }),
       },
@@ -309,7 +309,7 @@ async function verify(context: StageContext, job: JobState): Promise<Ended> {
     job.verified = await tip(context, job);
     return { kind: "done", report: "No verify command." };
   }
-  const checked = await check(context, job, "check", {
+  const checked = await check(context, job, {
     ...(install !== undefined && { install }),
     ...(command !== undefined && { verify: command, localPorts }),
   });

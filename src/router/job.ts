@@ -1,10 +1,12 @@
 /** Takes one Job as far as it can go now: Stage, then its report, then the next Stage. */
+import { join } from "node:path";
 import { OutboxRefusal } from "../outbox/index.ts";
+import { removeTree } from "../worker/clone.ts";
 import { orcaRunning } from "../worker/orca.ts";
 import type { Clock } from "./clock.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
 import { type Ended, publicText, STAGES, type StageContext } from "./stages.ts";
-import { type JobState, saveJob } from "./state.ts";
+import { type JobState, jobDir, saveJob } from "./state.ts";
 
 /**
  * How often one Job's work may meet an outage while polling still works, before the Job stops.
@@ -57,6 +59,7 @@ export async function advanceJob(
         );
         job.status = "stopped";
         delete job.report;
+        await dropCache(context, job);
       }
       save();
       continue;
@@ -168,6 +171,7 @@ async function sendReport(
   job.outages = 0;
   if (report.next === "done" || report.next === "stopped") {
     job.status = report.next;
+    await dropCache(context, job);
     context.log(`#${job.issue}: the Job is ${report.next}`);
     return;
   }
@@ -175,4 +179,10 @@ async function sendReport(
   job.attempt = job.runs?.[report.next] ?? 0;
   job.failures = 0;
   job.limitHits = 0;
+}
+
+/** A finished Job installs nothing any more. */
+async function dropCache({ configDir, log }: StageContext, job: JobState): Promise<void> {
+  const cache = join(jobDir(configDir, job.issue), "cache");
+  await removeTree(cache).catch((error: Error) => log(`#${job.issue}: ${cache}: ${error.message}`));
 }

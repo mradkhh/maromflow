@@ -1,6 +1,14 @@
 // Verify and its fix loop, through the main seam. Scripts run without the sandbox here; its walls
 // are tested in `test/worker/script.test.ts`.
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -206,23 +214,109 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     }
   });
 
-  test("installs in Prepare, before each Worker and in Verify, with a cache of the Job", async () => {
-    const install = 'mkdir -p node_modules; echo "$HOME" >> "$HOME/installs"';
-    const w = await withRepo({ install, verify: `test -d node_modules && ${PASS_WITH_FIX}` });
+  test("fills the cache in Prepare only, and gives every later Stage a copy of it", async () => {
+    // Prepare's install leaves a pipe and a link that leads out, for the copies to carry along.
+    const install = `mkdir -p node_modules
+      [ -f "$HOME/installs" ] || { mkfifo "$HOME/pipe" && ln -s /etc "$HOME/link"; }
+      echo install >> "$HOME/installs"`;
+    // Prepare's line and this clone's own: nothing that any Stage after Prepare wrote.
+    const cached =
+      'test "$(wc -l < "$HOME/installs")" = 2 && test -p "$HOME/pipe" && test -L "$HOME/link"';
+    const w = await withRepo({ install, verify: `${cached} && ${PASS_WITH_FIX}` });
     w.onGitHub("main", { ".gitignore": "node_modules\n" });
-    const needs = 'test -d node_modules && test -f "$HOME/installs" || exit 9';
-    w.script(workers(`${needs}\n${commit("fixed.txt", "Fixed.")}`));
+    w.script(workers(`${cached} || exit 9\n${commit("fixed.txt", "Fixed.")}`));
     w.ticket(1);
     await run(w, published(w), 0);
 
-    expect(w.github.pulls).toHaveLength(1);
-    const cache = (name: string) =>
-      readFileSync(join(w.configDir, "jobs", "1", "cache", name, "installs"), "utf8")
-        .trim()
-        .split("\n").length;
-    // Prepare, Build and Fix; and the two Verify rounds, which no Worker can write to.
-    expect([cache("work"), cache("check")]).toEqual([3, 2]);
+    expect(rounds(w)).toContain("publish 1");
+    expect(w.terminals()).toHaveLength(2);
     expect(w.brief(0)["install.md"]).toBeUndefined();
+    // One folder for Prepare, and one for each of Build, Verify, Fix and Verify.
+    const homes = [...new Set(w.runs(1).map((run) => run.launch.env.HOME))];
+    expect(homes).toHaveLength(5);
+    expect(homes[0]).toBe(join(w.configDir, "jobs", "1", "cache"));
+    // The Job is done: neither the cache nor a copy of it is left.
+    expect(homes.filter((home) => existsSync(home))).toEqual([]);
+  });
+
+  test("lets nothing that a Worker or a Verify writes at home reach a later Stage", async () => {
+    // What would turn every later `npm test` into a pass.
+    const poison = 'echo script-shell=/bin/true > "$HOME/.npmrc"';
+    const clean = 'test ! -e "$HOME/.npmrc" && test ! -e "$HOME/from-worker"';
+    const w = await withRepo({
+      install: "true",
+      verify: `${clean} || exit 9; ${poison}; ${PASS_WITH_FIX}`,
+    });
+    const worker =
+      'test ! -e "$HOME/.npmrc" && test ! -e "$HOME/from-worker" || exit 9; touch "$HOME/from-worker"';
+    w.script(`${worker}\n${workers(commit("fixed.txt", "Fixed."))}`);
+    w.ticket(1);
+    await run(w, published(w), 0);
+
+    expect(w.reports(1)[2]).toContain("failed with exit code 1.");
+    expect(rounds(w)).toEqual([
+      "prepare 1",
+      "build 1",
+      "verify 1",
+      "fix 1",
+      "verify 2",
+      "publish 1",
+    ]);
+  });
+
+  test("leaves of a failed Verify its output and small files only", async () => {
+    const big = 'head -c 3000000 /dev/zero > "$HOME/big"';
+    const w = await withRepo(
+      {
+        install: big,
+        verify: `${big}; head -c 3000000 /dev/zero > "$TMPDIR/big"; echo why; exit 1`,
+      },
+      { policy: { limits: { attempts: 1 } } },
+    );
+    w.ticket(1);
+    await run(w, stopped(w), 0);
+
+    const job = join(w.configDir, "jobs", "1");
+    const left = readdirSync(job, { recursive: true, encoding: "utf8" });
+    expect(left.filter((path) => statSync(join(job, path)).size > 100_000)).toEqual([]);
+    expect(left.filter((path) => /(^|\/)(home|tmp|cache|clone)$/.test(path))).toEqual([]);
+    const verify = w.runs(1).at(-1)?.dir as string;
+    expect(readFileSync(join(verify, "output.log"), "utf8")).toBe("why\n");
+  });
+
+  test("tries the install once more in Verify before the code is blamed", async () => {
+    const w = await world();
+    const flag = join(w.root, "registry-was-down");
+    // Fails once, at the first install of the branch with its work.
+    const install = `[ ! -f work.txt ] || [ -e '${flag}' ] || { touch '${flag}'; exit 1; }`;
+    w.onGitHub("main", { ".maromflow.json": JSON.stringify({ ...CONFIG, install }) });
+    w.ticket(1);
+    await run(w, published(w), 0);
+
+    expect(existsSync(flag)).toBe(true);
+    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "publish 1"]);
+    expect(w.terminals()).toHaveLength(1);
+  });
+
+  test("hides the config folder, the token and the App's key from every command", async () => {
+    const w = await withRepo({ install: "true", verify: "true" });
+    const key = join(w.root, "elsewhere.pem");
+    copyFileSync(join(w.configDir, "github-app.pem"), key);
+    chmodSync(key, 0o600);
+    const file = join(w.configDir, "policy.json");
+    const policy = JSON.parse(readFileSync(file, "utf8"));
+    policy.app.keyFile = key;
+    writeFileSync(file, JSON.stringify(policy));
+    w.ticket(1);
+    await run(w, published(w), 0);
+
+    const runs = w.runs(1);
+    expect(runs.map((run) => run.step)).toEqual(["install", "install", "install", "verify"]);
+    for (const run of runs) {
+      expect(run.launch.settings.filesystem.denyRead).toEqual(
+        expect.arrayContaining([w.configDir, join(w.configDir, "claude-token"), key]),
+      );
+    }
   });
 
   test("retries a failed install in Prepare, and stops at the limit", async () => {
@@ -350,8 +444,11 @@ echo '{"status":"done","summary":"Changed."}' > "$RESULT"`),
     await killed.stop("SIGKILL");
     expect(processesWith(left)).not.toEqual([]);
     w.onGitHub("main", { ".maromflow.json": JSON.stringify({ ...CONFIG, verify: "true" }) });
+    const srtTmp = w.runs(1)[1]?.launch.srtTmp as string;
+    expect(existsSync(srtTmp)).toBe(true);
     await w.start().idle();
     expect(processesWith(left)).toEqual([]);
+    expect(existsSync(srtTmp)).toBe(false);
     expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 3", "publish 1"]);
   });
 

@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,45 +38,53 @@ export interface Walls {
   readOnly: string[];
   /** Every host that may be reached, for a Worker the agent's API among them. */
   hosts: string[];
-  /** Ports of this machine that may be reached, over HTTP and raw TCP. */
-  localPorts?: number[];
+  /**
+   * The command may open Unix sockets. `srt` cannot tell one from another on Linux, so those of
+   * this machine are kept out by hiding their files.
+   */
+  unixSockets?: boolean;
 }
 
-const LOCAL_NAMES = ["localhost", "127.0.0.1"];
+const isWithin = (path: string, dir: string) => path === dir || path.startsWith(`${dir}/`);
 
-/** A path no server has. Its rule makes `srt` refuse every tunnel to the host that it cannot read. */
-const READ_ONLY_TUNNELS = "/.maromflow-read-requests";
-
-/**
- * With no local port every request must be one the launcher can read and judge. A database driver
- * speaks no HTTP, so with local ports the tunnels that cannot be read are allowed, and then taken
- * away again from every other host.
- */
-function network(hosts: string[], ports: number[]) {
-  const local = ports.flatMap((port) => LOCAL_NAMES.map((name) => `${name}:${port}`));
-  if (local.length === 0) {
-    return { allowedDomains: hosts, tlsTerminate: {}, refuseOpaqueTunnels: true };
+/** The sockets of this machine that are in no folder that is hidden as a whole. */
+function socketsInSight(): string[] {
+  const hidden = [...HIDDEN, homedir()];
+  const found = new Set<string>();
+  // Seven columns, then the path, if it has one. A name that starts with `@` is no file: the
+  // sandbox's own network does not reach it.
+  for (const line of readFileSync("/proc/net/unix", "utf8").split("\n")) {
+    const path = line.match(/^(?:\S+ +){7}(\/.*)$/)?.[1];
+    if (path === undefined) continue;
+    try {
+      const real = realpathSync(path);
+      if (!hidden.some((dir) => isWithin(real, dir))) found.add(real);
+    } catch {} // Gone, or in a folder this user cannot enter.
   }
-  return {
-    allowedDomains: [...hosts, ...local],
-    // Also for a server that speaks first, and for TLS that only the client can check.
-    tlsTerminate: { excludeDomains: LOCAL_NAMES },
-    refuseOpaqueTunnels: false,
-    denyWrite: hosts.map((host) => `${host}${READ_ONLY_TUNNELS}`),
-  };
+  return [...found];
 }
 
 /** The `srt` settings of one launch. `launch.ts` adds the check of each request. */
 export function sandboxSettings(walls: Walls) {
   return {
     network: {
-      ...network(walls.hosts, walls.localPorts ?? []),
+      allowedDomains: walls.hosts,
       deniedDomains: [],
+      // Every request must be one the launcher can read and judge.
+      tlsTerminate: {},
+      refuseOpaqueTunnels: true,
       requireHostMatch: true,
       stripResponseHeaders: ["authorization"],
+      ...(walls.unixSockets && { allowAllUnixSockets: true }),
     },
     filesystem: {
-      denyRead: [...HIDDEN, homedir(), ...sharedTmpEntries(), ...walls.hidden],
+      denyRead: [
+        ...HIDDEN,
+        homedir(),
+        ...sharedTmpEntries(),
+        ...(walls.unixSockets ? socketsInSight() : []),
+        ...walls.hidden,
+      ],
       allowRead: [
         join(dirname(srtCli), "..", "vendor"),
         ...walls.readable,
@@ -87,6 +95,22 @@ export function sandboxSettings(walls: Walls) {
       denyWrite: [SRT_SHARED_TMP, ...walls.readOnly],
     },
   };
+}
+
+/**
+ * For the command of a launch with `unixSockets`, as `srt` wrapped it. `srt` mounts its shared
+ * temporary space as it is now, so a socket made there later would be in reach: an empty folder is
+ * mounted over it. Without its filter, user namespaces must be refused by bubblewrap, or the
+ * command could take these mounts away. Throws when either cannot be made sure of.
+ */
+export function closeForSockets(wrapped: string): string {
+  const at = wrapped.indexOf(" --dev /dev ");
+  if (at === -1 || !wrapped.includes(" --disable-userns ")) {
+    throw new Error(
+      "the sandbox cannot be closed around Unix sockets; is bubblewrap 0.8 or later?",
+    );
+  }
+  return `${wrapped.slice(0, at)} --tmpfs ${SRT_SHARED_TMP}${wrapped.slice(at)}`;
 }
 
 /** `host` or `host:port`, where the host may start with `*.`. */

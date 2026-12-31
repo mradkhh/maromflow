@@ -297,8 +297,9 @@ export async function archiveClone(
   }
 }
 
-export async function removeClone(clone: string): Promise<void> {
-  if (!existsSync(clone)) return;
-  await unlock(clone);
-  rmSync(clone, { recursive: true, force: true });
+/** Deletes a folder that sandboxed code could write. Links in it are deleted, never followed. */
+export async function removeTree(folder: string): Promise<void> {
+  if (!existsSync(folder)) return;
+  await unlock(folder);
+  rmSync(folder, { recursive: true, force: true });
 }

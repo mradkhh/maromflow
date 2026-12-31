@@ -22,11 +22,11 @@ import {
   openRepo,
   PROTECTED_GIT_PATHS,
   type Repo,
-  removeClone,
+  removeTree,
   takeCommits,
 } from "./clone.ts";
 import { git } from "./git.ts";
-import { makeStageDir } from "./job-folder.ts";
+import { copyHome, makeStageDir } from "./job-folder.ts";
 import type { Launch } from "./launch.ts";
 import { orcaTerminals } from "./orca.ts";
 import { outputTail } from "./output.ts";
@@ -64,7 +64,8 @@ export interface StageOptions {
   allowedHosts?: string[];
   /**
    * Run in the clone, in a sandbox of its own, before the Worker starts. When it fails the Worker
-   * starts all the same, and a file of its brief says so. `cache` is then also the Worker's home.
+   * starts all the same, and a file of its brief says so. The Worker's home folder, which the
+   * command shares, is then a copy of `cache`.
    */
   install?: { command: string; cache: string; timeLimitMs: number; launcher?: string };
   agent?: Agent;
@@ -187,7 +188,10 @@ async function clearClone(outcome: StageOutcome, clone: string, limit: ArchiveLi
     }
   }
   try {
-    await removeClone(clone);
+    await removeTree(clone);
+    // With the clone go the Worker's home folder, a copy of the cache, and its temporary files.
+    await removeTree(join(outcome.stageDir, "home"));
+    await removeTree(join(outcome.stageDir, "tmp"));
   } catch (error) {
     outcome.notDeleted = `${clone}: ${message(error)}`;
   }
@@ -215,14 +219,16 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
     return path;
   };
   const { install } = options;
-  const installed = install && (await installFor(stage, install));
+  const home = join(stageDir, "home");
+  if (install) await copyHome(install.cache, home);
+  else mkdirSync(home, { mode: 0o700 });
+  const installed = install && (await installFor(stage, install, home));
   if (installed?.ended === "interrupted") {
     return { ...failed("interrupted", "maromflow was told to stop"), stageDir };
   }
 
-  const [configDir, home, tmp, out, brief, controlDir] = [
+  const [configDir, tmp, out, brief, controlDir] = [
     dir("config"),
-    install?.cache ?? dir("home"),
     dir("tmp"),
     dir("out"),
     dir("brief"),
@@ -347,10 +353,12 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
 }
 
 /** Installs the packages in the Worker's clone, before the Worker. */
-function installFor(stage: Stage, install: NonNullable<StageOptions["install"]>) {
+function installFor(stage: Stage, install: NonNullable<StageOptions["install"]>, home: string) {
   const { options, repo, tokenFile, jobDir, stageDir, clone } = stage;
+  const { cache: _, ...command } = install;
   return runScript({
-    ...install,
+    ...command,
+    home,
     jobDir,
     repo,
     clone,

@@ -209,13 +209,13 @@ export async function world(options: WorldOptions = {}) {
     );
   };
 
-  /** The folders of the script runs of a Job, oldest first: `install` and `verify` ones. */
+  /** The folders of the script runs of a Job, oldest first. */
   const runsOf = (issue: number) => {
     const stages = join(configDir, "jobs", String(issue), "stages");
     return readdirSync(stages)
       .sort()
       .flatMap((stage) =>
-        ["install", "verify"]
+        ["install", "install-again", "verify"]
           .map((step) => ({ step, dir: join(stages, stage, step) }))
           .filter(({ dir }) => existsSync(join(dir, "launch.json"))),
       )

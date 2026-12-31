@@ -11,15 +11,19 @@ import {
   type SandboxRuntimeConfig,
 } from "@anthropic-ai/sandbox-runtime";
 import type { Agent } from "./agent.ts";
+import { bridgePorts } from "./port-bridge.ts";
 import { killStage, STAGE_MARKER } from "./process-tree.ts";
-import { hostMatches } from "./sandbox.ts";
+import { closeForSockets, hostMatches } from "./sandbox.ts";
 
 /** Written by `runStage` and `runScript`. It holds no secret. */
 export interface Launch {
   stageDir: string;
   settings: SandboxRuntimeConfig;
   srtTmp: string;
+  /** Where `srt` is started. It protects some names in that folder by mounting over them. */
   cwd: string;
+  /** Ports of this machine, each reached over a Unix socket in `srtTmp`. */
+  ports?: number[];
   /** The login of a Worker's agent. A script has none. */
   login?: { tokenFile: string; credentialEnv: string; api: Agent["api"] };
   /** Hosts whose requests pass as the Worker sends them. */
@@ -86,9 +90,9 @@ Object.assign(process.env, {
   LANG: "C.UTF-8",
   TMPDIR: launch.srtTmp,
 });
-// `srt` protects some files of the folder it is run from.
 process.chdir(launch.cwd);
 
+await bridgePorts(launch.srtTmp, launch.ports ?? []);
 await SandboxManager.initialize({
   ...launch.settings,
   network: { ...launch.settings.network, filterRequest: requestFilter(launch, token) },
@@ -119,6 +123,7 @@ const command = [
   ...Object.entries(env).map(([name, value]) => `${name}=${value}`),
   ...launch.argv,
 ];
-const wrapped = await SandboxManager.wrapWithSandbox(command.map(word).join(" "), "bash");
+const made = await SandboxManager.wrapWithSandbox(command.map(word).join(" "), "bash");
+const wrapped = launch.settings.network.allowAllUnixSockets ? closeForSockets(made) : made;
 const child = spawn(wrapped, { shell: true, stdio: "inherit" });
 child.on("exit", (code) => void end(code ?? 1));

@@ -3,9 +3,17 @@
  * says how it ended. It ends with its exit code or at its time limit.
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { PROTECTED_GIT_PATHS, type Repo } from "./clone.ts";
+import { PROTECTED_GIT_PATHS, type Repo, removeTree } from "./clone.ts";
 import type { Launch } from "./launch.ts";
 import { killStage, killStagesIn, STAGE_MARKER } from "./process-tree.ts";
 import { sandboxSettings } from "./sandbox.ts";
@@ -27,11 +35,14 @@ export interface Script extends ScriptWalls {
   /** A new folder of this run. */
   dir: string;
   clone: string;
-  /** The home folder of the script: what installing keeps for the next time. */
-  cache: string;
+  /** The home folder of the script: what installing keeps for the next one. */
+  home: string;
   command: string;
   localPorts?: number[];
-  /** For installing: it cannot commit, and what it changes in tracked files is put back. */
+  /**
+   * For installing: it cannot commit, and what it changes in tracked files is put back. Any other
+   * command may open Unix sockets.
+   */
   install?: boolean;
 }
 
@@ -41,6 +52,10 @@ export type ScriptEnd =
   | { ended: "failed"; how: string; output: string }
   | { ended: "interrupted" };
 
+/** The folders, in a Stage's folder, that a script can run in. */
+const STEP_FOLDERS = ["install", "install-again", "verify"] as const;
+export type StepFolder = (typeof STEP_FOLDERS)[number];
+
 /** How much of the output is kept: the end, where the reason is. */
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 
@@ -49,28 +64,25 @@ const GRACE_MS = 1000;
 
 /**
  * Runs inside the sandbox. A named port of this machine gets a listener inside, on both loopback
- * addresses, that goes out through `srt`'s proxy. `$1` is created once the command is to start:
- * without it, a failure is maromflow's own.
+ * addresses, that leads to the port's Unix socket in `$5`. `$1` is created once the command is to
+ * start: without it, a failure is maromflow's own.
  */
 const INSIDE = `
-started=$1 command=$2 restore=$3
-shift 3
-if [ $# -gt 0 ]; then
-  login=\${HTTP_PROXY#http://}
-  login=\${login%@*}
-  proxy=\${HTTP_PROXY##*:}
-  for port; do
-    to="PROXY:localhost:localhost:$port,proxyport=$proxy,proxyauth=$login"
-    socat "TCP4-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork,backlog=128" "$to" 2>/dev/null &
-    socat "TCP6-LISTEN:$port,bind=[::1],ipv6only=1,reuseaddr,fork,backlog=128" "$to" 2>/dev/null &
-    listening=$(printf ':%04X 00000000:0000 0A' "$port")
-    for ((tries = 0; ; tries++)); do
-      grep -q "$listening" /proc/net/tcp && break
-      [ "$tries" -lt 500 ] || { echo "maromflow: cannot listen on port $port"; exit 1; }
-      sleep 0.01
-    done
+started=$1 command=$2 restore=$3 clone=$4 sockets=$5
+shift 5
+cd "$clone" || exit 1
+for port; do
+  to="UNIX-CONNECT:$sockets/port-$port.sock"
+  # \`-t\`: after one side has ended, the other may still answer.
+  socat -t 600 "TCP4-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork,backlog=128,nodelay" "$to" 2>/dev/null &
+  socat -t 600 "TCP6-LISTEN:$port,bind=[::1],ipv6only=1,reuseaddr,fork,backlog=128,nodelay" "$to" 2>/dev/null &
+  listening=$(printf ':%04X 00000000:0000 0A' "$port")
+  for ((tries = 0; ; tries++)); do
+    grep -q "$listening" /proc/net/tcp && break
+    [ "$tries" -lt 500 ] || { echo "maromflow: cannot listen on port $port"; exit 1; }
+    sleep 0.01
   done
-fi
+done
 touch "$started"
 bash -c "$command"
 code=$?
@@ -78,13 +90,29 @@ code=$?
 exit $code
 `;
 
+/**
+ * A maromflow that was killed may have left a Stage running, which is killed here, and its folder
+ * in \`/tmp\`, which nothing else removes.
+ */
+async function endLeftovers(stages: string): Promise<void> {
+  await killStagesIn(stages);
+  for (const stage of readdirSync(stages)) {
+    for (const step of ["", ...STEP_FOLDERS]) {
+      try {
+        const file = join(stages, stage, step, "launch.json");
+        const { srtTmp } = JSON.parse(readFileSync(file, "utf8")) as Launch;
+        if (srtTmp.startsWith("/tmp/mf-")) rmSync(srtTmp, { recursive: true, force: true });
+      } catch {} // No launch there.
+    }
+  }
+}
+
 export async function runScript(script: Script): Promise<ScriptEnd> {
-  const { dir, clone, cache, repo, signal } = script;
-  // A maromflow that was killed may have left a script running. Only one runs at a time.
-  await killStagesIn(join(script.jobDir, "stages"));
+  const { dir, clone, home, repo, signal } = script;
+  // Only one script runs at a time.
+  await endLeftovers(join(script.jobDir, "stages"));
   if (signal?.aborted) return { ended: "interrupted" };
 
-  mkdirSync(cache, { recursive: true, mode: 0o700 });
   const tmp = join(dir, "tmp");
   const out = join(dir, "out");
   mkdirSync(tmp, { recursive: true, mode: 0o700 });
@@ -94,23 +122,29 @@ export async function runScript(script: Script): Promise<ScriptEnd> {
   // Short, and in /tmp: `srt` puts Unix sockets in it, and their paths have a small limit.
   const srtTmp = mkdtempSync("/tmp/mf-");
   try {
+    // An empty folder: `srt` mounts over some names where it starts, which in the clone would
+    // hide the repository's own files.
+    const start = join(srtTmp, "start");
+    mkdirSync(start);
     const settings = sandboxSettings({
       hidden: [script.jobDir, ...script.hidden, ...repo.hidden],
       readable: [...repo.objectDirs, srtTmp],
-      writable: [clone, cache, tmp, out],
+      writable: [clone, home, tmp, out],
       readOnly: [],
       hosts: script.allowedHosts,
-      ...(script.localPorts && { localPorts: script.localPorts }),
+      unixSockets: !script.install,
     });
     const fixed = script.install ? [""] : PROTECTED_GIT_PATHS;
     settings.filesystem.denyWrite.push(...fixed.map((name) => join(clone, ".git", name)));
+    const ports = script.localPorts ?? [];
     const launch: Launch = {
       stageDir: dir,
       settings,
       srtTmp,
-      cwd: clone,
-      allowedHosts: settings.network.allowedDomains,
-      env: { HOME: cache, TMPDIR: tmp },
+      cwd: start,
+      ports,
+      allowedHosts: script.allowedHosts,
+      env: { HOME: home, TMPDIR: tmp },
       argv: [
         "bash",
         "-c",
@@ -119,7 +153,9 @@ export async function runScript(script: Script): Promise<ScriptEnd> {
         started,
         script.command,
         script.install ? "restore" : "",
-        ...(script.localPorts ?? []).map(String),
+        clone,
+        srtTmp,
+        ...ports.map(String),
       ],
       deadline: Date.now() + script.timeLimitMs,
       overFile: join(dir, "over"),
@@ -130,6 +166,8 @@ export async function runScript(script: Script): Promise<ScriptEnd> {
     return await watch(script, launch, launchFile, started);
   } finally {
     rmSync(srtTmp, { recursive: true, force: true });
+    // Not what is to be kept: the output is beside it.
+    await removeTree(tmp);
   }
 }
 
