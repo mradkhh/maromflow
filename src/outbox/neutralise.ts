@@ -13,7 +13,7 @@ export function neutralise(text: string, repository: string): string {
     "gi",
   );
   return (
-    text
+    sendable(text)
       // No raw HTML: tags and comments can hide or split any of what follows.
       .replace(/<(?=[A-Za-z!/?])/g, `<${BREAK}`)
       // No character references: `&#64;name` is a mention too.
@@ -27,5 +27,29 @@ export function neutralise(text: string, repository: string): string {
         (word) => `${word[0]}${BREAK}${word.slice(1)}`,
       )
       .replace(otherRepo, "redirect.github.com")
+  );
+}
+
+/** Without what GitHub refuses to store: NUL and half of a surrogate pair. */
+const sendable = (text: string) => text.toWellFormed().replaceAll("\0", "");
+
+/**
+ * The same for a commit message, which is no Markdown: it breaks references and mentions and
+ * nothing else, so that a message without them keeps every byte.
+ */
+export function neutraliseCommit(message: string): string {
+  return (
+    message
+      // `#1`, `owner/repo#1`, `GH-1`. Not `&#64;`, which is no reference.
+      .replace(/(?<!&)#(?=\d)/g, `#${BREAK}`)
+      .replace(/(?<![A-Za-z0-9])(gh-)(?=\d)/gi, `$1${BREAK}`)
+      // The address of an issue or a pull request of any repository.
+      .replace(
+        /github(?=\.com(?::\d+)?\/[\w.-]+\/[\w.-]+\/(?:issues|pull|discussions)\/\d)/gi,
+        `$&${BREAK}`,
+      )
+      // A mention does not start right after a letter or digit, as the `@` of an address does.
+      .replace(/(?<![A-Za-z0-9_])@(?=[A-Za-z0-9])/g, `@${BREAK}`)
+      .replace(/<!-- maromflow(?=:)/g, `$&${BREAK}`)
   );
 }
