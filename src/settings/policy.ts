@@ -1,0 +1,97 @@
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { fields, SettingsError } from "./fields.ts";
+
+export const POLICY_FILE = "policy.json";
+
+export const defaultConfigDir = () => join(homedir(), ".config", "maromflow");
+
+export interface Policy {
+  repository: string;
+  /** The local checkout of the target repo. */
+  checkout: string;
+  owner: string;
+  app: { appId: string; installationId: string; keyFile: string };
+  tokenFile: string;
+  build: { model: string; effort?: string };
+  stageTimeLimitMs: number;
+  pollMs: number;
+  /** How many times a Stage may fail before its Job stops. */
+  attempts: number;
+  /** How many limit hits a Stage may wait out before its Job stops. */
+  limitRetries: number;
+  limitWaitMs: number;
+}
+
+/** Reads the Policy. Relative paths in it start at `configDir`. */
+export function readPolicy(configDir: string): Policy {
+  const path = join(configDir, POLICY_FILE);
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    throw new SettingsError(`cannot read the Policy ${path}: ${(error as Error).message}`);
+  }
+  const f = fields(path, text);
+  const root = f.root(["repository", "checkout", "owner", "app", "tokenFile", "stages", "limits"]);
+  const app = f.object(root.app, "app", ["id", "installationId", "keyFile"]);
+  const stages = f.object(root.stages, "stages", ["build"]);
+  const build = f.object(stages.build, "stages.build", ["model", "effort"]);
+  const limits = f.object(root.limits ?? {}, "limits", [
+    "stageMinutes",
+    "pollSeconds",
+    "attempts",
+    "limitRetries",
+    "limitWaitMinutes",
+  ]);
+
+  const file = (value: unknown, field: string) => {
+    const given = f.text(value, field);
+    return resolve(configDir, given.startsWith("~/") ? join(homedir(), given.slice(2)) : given);
+  };
+  const id = (value: unknown, field: string) => {
+    const given = String(value);
+    return /^\d+$/.test(given) ? given : f.fail(field, "must be a number");
+  };
+  const repository = f.text(root.repository, "repository");
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+    f.fail("repository", 'must be "owner/name"');
+  }
+  const checkout = file(root.checkout, "checkout");
+  if (!statSync(checkout, { throwIfNoEntry: false })?.isDirectory()) {
+    f.fail("checkout", "must be the folder of a local checkout");
+  }
+  const tokenFile = file(root.tokenFile, "tokenFile");
+  const token = statSync(tokenFile, { throwIfNoEntry: false });
+  if (!token?.isFile() || (token.mode & 0o077) !== 0) {
+    f.fail("tokenFile", "must be a file that only its owner can read (chmod 600)");
+  }
+  const stageMinutes = f.count(limits.stageMinutes, "limits.stageMinutes", 60);
+  // A timer holds at most this many minutes.
+  if (stageMinutes > 35_000) f.fail("limits.stageMinutes", "is too large");
+
+  const pollSeconds = f.count(limits.pollSeconds, "limits.pollSeconds", 120);
+  if (pollSeconds > 2_000_000) f.fail("limits.pollSeconds", "is too large");
+
+  return {
+    repository,
+    checkout,
+    owner: f.text(root.owner, "owner"),
+    app: {
+      appId: id(app.id, "app.id"),
+      installationId: id(app.installationId, "app.installationId"),
+      keyFile: file(app.keyFile ?? "github-app.pem", "app.keyFile"),
+    },
+    tokenFile,
+    build: {
+      model: f.text(build.model, "stages.build.model"),
+      ...(build.effort !== undefined && { effort: f.text(build.effort, "stages.build.effort") }),
+    },
+    stageTimeLimitMs: stageMinutes * 60_000,
+    pollMs: pollSeconds * 1000,
+    attempts: f.count(limits.attempts, "limits.attempts", 3),
+    limitRetries: f.count(limits.limitRetries, "limits.limitRetries", 5, 0),
+    limitWaitMs: f.count(limits.limitWaitMinutes, "limits.limitWaitMinutes", 30) * 60_000,
+  };
+}

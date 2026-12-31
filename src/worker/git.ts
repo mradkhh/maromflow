@@ -25,15 +25,25 @@ const REDIRECTS = [
   "GIT_NAMESPACE",
 ];
 
-export async function git(cwd: string, args: string[], env: Record<string, string> = {}) {
+function options(cwd: string, env: Record<string, string>) {
   const inherited = { ...process.env };
   for (const name of REDIRECTS) delete inherited[name];
-  const { stdout } = await run("git", [...HARDENING, ...args], {
-    cwd,
-    env: { ...inherited, ...env },
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  return { cwd, env: { ...inherited, ...env }, maxBuffer: 16 * 1024 * 1024 };
+}
+
+export async function git(cwd: string, args: string[], env: Record<string, string> = {}) {
+  const { stdout } = await run("git", [...HARDENING, ...args], options(cwd, env));
   return stdout.trim();
+}
+
+/** `git` for objects: bytes in and bytes out, and no replacement object in their place. */
+export async function gitBytes(cwd: string, args: string[], input?: Buffer): Promise<Buffer> {
+  const running = run("git", [...HARDENING, ...args], {
+    ...options(cwd, { GIT_NO_REPLACE_OBJECTS: "1" }),
+    encoding: "buffer",
+  });
+  running.child.stdin?.end(input);
+  return (await running).stdout;
 }
 
 /** Whether `ancestor` is reachable from `commit`. */

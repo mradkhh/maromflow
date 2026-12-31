@@ -29,6 +29,7 @@ import type { Launch } from "./launch.ts";
 import { orcaTerminals } from "./orca.ts";
 import { killStage, STAGE_MARKER } from "./process-tree.ts";
 import { quote } from "./quote.ts";
+import { rewriteMessages } from "./rewrite.ts";
 import { hostMatches, sandboxSettings } from "./sandbox.ts";
 import { readStageResult, readWorkerFile, type StageResult } from "./worker-file.ts";
 
@@ -49,6 +50,10 @@ export interface StageOptions {
   timeLimitMs: number;
   /** How long the agent may take to accept its first message before a dialog is assumed. */
   launchTimeoutMs?: number;
+  /** Applied to the messages of the Worker's new commits before the branch takes them. */
+  commitMessage?: (message: string) => string;
+  /** More paths the Worker must not read, such as maromflow's config folder. */
+  hidden?: string[];
   /** Orca selector of the worktree that gets the Worker's tab. Default: `worktree`. */
   tabWorktree?: string;
   /** Hosts the Worker may reach besides the agent's API, as `host` or `host:port`. */
@@ -109,6 +114,7 @@ const message = (error: unknown) => (error as Error).message;
 
 const CONTRACT = (result: string) => `# Stage contract
 
+- Read every file of the folder this one is in before you start.
 - Work only in your current folder, a clone of the repository, on the branch you were given.
 - Commit your work on that branch. Only its commits leave this folder, and the folder is then
   deleted. Do not amend or rebase a commit that was there when you started.
@@ -240,7 +246,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   let gone: boolean;
   try {
     const settings = sandboxSettings({
-      hidden: [jobDir, tokenFile, ...repo.hidden],
+      hidden: [jobDir, tokenFile, ...(options.hidden ?? []), ...repo.hidden],
       readable: [...repo.objectDirs, ...started.readPaths, srtTmp],
       writable: [clone, configDir, home, tmp, out],
       readOnly: [brief, controlDir],
@@ -313,7 +319,13 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   }
 
   try {
-    const commits = tip === null ? [] : await advanceBranch(repo, tip);
+    let take = tip;
+    if (take !== null && options.commitMessage) {
+      take = await rewriteMessages(repo.worktree, take, repo.base, options.commitMessage);
+      // So that what is kept when the branch cannot take it is what was to be taken.
+      if (take !== tip) await git(repo.worktree, ["update-ref", ref, take]);
+    }
+    const commits = take === null ? [] : await advanceBranch(repo, take);
     if (tip !== null) await git(repo.worktree, ["update-ref", "-d", ref]);
     return { status: "done", result, commits, stageDir };
   } catch (error) {

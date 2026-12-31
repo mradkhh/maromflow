@@ -1,11 +1,12 @@
-// A stand-in for `orca terminal`: a "terminal" is a detached process group. With
-// FAKE_ORCA_DIRECT it runs the agent of the launch file itself, without the sandbox.
-import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
+// A stand-in for `orca`: `status`, `worktree create` and `terminal`. A "terminal" is a detached
+// process group. With FAKE_ORCA_DIRECT it runs the agent of the launch file itself, without the
+// sandbox. A file `closed` in its folder makes Orca closed.
+import { execFileSync, spawn } from "node:child_process";
+import { appendFileSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const dir = process.env.FAKE_ORCA_DIR as string;
-const [, sub, ...rest] = process.argv.slice(2);
+const [group, sub = "", ...rest] = process.argv.slice(2);
 const flag = (name: string) => rest[rest.indexOf(name) + 1] as string;
 const handles = () =>
   existsSync(join(dir, "created"))
@@ -13,6 +14,48 @@ const handles = () =>
     : [];
 const reply = (body: object) => process.stdout.write(JSON.stringify(body));
 const state = join(dir, `${rest.includes("--terminal") ? flag("--terminal") : ""}.json`);
+
+const closed = existsSync(join(dir, "closed"));
+if (group === "status") {
+  const result = { app: { running: !closed }, runtime: { reachable: !closed } };
+  reply({ ok: true, result });
+  process.exit(0);
+}
+if (closed) {
+  reply({ ok: false, error: { code: "runtime_unavailable" } });
+  process.exit(1);
+}
+// Orca closes just as a Stage asks for its terminal.
+if (sub === "create" && group === "terminal" && existsSync(join(dir, "close-on-create"))) {
+  rmSync(join(dir, "close-on-create"));
+  writeFileSync(join(dir, "closed"), "");
+  process.exit(1);
+}
+if (group === "worktree") {
+  appendFileSync(join(dir, "worktrees"), `${JSON.stringify(process.argv.slice(3))}\n`);
+  const repo = flag("--repo").replace(/^path:/, "");
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
+  // As Orca does: a taken folder or branch name gets a number, and both do.
+  let branch = flag("--branch");
+  let path = join(dir, "..", "workspaces", flag("--name"));
+  let taken = existsSync(path);
+  try {
+    git("rev-parse", "--verify", "--quiet", `refs/heads/${branch}`);
+    taken = true;
+  } catch {}
+  if (taken) {
+    branch = `${branch}-2`;
+    path = `${path}-2`;
+  }
+  git("worktree", "add", "-q", "-b", branch, path, flag("--base-branch"));
+  // As when the answer is lost: the worktree is there and the caller does not know.
+  if (existsSync(join(dir, "lose-worktree"))) {
+    rmSync(join(dir, "lose-worktree"));
+    process.exit(1);
+  }
+  reply({ ok: true, result: { worktree: { path } } });
+  process.exit(0);
+}
 
 function alive(pid: number) {
   try {

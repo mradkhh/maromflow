@@ -5,7 +5,11 @@ import { OutboxRefusal } from "./errors.ts";
 const API_VERSION = "2026-03-10";
 
 /** Never a Workflows permission, even if the App was given one by mistake. */
-const TOKEN_PERMISSIONS = { contents: "write", pull_requests: "write", issues: "write" };
+const TOKEN_PERMISSIONS: Record<string, "read" | "write"> = {
+  contents: "write",
+  pull_requests: "write",
+  issues: "write",
+};
 
 export class GitHubError extends Error {
   readonly status: number;
@@ -60,6 +64,8 @@ export function createGitHubClient(
   apiUrl: string,
   credentials: AppCredentials,
   repository: { owner: string; name: string },
+  /** What the installation token may do; a client that only reads asks for less. */
+  permissions: Record<string, "read" | "write"> = TOKEN_PERMISSIONS,
 ) {
   let cached: { token: string; expires: number } | undefined;
   let botLogin: string | undefined;
@@ -73,7 +79,7 @@ export function createGitHubClient(
     return `${unsigned}.${signature.toString("base64url")}`;
   }
 
-  async function send(method: string, url: string, bearer: string, body?: object) {
+  async function send(method: string, url: string, bearer: string, body?: object, etag?: string) {
     const response = await fetch(url, {
       method,
       redirect: "error",
@@ -83,10 +89,14 @@ export function createGitHubClient(
         authorization: `Bearer ${bearer}`,
         "user-agent": "maromflow",
         "x-github-api-version": API_VERSION,
+        ...(etag === undefined ? {} : { "if-none-match": etag }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const text = await response.text();
+    if (response.status === 304 && etag !== undefined) {
+      return { data: undefined, headers: response.headers, unchanged: true };
+    }
     if (!response.ok) {
       let message = text;
       try {
@@ -100,7 +110,7 @@ export function createGitHubClient(
         response.headers,
       );
     }
-    return { data: JSON.parse(text) as unknown, headers: response.headers };
+    return { data: JSON.parse(text) as unknown, headers: response.headers, unchanged: false };
   }
 
   async function token(): Promise<string> {
@@ -109,7 +119,7 @@ export function createGitHubClient(
       "POST",
       `${apiUrl}/app/installations/${encodeURIComponent(credentials.installationId)}/access_tokens`,
       appJwt(),
-      { repositories: [repository.name], permissions: TOKEN_PERMISSIONS },
+      { repositories: [repository.name], permissions },
     );
     const minted = data as { token: string; expires_at: string };
     cached = { token: minted.token, expires: Date.parse(minted.expires_at) };
@@ -122,14 +132,14 @@ export function createGitHubClient(
    * A call as the installation. A 401 did nothing on GitHub's side, so it is repeated once with a
    * new token; nothing else is.
    */
-  async function authed(method: string, url: string, body?: object) {
+  async function authed(method: string, url: string, body?: object, etag?: string) {
     const used = await token();
     try {
-      return await send(method, url, used, body);
+      return await send(method, url, used, body, etag);
     } catch (error) {
       if (!(error instanceof GitHubError && error.status === 401)) throw error;
       if (cached?.token === used) cached = undefined;
-      return send(method, url, await token(), body);
+      return send(method, url, await token(), body, etag);
     }
   }
 
@@ -138,10 +148,53 @@ export function createGitHubClient(
     return data as T;
   }
 
+  /** The token goes to the API only, wherever a `Link` header points. */
+  function inApi(url: string): string {
+    if (!url.startsWith(`${apiUrl}/`)) throw new Error("GitHub paged outside its API");
+    return url;
+  }
+  const nextPage = (headers: Headers) => headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+
+  type Page = { etag: string; data: unknown; next: string | undefined };
+  const seen = new Map<string, Page>();
+
+  /** A GET with `If-None-Match`: what did not change since the last one is not sent again. */
+  async function conditional(url: string): Promise<Omit<Page, "etag">> {
+    const before = seen.get(url);
+    const answer = await authed("GET", url, undefined, before?.etag);
+    if (answer.unchanged && before) return before;
+    const page = { data: answer.data, next: nextPage(answer.headers) };
+    const etag = answer.headers.get("etag");
+    // The ETag is of the body alone, and a 304 has no `Link`: a full last page would stay the last
+    // one for ever.
+    const size = Number(new URL(url).searchParams.get("per_page") ?? 30);
+    const mayGrow = !page.next && Array.isArray(page.data) && page.data.length >= size;
+    if (etag && !mayGrow) seen.set(url, { etag, ...page });
+    else seen.delete(url);
+    return page;
+  }
+
   return {
     token,
     request,
     repoPath,
+
+    /** `request` for a GET that is repeated: an unchanged answer costs no rate limit. */
+    async poll<T>(path: string): Promise<T> {
+      return (await conditional(`${apiUrl}${path}`)).data as T;
+    },
+
+    /** `list`, repeated in the same way. */
+    async pollList<T>(path: string): Promise<T[]> {
+      const items: T[] = [];
+      let url: string | undefined = `${apiUrl}${path}`;
+      while (url !== undefined) {
+        const page: Omit<Page, "etag"> = await conditional(inApi(url));
+        items.push(...(page.data as T[]));
+        url = page.next;
+      }
+      return items;
+    },
 
     /** The login under which this App's writes appear, for example `name[bot]`. */
     async botLogin(): Promise<string> {
@@ -156,11 +209,9 @@ export function createGitHubClient(
       const items: T[] = [];
       let url: string | undefined = `${apiUrl}${path}`;
       while (url !== undefined) {
-        // The token goes to the API only, wherever a `Link` header points.
-        if (!url.startsWith(`${apiUrl}/`)) throw new Error("GitHub paged outside its API");
-        const page: { data: unknown; headers: Headers } = await authed("GET", url);
+        const page: { data: unknown; headers: Headers } = await authed("GET", inApi(url));
         items.push(...(page.data as T[]));
-        url = page.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+        url = nextPage(page.headers);
       }
       return items;
     },

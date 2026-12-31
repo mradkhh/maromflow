@@ -3,7 +3,7 @@
  * over HTTP through `git http-backend`. One instance holds one repository.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { generateKeyPairSync, randomBytes, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -25,7 +25,24 @@ export type FakePull = {
   user: User;
 };
 export type FakeThread = { id: string; pull: number; path: string; resolved: boolean; user: User };
-export type FakeRequest = { method: string; path: string; authorization: string };
+export type FakeRequest = {
+  method: string;
+  path: string;
+  authorization: string;
+  /** What the API answered. */
+  status?: number;
+};
+export type FakeIssue = {
+  number: number;
+  title: string;
+  body: string;
+  state: "open" | "closed";
+  labels: string[];
+  parent: number | undefined;
+  blockedBy: number[];
+  created_at: string;
+  events: { event: string; created_at: string; label: { name: string } }[];
+};
 
 /** Git for test setup: isolated from the machine's config, with a fixed identity. */
 export function hostGit(cwd: string, ...args: string[]): string {
@@ -80,6 +97,9 @@ export async function startFakeGitHub(
   const comments = new Map<number, FakeComment[]>();
   const pulls: FakePull[] = [];
   const threads: FakeThread[] = [];
+  const issues = new Map<number, FakeIssue>();
+  /** A later time for each label, as GitHub's clock would give. */
+  let labelled = 0;
   /** What actually changed, in order. */
   const writes: string[] = [];
   const requests: FakeRequest[] = [];
@@ -102,6 +122,14 @@ export async function startFakeGitHub(
     redirectGitTo: undefined as string | undefined,
     /** Every POST to the repo is refused like this. */
     failWith: undefined as { status: number; headers: Record<string, string> } | undefined,
+    /** API requests that match are answered like this and do nothing. */
+    outage: undefined as
+      | {
+          status: number;
+          headers?: Record<string, string>;
+          matches?: (r: string, body: Record<string, unknown>) => boolean;
+        }
+      | undefined,
   };
   /** Stalled connections the client has not yet closed. */
   const stalled = new Set<IncomingMessage>();
@@ -218,6 +246,11 @@ export async function startFakeGitHub(
       return { status, body: { message: "refused" }, headers };
     }
 
+    if (settings.outage && (settings.outage.matches?.(`${method} ${path}`, body) ?? true)) {
+      const { status, headers = {} } = settings.outage;
+      return { status, body: { message: "unavailable" }, headers };
+    }
+
     const prefix = `/repos/${repository}`;
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return missing;
     const rest = path.slice(prefix.length);
@@ -229,6 +262,22 @@ export async function startFakeGitHub(
       const sha = branchHead(decodeURIComponent(ref[1] as string));
       return sha ? { status: 200, body: { object: { sha } } } : missing;
     }
+
+    if (rest === "/issues" && method === "GET") {
+      const wanted = at.searchParams.get("labels")?.toLowerCase();
+      const state = at.searchParams.get("state") ?? "open";
+      const found = [...issues.values()]
+        .filter(
+          (entry) =>
+            (state === "all" || entry.state === state) &&
+            (!wanted || entry.labels.some((label) => label.toLowerCase() === wanted)),
+        )
+        // GitHub's order: the newest first.
+        .sort((a, b) => b.number - a.number);
+      return page(found.map(shapeIssue), at);
+    }
+    const events = rest.match(/^\/issues\/(\d+)\/events$/);
+    if (events) return page(issues.get(Number(events[1]))?.events ?? [], at);
 
     const issue = rest.match(/^\/issues\/(\d+)\/comments$/);
     if (issue) {
@@ -278,6 +327,31 @@ export async function startFakeGitHub(
       return { status: 201, body: shape(pull) };
     }
     return missing;
+  }
+
+  function shapeIssue(issue: FakeIssue) {
+    const { parent, blockedBy, events, labels, ...rest } = issue;
+    const children = [...issues.values()].filter((other) => other.parent === issue.number);
+    const open = blockedBy.filter((number) => issues.get(number)?.state !== "closed");
+    return {
+      ...rest,
+      labels: labels.map((name) => ({ name })),
+      ...(parent && {
+        parent_issue_url: `${url}/api/repos/${repository}/issues/${parent}`,
+      }),
+      sub_issues_summary: { total: children.length },
+      issue_dependencies_summary: {
+        blocked_by: open.length,
+        total_blocked_by: blockedBy.length,
+      },
+    };
+  }
+
+  function label(number: number, name: string): void {
+    const issue = issues.get(number) as FakeIssue;
+    const created_at = new Date(Date.UTC(2026, 0, 1, 0, 0, ++labelled)).toISOString();
+    issue.labels.push(name);
+    issue.events.push({ event: "labeled", created_at, label: { name } });
   }
 
   function addComment(issue: number, user: User, body: string): FakeComment {
@@ -362,6 +436,8 @@ export async function startFakeGitHub(
     });
     const output: Buffer[] = [];
     backend.stdout.on("data", (chunk: Buffer) => output.push(chunk));
+    // `http-backend` may end without reading it all; its answer says why.
+    backend.stdin.on("error", () => {});
     backend.stdin.end(input);
     await new Promise((resolve) => backend.on("close", resolve));
 
@@ -386,7 +462,7 @@ export async function startFakeGitHub(
 
   const server = createServer((request, response) => {
     const at = new URL(request.url ?? "/", url);
-    const seen = {
+    const seen: FakeRequest = {
       method: request.method ?? "GET",
       path: `${at.pathname}${at.search}`,
       authorization: request.headers.authorization ?? "",
@@ -418,11 +494,23 @@ export async function startFakeGitHub(
         response.destroy();
         return;
       }
-      response.writeHead(answer.status, {
+      const body = JSON.stringify(answer.body);
+      let status = answer.status;
+      const headers: Record<string, string> = {
         "content-type": "application/json",
         ...answer.headers,
-      });
-      response.end(JSON.stringify(answer.body));
+      };
+      if (seen.method === "GET" && status === 200) {
+        // As GitHub does it: the ETag is of the body alone, and a 304 has no `Link`.
+        headers.etag = `W/"${createHash("sha1").update(body).digest("hex")}"`;
+        if (request.headers["if-none-match"] === headers.etag) {
+          status = 304;
+          delete headers.link;
+        }
+      }
+      Object.assign(seen, { status });
+      response.writeHead(status, headers);
+      response.end(status === 304 ? undefined : body);
     };
     handle().catch((error: unknown) => {
       response.writeHead(500);
@@ -455,6 +543,22 @@ export async function startFakeGitHub(
     addComment,
     addPull,
     comments: (issue: number) => comments.get(issue) ?? [],
+    addIssue(issue: Partial<FakeIssue> & { number: number; title: string }): FakeIssue {
+      const made: FakeIssue = {
+        body: "",
+        state: "open",
+        labels: [],
+        parent: undefined,
+        blockedBy: [],
+        created_at: "2026-01-01T00:00:00Z",
+        events: [],
+        ...issue,
+      };
+      issues.set(made.number, made);
+      return made;
+    },
+    label,
+    issue: (number: number) => issues.get(number) as FakeIssue,
     addThread(pull: number, user: User, resolved = false): FakeThread {
       const thread = { id: `T_${++ids}`, pull, path: "file.txt", resolved, user };
       threads.push(thread);

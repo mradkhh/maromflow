@@ -18,6 +18,21 @@ import type { StageOptions } from "../../src/worker/run-stage.ts";
 
 const here = (name: string) => fileURLToPath(new URL(name, import.meta.url));
 
+/** A program at `root/name` that runs `script` with Node, with `env` added. */
+export function program(
+  root: string,
+  name: string,
+  script: string,
+  env: Record<string, string> = {},
+) {
+  const path = join(root, name);
+  const exports = Object.entries(env).map(([key, value]) => `export ${key}=${quote(value)}\n`);
+  const exec = `exec ${quote(process.execPath)} ${quote(script)} "$@"\n`;
+  writeFileSync(path, `#!/bin/sh\n${exports.join("")}${exec}`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
 export function git(cwd: string, ...args: string[]) {
   return execFileSync("git", args, {
     cwd,
@@ -60,20 +75,12 @@ export function fixture(
 
   const orcaDir = join(root, "orca");
   mkdirSync(orcaDir);
-  const program = (name: string, script: string, env: Record<string, string> = {}) => {
-    const path = join(root, name);
-    const exports = Object.entries(env).map(([key, value]) => `export ${key}=${quote(value)}\n`);
-    const exec = `exec ${quote(process.execPath)} ${quote(script)} "$@"\n`;
-    writeFileSync(path, `#!/bin/sh\n${exports.join("")}${exec}`);
-    chmodSync(path, 0o755);
-    return path;
-  };
-  const orcaBin = program("fake-orca", here("fake-orca.ts"), {
+  const orcaBin = program(root, "fake-orca", here("fake-orca.ts"), {
     FAKE_ORCA_DIR: orcaDir,
     ...(!options.sandbox && { FAKE_ORCA_DIRECT: "1" }),
     ...options.env,
   });
-  const claude = program("claude", here("fake-claude.ts"));
+  const claude = program(root, "claude", here("fake-claude.ts"));
 
   const agentReads = [here("fake-claude.ts"), process.execPath];
   const stage = (

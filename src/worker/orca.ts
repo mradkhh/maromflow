@@ -8,6 +8,8 @@ interface Reply {
   result?: {
     terminal?: { handle?: string; exitCause?: unknown };
     terminals?: { handle: string; title?: string }[];
+    app?: { running?: boolean };
+    runtime?: { reachable?: boolean };
   };
   error?: { code?: string; message?: string };
 }
@@ -15,18 +17,59 @@ interface Reply {
 /** The error codes with which Orca says that a terminal no longer exists. */
 const GONE = ["terminal_handle_stale", "terminal_gone", "terminal_not_found"];
 
-export function orcaTerminals(bin: string) {
-  async function call(args: string[]): Promise<Reply> {
-    const options = { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 };
-    const output = await run(bin, ["terminal", ...args, "--json"], options).catch(
-      (error: { stdout?: string; message: string }) => {
-        // A refusal exits non-zero and still prints its reply.
-        if (error.stdout?.startsWith("{")) return { stdout: error.stdout };
-        throw new Error(`orca terminal ${args[0]} failed: ${error.message}`);
-      },
-    );
-    return JSON.parse(output.stdout) as Reply;
+async function orca(bin: string, args: string[], timeout = 30_000): Promise<Reply> {
+  const options = { timeout, maxBuffer: 4 * 1024 * 1024 };
+  const output = await run(bin, [...args, "--json"], options).catch(
+    (error: { stdout?: string; message: string }) => {
+      // A refusal exits non-zero and still prints its reply.
+      if (error.stdout?.startsWith("{")) return { stdout: error.stdout };
+      throw new Error(`orca ${args.slice(0, 2).join(" ")} failed: ${error.message}`);
+    },
+  );
+  return JSON.parse(output.stdout) as Reply;
+}
+
+/** Whether Orca is open and answers. */
+export async function orcaRunning(bin: string): Promise<boolean> {
+  const reply = await orca(bin, ["status"]).catch(() => undefined);
+  const result = reply?.ok ? reply.result : undefined;
+  return result?.app?.running === true && result.runtime?.reachable === true;
+}
+
+/**
+ * A new Orca worktree on a new branch from `base`. No setup command of the repository runs: it
+ * would run on the host, outside the sandbox.
+ */
+export async function createWorktree(
+  bin: string,
+  worktree: { repo: string; name: string; branch: string; base: string },
+): Promise<void> {
+  const reply = await orca(
+    bin,
+    [
+      "worktree",
+      "create",
+      "--repo",
+      `path:${worktree.repo}`,
+      "--name",
+      worktree.name,
+      "--branch",
+      worktree.branch,
+      "--base-branch",
+      worktree.base,
+      "--setup",
+      "skip",
+      "--no-parent",
+    ],
+    5 * 60_000,
+  );
+  if (!reply.ok) {
+    throw new Error(`Orca made no worktree: ${reply.error?.message ?? reply.error?.code}`);
   }
+}
+
+export function orcaTerminals(bin: string) {
+  const call = (args: string[]) => orca(bin, ["terminal", ...args]);
 
   async function close(handle: string): Promise<void> {
     const reply = await call(["close", "--terminal", handle, "--tab"]);
