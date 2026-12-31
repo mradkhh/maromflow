@@ -93,7 +93,7 @@ The issue gets a report that the Job waits and why, and then which of the three 
 
 **After a change to CI workflow files** the App cannot push. Either read the files, push the branch yourself from your checkout with `git push --no-verify origin <branch>` and answer `retry`, or answer `retry <note>`. The `--no-verify` matters: the branch holds files that a Worker wrote, and a git hook that runs the repository's checks would run them on your machine, with your login. With `retry <note>`, maromflow then takes the changes to those files off the branch, as one commit, and keeps the commits it had under `refs/maromflow/<issue>/`.
 
-**Phone push.** The Gate marks its pane as waiting with the Program Status Protocol (OSC 7501), for which Orca sends a push. Pair your phone with Orca and allow its "needs input" notifications. An Orca that does not list this protocol gets a terminal bell in its place, which alerts only with Orca's "terminal bell" notification on. No push arrives while you are in Orca mobile. Each Gate alerts once: a terminal that is opened again is silent.
+**Phone push.** Pair your phone with Orca, and turn on the "terminal bell" notification in Orca's settings: it is off by default, and an Orca window sends no push for a Gate without it. The Gate rings the bell and also marks its pane as waiting (OSC 7501). No push arrives while you are in Orca mobile. Each Gate alerts once: a terminal that is opened again is silent.
 
 A stopped or finished Job is not run again. Its state is in `jobs/<issue>/` of the config folder.
 

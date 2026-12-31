@@ -24,7 +24,7 @@ const PASTE_MS = 200;
 /** Between the `working` report and the `blocked` one, so that Orca sees a change. */
 const BLOCKED_AFTER_MS = 2000;
 
-const USAGE = `Usage: maromflow gate --config-dir <dir> --job <issue> --id <id> [--signal status|bell]
+const USAGE = `Usage: maromflow gate --config-dir <dir> --job <issue> --id <id> [--alert]
 
 Shows a Gate and takes its answer. The Router starts it in an Orca terminal.
 `;
@@ -36,11 +36,11 @@ export async function gateCommand(args: string[]): Promise<number> {
       "config-dir": { type: "string" },
       job: { type: "string" },
       id: { type: "string" },
-      signal: { type: "string" },
+      alert: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
-  const { job: number, id, signal, help } = values;
+  const { job: number, id, help } = values;
   const configDir = values["config-dir"];
   if (help || !configDir || !number || !id) {
     process.stdout.write(USAGE);
@@ -64,12 +64,13 @@ export async function gateCommand(args: string[]): Promise<number> {
 
   process.stdout.write(`${CLEAR_SCREEN}${titleSignal(job)}${gateText(job)}`);
   let alert: NodeJS.Timeout | undefined;
-  if (signal === "status") {
+  if (values.alert) {
     const [working, blocked] = statusSignals(job);
     process.stdout.write(working);
-    alert = setTimeout(() => process.stdout.write(blocked), BLOCKED_AFTER_MS);
-  } else if (signal === "bell") {
-    process.stdout.write(BELL);
+    // The status marks the pane as waiting. An Orca window sends no push for the status of a
+    // program that is no agent, and for a bell it does. Where the status does push, Orca takes a
+    // bell in the same burst as part of it.
+    alert = setTimeout(() => process.stdout.write(`${blocked}${BELL}`), BLOCKED_AFTER_MS);
   }
 
   // The terminal edits the line itself. Nothing is redrawn, which a phone shows garbled.

@@ -26,10 +26,7 @@ const state = join(dir, `${rest.includes("--terminal") ? flag("--terminal") : ""
 
 const closed = existsSync(join(dir, "closed"));
 if (group === "status") {
-  const capabilities = existsSync(join(dir, "no-program-status"))
-    ? []
-    : ["terminal.program-status.v1"];
-  const result = { app: { running: !closed }, runtime: { reachable: !closed, capabilities } };
+  const result = { app: { running: !closed }, runtime: { reachable: !closed } };
   reply({ ok: true, result });
   process.exit(0);
 }

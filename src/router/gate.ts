@@ -4,7 +4,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Answer, readAnswer, removeAnswer } from "../gate/answer.ts";
 import { plain, terminalTitle } from "../gate/text.ts";
-import { orcaReadsProgramStatus, orcaTerminals } from "../worker/orca.ts";
+import { orcaTerminals } from "../worker/orca.ts";
 import { quote } from "../worker/quote.ts";
 import { readWorkerFile } from "../worker/worker-file.ts";
 import { type Gate, type JobState, jobDir, type Note, type StageName } from "./state.ts";
@@ -83,11 +83,8 @@ export async function keepTerminal(
   const cli = join(import.meta.dirname, "..", `cli${import.meta.filename.slice(-3)}`);
   const words = [process.execPath, cli, "gate", "--config-dir", configDir];
   words.push("--job", String(job.issue), "--id", gate.id);
-  // A Gate alerts once, by one of the two, so that no phone gets two pushes. A terminal that is
-  // opened again is silent.
-  if (gate.terminal === undefined) {
-    words.push("--signal", (await orcaReadsProgramStatus(orcaBin)) ? "status" : "bell");
-  }
+  // A Gate alerts once: a terminal that is opened again is silent.
+  if (gate.terminal === undefined) words.push("--alert");
   const command = `exec ${words.map(quote).join(" ")}`;
   gate.terminal = await orca.create(worktree, title, command).catch(async (error) => {
     // The terminal may be open although the answer did not come.

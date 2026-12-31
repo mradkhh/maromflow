@@ -53,7 +53,7 @@ const ESC = "\x1b";
 /** The sequences that are the program's own. */
 const OWN = new RegExp(
   `${ESC}\\[[23]J|${ESC}\\[H|${ESC}\\]0;maromflow gate #\\d+ \\w+\x07|` +
-    `${ESC}\\]7501;[A-Za-z0-9=:+/_-]*${ESC}\\\\`,
+    `${ESC}\\]7501;[A-Za-z0-9=:+/_-]*${ESC}\\\\\x07?`,
   "g",
 );
 /** What the terminal would act on, beside the program's own signals. */
@@ -92,7 +92,7 @@ describe.concurrent("a Gate", { timeout: 90_000 }, () => {
       .filter((line) => line.length > 45);
     expect(long).toEqual([]);
 
-    // `working`, then `blocked`, and no bell: one alert.
+    // `working`, then `blocked` with the one bell right after it.
     const [working, blocked] = [shown.indexOf("state=working"), shown.indexOf("state=blocked")];
     expect(working).toBeGreaterThan(0);
     expect(blocked).toBeGreaterThan(working);
@@ -102,6 +102,7 @@ describe.concurrent("a Gate", { timeout: 90_000 }, () => {
     const decoded = (part = "") => Buffer.from(part, "base64").toString();
     expect(decoded(title?.[1])).toBe("#1 Paint the widgets");
     expect(decoded(title?.[2])).toBe("Verify stopped. Answer the Gate.");
+    expect(shown.split(":app=maromflow\x1b\\\x07")).toHaveLength(2);
     expect(controls(shown)).not.toContain("\x07");
 
     const [worktree] = w.terminals();
@@ -117,17 +118,6 @@ describe.concurrent("a Gate", { timeout: 90_000 }, () => {
     expect(report).toContain("The verify command failed with exit code 3.");
     expect(report).not.toContain("expected blue");
     expect(report).not.toContain(w.root);
-  });
-
-  test("rings the bell instead, under an Orca that reads no program status", async () => {
-    const w = await world();
-    writeFileSync(join(w.orcaDir, "no-program-status"), "");
-    w.script(result("blocked", "Which colour?"));
-    w.ticket(1);
-    const { gate } = await toGate(w);
-    expect(controls(gate.shown()).split("\x07")).toHaveLength(2);
-    expect(gate.shown()).not.toContain("state=blocked");
-    expect(gate.shown()).toContain("\x1b]0;maromflow gate #1 Build\x07");
   });
 
   test("takes no Stage slot, and only the disk is read while it waits", async () => {
