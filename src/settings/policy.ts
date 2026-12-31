@@ -7,6 +7,12 @@ export const POLICY_FILE = "policy.json";
 
 export const defaultConfigDir = () => join(homedir(), ".config", "maromflow");
 
+/** A model, with its effort. */
+export interface Choice {
+  model: string;
+  effort?: string;
+}
+
 export interface Policy {
   repository: string;
   /** The local checkout of the target repo. */
@@ -14,9 +20,17 @@ export interface Policy {
   owner: string;
   app: { appId: string; installationId: string; keyFile: string };
   tokenFile: string;
-  build: { model: string; effort?: string };
-  /** The Worker that fixes a failed Verify. */
-  fix: { model: string; effort?: string };
+  build: Choice;
+  /** The Worker that fixes a failed Verify or the findings of a Review. */
+  fix: Choice;
+  review: Choice;
+  /**
+   * After `after` failures of a fix loop, one more fix Worker with this choice, and then the Gate.
+   * Without it a fix loop ends at `attempts`.
+   */
+  escalation?: Choice & { after: number };
+  /** By label: what every Worker of a Job whose issue has it is run as. */
+  overrides: Map<string, Choice>;
   stageTimeLimitMs: number;
   /** For one run of the install or verify command. */
   scriptTimeLimitMs: number;
@@ -38,17 +52,45 @@ export function readPolicy(configDir: string): Policy {
     throw new SettingsError(`cannot read the Policy ${path}: ${(error as Error).message}`);
   }
   const f = fields(path, text);
-  const root = f.root(["repository", "checkout", "owner", "app", "tokenFile", "stages", "limits"]);
+  const root = f.root([
+    "repository",
+    "checkout",
+    "owner",
+    "app",
+    "tokenFile",
+    "stages",
+    "escalation",
+    "overrides",
+    "limits",
+  ]);
   const app = f.object(root.app, "app", ["id", "installationId", "keyFile"]);
-  const stages = f.object(root.stages, "stages", ["build", "fix"]);
-  const stage = (value: unknown, path: string) => {
-    const given = f.object(value, path, ["model", "effort"]);
+  const stages = f.object(root.stages, "stages", ["build", "fix", "review"]);
+  const stage = (value: unknown, path: string, more: string[] = []): Choice => {
+    const given = f.object(value, path, ["model", "effort", ...more]);
     return {
       model: f.text(given.model, `${path}.model`),
       ...(given.effort !== undefined && { effort: f.text(given.effort, `${path}.effort`) }),
     };
   };
   const build = stage(stages.build, "stages.build");
+
+  let escalation: Policy["escalation"];
+  if (root.escalation !== undefined) {
+    const choice = stage(root.escalation, "escalation", ["after"]);
+    const { after } = root.escalation as { after?: unknown };
+    escalation = { ...choice, after: f.count(after, "escalation.after", 2) };
+  }
+
+  const overrides = new Map<string, Choice>();
+  const labels = root.overrides ?? {};
+  if (typeof labels !== "object" || Array.isArray(labels)) f.fail("overrides", "must be an object");
+  for (const [label, choice] of Object.entries(labels as object)) {
+    // GitHub does not tell labels apart by their case.
+    const name = label.toLowerCase();
+    if (!name.trim()) f.fail("overrides", "cannot name an empty label");
+    if (overrides.has(name)) f.fail(`overrides.${label}`, "is there twice");
+    overrides.set(name, stage(choice, `overrides.${label}`));
+  }
   const limits = f.object(root.limits ?? {}, "limits", [
     "stageMinutes",
     "scriptSeconds",
@@ -101,6 +143,9 @@ export function readPolicy(configDir: string): Policy {
     tokenFile,
     build,
     fix: stages.fix === undefined ? build : stage(stages.fix, "stages.fix"),
+    review: stages.review === undefined ? build : stage(stages.review, "stages.review"),
+    ...(escalation && { escalation }),
+    overrides,
     stageTimeLimitMs: stageMinutes * 60_000,
     scriptTimeLimitMs: scriptSeconds * 1000,
     pollMs: pollSeconds * 1000,

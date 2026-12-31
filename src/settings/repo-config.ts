@@ -16,7 +16,13 @@ export interface RepoConfig {
   localPorts: number[];
   /** Outbound texts that need no Gate. */
   textsWithoutGate: TextKind[];
+  /** The repo's own skill of a Stage, in place of the shipped instructions. */
+  skills: Partial<Record<WorkerStage, string>>;
 }
+
+/** The Stages that have a Worker. */
+export const WORKER_STAGES = ["build", "fix", "review"] as const;
+export type WorkerStage = (typeof WORKER_STAGES)[number];
 
 /** "job-issue-comment": a comment on the Job's own issue. */
 const TEXT_KINDS = ["job-issue-comment"] as const;
@@ -39,6 +45,12 @@ function isLocalHost(pattern: string): boolean {
   );
 }
 
+/** A path inside the repo, as git names it. Whether it is there is for the Stage to see. */
+function isRepoPath(path: string): boolean {
+  if (/[\\\p{Cc}]/u.test(path)) return false;
+  return path.split("/").every((part) => !["", ".", "..", ".git"].includes(part.toLowerCase()));
+}
+
 export function parseRepoConfig(text: string, branch: string): RepoConfig {
   const f = fields(`${REPO_CONFIG_FILE} on ${branch}`, text);
   const root = f.root([
@@ -49,7 +61,16 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
     "verify",
     "localPorts",
     "textsWithoutGate",
+    "skills",
   ]);
+  const named = f.object(root.skills ?? {}, "skills", [...WORKER_STAGES]);
+  const skills: RepoConfig["skills"] = {};
+  for (const stage of WORKER_STAGES) {
+    if (named[stage] === undefined) continue;
+    const path = f.text(named[stage], `skills.${stage}`);
+    if (!isRepoPath(path)) f.fail(`skills.${stage}`, "must be a path inside the repository");
+    skills[stage] = path;
+  }
   const hosts = root.allowedHosts ?? [];
   if (!Array.isArray(hosts)) f.fail("allowedHosts", "must be a list");
   const allowedHosts = (hosts as unknown[]).map((host, index) => {
@@ -82,6 +103,7 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
     return kind as TextKind;
   });
   return {
+    skills,
     textsWithoutGate,
     baseBranch: f.text(root.baseBranch, "baseBranch"),
     entryLabel: f.text(root.entryLabel, "entryLabel"),
