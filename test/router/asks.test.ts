@@ -157,7 +157,9 @@ describe.concurrent("a Gate for outbound texts", { timeout: 90_000 }, () => {
     expect(gate.shown()).not.toContain("Second.");
     await w.answer("approve");
     expect(gate.shown()).toContain("Text 1: approved.");
-    expect(gate.shown().replaceAll("\n", " ")).toContain("comment 1, which is not a comment on #1.");
+    expect(gate.shown().replaceAll("\n", " ")).toContain(
+      "comment 1, which is not a comment on #1.",
+    );
     expect(gate.shown()).not.toContain("Not on ticket 1.");
     expect(sent(w)).toEqual([]);
 
