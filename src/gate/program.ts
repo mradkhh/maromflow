@@ -24,6 +24,13 @@ const PASTE_MS = 200;
 /** Between the `working` report and the `blocked` one, so that Orca sees a change. */
 const BLOCKED_AFTER_MS = 2000;
 
+/** How the program says which answer it took. */
+function taken(answer: Exclude<Answer, { answer: "texts" }>): string {
+  if (answer.answer === "option") return `option ${answer.option}`;
+  if (answer.answer === "free") return "your own words";
+  return `${answer.answer}${"note" in answer ? ", with your note" : ""}`;
+}
+
 const USAGE = `Usage: maromflow gate --config-dir <dir> --job <issue> --id <id> [--alert]
 
 Shows a Gate and takes its answer. The Router starts it in an Orca terminal.
@@ -86,7 +93,7 @@ export async function gateCommand(args: string[]): Promise<number> {
     if (!open()) say("This Gate is closed.");
     else if (!writeAnswer(configDir, issue, gate, answer)) say("This Gate has its answer.");
     else if (answer.answer === "texts") say("All texts are answered.");
-    else say(`Got it: ${answer.answer}${"note" in answer ? ", with your note" : ""}.`);
+    else say(`Got it: ${taken(answer)}.`);
     ended = true;
     clearTimeout(alert);
     process.stdout.write(CLEAR_SIGNAL);

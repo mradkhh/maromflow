@@ -145,8 +145,11 @@ describe.concurrent("a Gate for outbound texts", { timeout: 90_000 }, () => {
   });
 
   test("asks about several texts one by one, and does not repeat an answer", async () => {
-    const texts = [text("First."), text("Second.", 1, { replyTo: 999 }), text("Third.", 100)];
+    // The first comment of the fake GitHub has the id 1, and is on another issue.
+    const texts = [text("First."), text("Second.", 1, { replyTo: 1 }), text("Third.", 100)];
     const { w, router, gate } = await toGate(sends(texts), (w) => {
+      w.github.addIssue({ number: 5, title: "Elsewhere" });
+      w.github.addComment(5, STRANGER, "Not on ticket 1.");
       const pull = { head: "main", base: "main", body: "", draft: false, user: STRANGER };
       w.github.addPull({ ...pull, title: "Older work" });
     });
@@ -154,7 +157,8 @@ describe.concurrent("a Gate for outbound texts", { timeout: 90_000 }, () => {
     expect(gate.shown()).not.toContain("Second.");
     await w.answer("approve");
     expect(gate.shown()).toContain("Text 1: approved.");
-    expect(gate.shown().replaceAll("\n", " ")).toContain("999, which is not a comment on #1.");
+    expect(gate.shown().replaceAll("\n", " ")).toContain("comment 1, which is not a comment on #1.");
+    expect(gate.shown()).not.toContain("Not on ticket 1.");
     expect(sent(w)).toEqual([]);
 
     // The terminal and the Router both go in the middle of the list.
@@ -417,13 +421,13 @@ fi`);
     expect(w.reports(1).join()).not.toContain("Build: done");
   });
 
-  test("redrafts after a fix Worker, and then verifies", async () => {
+  test("redrafts after a fix Worker, also over a failed send, and then verifies", async () => {
     const w = await withRepo({ verify: "test -f fixed.txt" });
     w.script(`if [ -f "$BRIEF/redraft.md" ]; then
 ${writes(done({ texts: [text("Second try.")] }))}
 elif [ -f "$BRIEF/failure.md" ]; then
 echo x > fixed.txt && git add -A && git commit -qm fixed
-${writes(done({ texts: [text("First try.")] }))}
+${writes(done({ texts: [text("Fine."), text("First try.")] }))}
 else
 ${WORK}
 fi`);
@@ -432,13 +436,20 @@ fi`);
     await router.idle();
     await router.tick(2 * MINUTES);
     expect((await w.gate()).shown()).toContain("Stage: Fix");
-    await w.answer("redo again");
+    const matches = (request: string, body: Record<string, unknown>) =>
+      request.endsWith("/comments") && String(body.body).includes("Fine.");
+    w.github.settings.outage = { status: 403, matches };
+    await w.answer("approve", "redo again");
     await router.tick(2000);
-    expect((await w.gate(2)).shown()).toContain("| Second try.");
+    expect((await w.gate(2)).shown()).toContain("GATE: repeated failure");
+    w.github.settings.outage = undefined;
+    await w.answer("retry");
+    await router.tick(2000);
+    expect((await w.gate(3)).shown()).toContain("| Second try.");
     expect(w.brief(2)["failure.md"]).toBeUndefined();
     await w.answer("approve");
     await router.tick(2000);
-    expect(sent(w)).toEqual(["Second try."]);
+    expect(sent(w)).toEqual(["Fine.", "Second try."]);
     expect(w.github.pulls[0]?.body).toContain("Changed after a failed check");
   });
 
@@ -454,6 +465,24 @@ fi`);
     w.github.settings.outage = undefined;
     await router.tick(2 * MINUTES);
     expect((await w.gate()).shown()).toContain("| One.");
+    expect(w.terminals()).toHaveLength(1);
+  });
+
+  test("still has what was asked after GitHub failed for too long", async () => {
+    const w = await world();
+    const matches = (request: string) => /^GET .*\/issues\/1$/.test(request);
+    w.github.settings.outage = { status: 502, matches };
+    w.script(sends([text("One.")]));
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    for (let tick = 0; tick < 15 && w.gates().length === 0; tick++) await router.tick(60 * MINUTES);
+    const first = await w.gate();
+    expect(first.shown()).toContain("GATE: repeated failure");
+    w.github.settings.outage = undefined;
+    await w.answer("retry");
+    await router.tick(2000);
+    expect((await w.gate(2)).shown()).toContain("| One.");
     expect(w.terminals()).toHaveLength(1);
   });
 
