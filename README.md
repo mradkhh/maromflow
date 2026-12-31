@@ -51,8 +51,7 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
   "allowedHosts": ["registry.npmjs.org"],
   "install": "pnpm install --frozen-lockfile --store-dir \"$HOME/pnpm-store\"",
   "verify": "pnpm test",
-  "localPorts": [5432],
-  "textsWithoutGate": ["job-issue-comment"]
+  "localPorts": [5432]
 }
 ```
 
@@ -62,7 +61,7 @@ Only `baseBranch` and `entryLabel` are required. A change on the base branch cou
 - `install` installs the packages of a fresh clone.
 - `verify` must pass before a pull request is opened.
 - `localPorts` lists ports of this machine (1024 to 65535) that `verify` may reach.
-- `textsWithoutGate` lists the comments that need no [Gate](#outbound-texts). There is one value: `job-issue-comment`, a comment on the Job's own issue. Left out, every comment a Worker asks for waits for you.
+- `textsWithoutGate`, not in the sample, lists the comments that need no [Gate](#outbound-texts). Left out, every comment a Worker asks for waits for you, which is what most repositories want. The one value, `["job-issue-comment"]`, posts a Worker's comments on the Job's own issue without anyone reading them first. A redraft always waits for you.
 
 ### Install and Verify
 
@@ -97,6 +96,10 @@ The issue gets a report that the Job waits and why, and then which of the three 
 
 **After a change to CI workflow files** the App cannot push. Either read the files, push the branch yourself from your checkout with `git push --no-verify origin <branch>` and answer `retry`, or answer `retry <note>`. The `--no-verify` matters: the branch holds files that a Worker wrote, and a git hook that runs the repository's checks would run them on your machine, with your login. With `retry <note>`, maromflow then takes the changes to those files off the branch, as one commit, and keeps the commits it had under `refs/maromflow/<issue>/`.
 
+**Phone push.** Pair your phone with Orca, and turn on the "terminal bell" notification in Orca's settings: it is off by default, and an Orca window sends no push for a Gate without it. The Gate rings the bell and also marks its pane as waiting (OSC 7501). No push arrives while you are in Orca mobile. Each Gate alerts once: a terminal that is opened again is silent.
+
+A stopped or finished Job is not run again. Its state is in `jobs/<issue>/` of the config folder.
+
 ### Outbound texts
 
 A Worker cannot write to GitHub. It asks, and the Gate shows each text on its own: the issue or pull request it goes to, why, the comment it answers (fetched from GitHub), and the exact text. Characters that a terminal would hide or act on are taken out of a text before you see it, so what you read is what is sent, as written: its mentions and references work.
@@ -109,17 +112,15 @@ A Worker cannot write to GitHub. It asks, and the Gate shows each text on its ow
 | `drop` (`d`)    | Nothing is sent, and the Job goes on.                                                             |
 | `hold`, `stop`  | As above, for the whole Job. What you have answered is kept over a Hold.                          |
 
-Drafts are in `.maromflow-drafts/` of the Job's worktree. The folder ignores itself, so git does not show it, and it is deleted when the Gate is answered. A comment that GitHub refuses opens a Gate with the reason; the other texts are sent, and `retry` sends the rest. Review comments on lines of a diff cannot be answered yet.
+Drafts are in `.maromflow-drafts/` of the Job's worktree. The folder ignores itself, so git does not show it, and it is deleted when the Gate is answered. After each text one line gives its length and target, and says when that is closed or locked. After a new text appears, typing is ignored for two seconds. A redraft Worker that writes no text has failed.
 
-A comment that the Repo config allows without a Gate is posted like a Stage report: it notifies nobody and closes nothing.
+When GitHub refuses a comment for good, such as on a locked or moved issue, a Gate asks about that text again, with the reason: `approve` tries again, and `drop`, `edit` and `redo` work as above. The other texts are sent and not asked again. Review comments on lines of a diff cannot be answered yet.
+
+A comment that the Repo config allows without a Gate says that a Worker wrote it, and is posted like a Stage report: it notifies nobody and closes nothing.
 
 ### Business questions
 
-A Worker that needs a decision ends its Stage with a question, 2 to 6 options and the one it recommends. Type an option's number, or your own words; `hold` and `stop` work as above. **The question and your answer are posted on the Job's issue**, where anyone who can read it sees them. A fresh Worker goes on with your decision, and every later Worker of the Job gets it too.
-
-**Phone push.** Pair your phone with Orca, and turn on the "terminal bell" notification in Orca's settings: it is off by default, and an Orca window sends no push for a Gate without it. The Gate rings the bell and also marks its pane as waiting (OSC 7501). No push arrives while you are in Orca mobile. Each Gate alerts once: a terminal that is opened again is silent.
-
-A stopped or finished Job is not run again. Its state is in `jobs/<issue>/` of the config folder.
+A Worker that needs a decision ends its Stage with a question, 2 to 6 options and the one it recommends. Type an option's number (`2` or `option 2`), or your own words, which are shown back and sent after a `yes`; `hold` and `stop` work as above. **The question and your answer are posted on the Job's issue**, where anyone who can read it sees them. A fresh Worker goes on with your decision, and every later Worker of the Job gets it too.
 
 ## Development
 
