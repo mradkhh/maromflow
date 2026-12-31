@@ -15,7 +15,11 @@ export interface Policy {
   app: { appId: string; installationId: string; keyFile: string };
   tokenFile: string;
   build: { model: string; effort?: string };
+  /** The Worker that fixes a failed Verify. */
+  fix: { model: string; effort?: string };
   stageTimeLimitMs: number;
+  /** For one run of the install or verify command. */
+  scriptTimeLimitMs: number;
   pollMs: number;
   /** How many times a Stage may fail before its Job stops. */
   attempts: number;
@@ -36,10 +40,18 @@ export function readPolicy(configDir: string): Policy {
   const f = fields(path, text);
   const root = f.root(["repository", "checkout", "owner", "app", "tokenFile", "stages", "limits"]);
   const app = f.object(root.app, "app", ["id", "installationId", "keyFile"]);
-  const stages = f.object(root.stages, "stages", ["build"]);
-  const build = f.object(stages.build, "stages.build", ["model", "effort"]);
+  const stages = f.object(root.stages, "stages", ["build", "fix"]);
+  const stage = (value: unknown, path: string) => {
+    const given = f.object(value, path, ["model", "effort"]);
+    return {
+      model: f.text(given.model, `${path}.model`),
+      ...(given.effort !== undefined && { effort: f.text(given.effort, `${path}.effort`) }),
+    };
+  };
+  const build = stage(stages.build, "stages.build");
   const limits = f.object(root.limits ?? {}, "limits", [
     "stageMinutes",
+    "scriptSeconds",
     "pollSeconds",
     "attempts",
     "limitRetries",
@@ -71,6 +83,9 @@ export function readPolicy(configDir: string): Policy {
   // A timer holds at most this many minutes.
   if (stageMinutes > 35_000) f.fail("limits.stageMinutes", "is too large");
 
+  const scriptSeconds = f.count(limits.scriptSeconds, "limits.scriptSeconds", stageMinutes * 60);
+  if (scriptSeconds > 2_000_000) f.fail("limits.scriptSeconds", "is too large");
+
   const pollSeconds = f.count(limits.pollSeconds, "limits.pollSeconds", 120);
   if (pollSeconds > 2_000_000) f.fail("limits.pollSeconds", "is too large");
 
@@ -84,11 +99,10 @@ export function readPolicy(configDir: string): Policy {
       keyFile: file(app.keyFile ?? "github-app.pem", "app.keyFile"),
     },
     tokenFile,
-    build: {
-      model: f.text(build.model, "stages.build.model"),
-      ...(build.effort !== undefined && { effort: f.text(build.effort, "stages.build.effort") }),
-    },
+    build,
+    fix: stages.fix === undefined ? build : stage(stages.fix, "stages.fix"),
     stageTimeLimitMs: stageMinutes * 60_000,
+    scriptTimeLimitMs: scriptSeconds * 1000,
     pollMs: pollSeconds * 1000,
     attempts: f.count(limits.attempts, "limits.attempts", 3),
     limitRetries: f.count(limits.limitRetries, "limits.limitRetries", 5, 0),

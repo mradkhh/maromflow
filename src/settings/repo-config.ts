@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { fields } from "./fields.ts";
 
 export const REPO_CONFIG_FILE = ".maromflow.json";
@@ -7,16 +8,68 @@ export interface RepoConfig {
   baseBranch: string;
   entryLabel: string;
   allowedHosts: string[];
+  /** Installs the packages of a fresh clone. */
+  install?: string;
+  /** Must pass before a pull request is opened. */
+  verify?: string;
+  /** Ports of this machine that the verify command may reach. */
+  localPorts: number[];
+}
+
+/** The sandbox's own listeners inside. */
+const TAKEN_PORTS = [1080, 3128];
+
+/** Whether a pattern of `allowedHosts` names this machine, however it is spelled. */
+function isLocalHost(pattern: string): boolean {
+  const name = isIP(pattern) === 6 ? `[${pattern}]` : pattern.replace(/:\d+$/, "");
+  let host: string;
+  try {
+    host = new URL(`http://${name.replace(/^\*\./, "")}`).hostname.replace(/\.$/, "");
+  } catch {
+    return false;
+  }
+  return /(^|\.)localhost$|^ip6-(localhost|loopback)$|^127\.|^0\.|^\[::1?\]$|^\[::ffff:7f/.test(
+    host,
+  );
 }
 
 export function parseRepoConfig(text: string, branch: string): RepoConfig {
   const f = fields(`${REPO_CONFIG_FILE} on ${branch}`, text);
-  const root = f.root(["baseBranch", "entryLabel", "allowedHosts"]);
+  const root = f.root([
+    "baseBranch",
+    "entryLabel",
+    "allowedHosts",
+    "install",
+    "verify",
+    "localPorts",
+  ]);
   const hosts = root.allowedHosts ?? [];
   if (!Array.isArray(hosts)) f.fail("allowedHosts", "must be a list");
+  const allowedHosts = (hosts as unknown[]).map((host, index) => {
+    const pattern = f.text(host, `allowedHosts[${index}]`);
+    if (isLocalHost(pattern)) {
+      f.fail(`allowedHosts[${index}]`, "cannot name this machine; see localPorts");
+    }
+    return pattern;
+  });
+  const ports = root.localPorts ?? [];
+  if (!Array.isArray(ports)) f.fail("localPorts", "must be a list");
+  const localPorts = (ports as unknown[]).map((port, index) => {
+    const field = `localPorts[${index}]`;
+    if (!Number.isInteger(port) || (port as number) < 1 || (port as number) > 65535) {
+      f.fail(field, "must be a port number from 1 to 65535");
+    }
+    if ((port as number) < 1024) f.fail(field, "is below 1024, which cannot be listened on inside");
+    if (TAKEN_PORTS.includes(port as number)) f.fail(field, "is used by the sandbox itself");
+    if ((ports as unknown[]).indexOf(port) !== index) f.fail(field, "is there twice");
+    return port as number;
+  });
   return {
     baseBranch: f.text(root.baseBranch, "baseBranch"),
     entryLabel: f.text(root.entryLabel, "entryLabel"),
-    allowedHosts: (hosts as unknown[]).map((host, index) => f.text(host, `allowedHosts[${index}]`)),
+    allowedHosts,
+    localPorts,
+    ...(root.install !== undefined && { install: f.text(root.install, "install") }),
+    ...(root.verify !== undefined && { verify: f.text(root.verify, "verify") }),
   };
 }

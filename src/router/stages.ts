@@ -1,6 +1,7 @@
-/** The three Stages of this chain: what each does, and how it ended. */
+/** The Stages of the chain: what each does, and how it ended. */
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { git, gitAsk, gitOk } from "../outbox/git.ts";
 import type { GitHubClient } from "../outbox/github.ts";
 import type { JobOutbox } from "../outbox/index.ts";
@@ -9,16 +10,20 @@ import { neutraliseCommit } from "../outbox/neutralise.ts";
 import type { Policy } from "../settings/policy.ts";
 import type { RepoConfig } from "../settings/repo-config.ts";
 import type { Agent } from "../worker/agent.ts";
+import { checkBranch } from "../worker/check.ts";
 import { createWorktree } from "../worker/orca.ts";
+import { outputTail } from "../worker/output.ts";
 import { runStage } from "../worker/run-stage.ts";
 import { type baseBranches, baseRef } from "./base.ts";
-import { buildBrief, type Issue } from "./brief.ts";
+import { brief, type Failure, type Issue } from "./brief.ts";
 import { type JobState, jobDir, type StageName } from "./state.ts";
 
 export interface StageContext {
   configDir: string;
   policy: Policy;
   config: RepoConfig;
+  /** The Repo config as the base branch has it now. */
+  readConfig: () => Promise<RepoConfig>;
   github: GitHubClient;
   base: ReturnType<typeof baseBranches>;
   outbox: JobOutbox;
@@ -26,16 +31,22 @@ export interface StageContext {
   agent: Agent;
   orcaBin: string;
   workerPollMs: number | undefined;
+  scriptLauncher: string | undefined;
   signal: AbortSignal;
   log: (line: string) => void;
 }
 
 export type Ended =
-  | { kind: "done"; report: string; summary?: string }
+  | { kind: "done"; report: string; summary?: string; next?: StageName }
   /** The Job cannot go on, and another attempt would not help. */
   | { kind: "stop"; why: string }
   /** Another attempt may help. `why` goes to GitHub, `detail` stays here. */
   | { kind: "failed"; why: string; detail?: string }
+  /**
+   * The Job's code did not pass, or could not be fixed. Counted over all rounds. With a `report`
+   * a fix Worker is next; without one the Stage runs again.
+   */
+  | { kind: "rejected"; why: string; detail?: string; report?: string }
   | { kind: "limit" }
   | { kind: "interrupted" };
 
@@ -138,6 +149,16 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
     const ended = await newWorktree(context, job, head);
     if (ended) return ended;
   }
+  if (context.config.install !== undefined) {
+    // Shows a broken install before a Worker is paid for, and fills the cache.
+    const { install } = context.config;
+    const checked = await check(context, job, { fill: true, install });
+    if (checked.ended === "interrupted") return { kind: "interrupted" };
+    if (checked.failed) {
+      const { how, output } = checked.failed;
+      return { kind: "failed", why: `The install command ${how}.`, detail: `see ${output}` };
+    }
+  }
   // A worktree of an earlier attempt may start at an older commit of the base.
   const start = (await gitOk(["-C", checkout, "merge-base", head, ref])).trim();
   return {
@@ -148,7 +169,42 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
 
 type Comment = { body?: string; user: { login: string; type: string } | null };
 
-async function brief(context: StageContext, job: JobState) {
+/** What installing keeps of a Job. Only Prepare, which runs code of the base only, fills it. */
+const cache = (context: StageContext, job: JobState) =>
+  join(jobDir(context.configDir, job.issue), "cache");
+
+/** What no script and no Worker may read. */
+const secrets = ({ configDir, policy }: StageContext) => [configDir, policy.app.keyFile];
+
+/** Runs the commands on the Job's branch in a fresh clone. */
+async function check(
+  context: StageContext,
+  job: JobState,
+  commands: { fill?: boolean; install?: string; verify?: string; localPorts?: number[] },
+) {
+  const { policy, config, scriptLauncher } = context;
+  const worktree = await worktreeOf(policy.checkout, job.branch);
+  if (worktree === undefined) throw new Error(`the worktree of ${job.branch} is gone`);
+  const checked = await checkBranch({
+    ...commands,
+    jobDir: jobDir(context.configDir, job.issue),
+    worktree,
+    branch: job.branch,
+    baseBranch: baseRef(job.base),
+    cache: cache(context, job),
+    hidden: [policy.tokenFile, ...secrets(context)],
+    allowedHosts: config.allowedHosts,
+    timeLimitMs: policy.scriptTimeLimitMs,
+    signal: context.signal,
+    ...(scriptLauncher !== undefined && { launcher: scriptLauncher }),
+  });
+  if (checked.ended === "checked" && checked.notDeleted) {
+    context.log(`#${job.issue}: could not delete ${checked.notDeleted}`);
+  }
+  return checked;
+}
+
+async function stageBrief(context: StageContext, job: JobState, failure?: Failure) {
   const { github, issue, policy } = context;
   const bot = await github.botLogin();
   const comments = await github.list<Comment>(
@@ -166,11 +222,17 @@ async function brief(context: StageContext, job: JobState) {
         comment.user.login.toLowerCase() === policy.owner.toLowerCase(),
     )
     .map((comment) => comment.body ?? "");
-  return buildBrief(issue, owners, report?.body);
+  return brief(issue, owners, report?.body, context.config, failure);
 }
 
-async function build(context: StageContext, job: JobState): Promise<Ended> {
-  const { policy, config, log } = context;
+/** Runs the Worker of Build or of Fix, and says how it ended. */
+async function work(
+  context: StageContext,
+  job: JobState,
+  choice: Policy["build"],
+  failure?: Failure,
+): Promise<Ended> {
+  const { policy, config, log, scriptLauncher } = context;
   const worktree = await worktreeOf(policy.checkout, job.branch);
   if (worktree === undefined) {
     return { kind: "stop", why: `The worktree of the branch \`${job.branch}\` is gone.` };
@@ -181,13 +243,21 @@ async function build(context: StageContext, job: JobState): Promise<Ended> {
     worktree,
     branch: job.branch,
     baseBranch: baseRef(job.base),
-    brief: await brief(context, job),
-    model: policy.build.model,
-    ...(policy.build.effort !== undefined && { effort: policy.build.effort }),
+    brief: await stageBrief(context, job, failure),
+    model: choice.model,
+    ...(choice.effort !== undefined && { effort: choice.effort }),
+    ...(config.install !== undefined && {
+      install: {
+        command: config.install,
+        cache: cache(context, job),
+        timeLimitMs: policy.scriptTimeLimitMs,
+        ...(scriptLauncher !== undefined && { launcher: scriptLauncher }),
+      },
+    }),
     tokenFile: policy.tokenFile,
     timeLimitMs: policy.stageTimeLimitMs,
     allowedHosts: config.allowedHosts,
-    hidden: [context.configDir, policy.app.keyFile],
+    hidden: secrets(context),
     commitMessage: (message) => neutraliseCommit(publicText(message, context)),
     agent: context.agent,
     orcaBin: context.orcaBin,
@@ -201,20 +271,76 @@ async function build(context: StageContext, job: JobState): Promise<Ended> {
   if (outcome.status === "limit-hit") return { kind: "limit" };
   if (outcome.status === "failed") {
     if (outcome.files) log(`#${job.issue}: its files are kept in ${outcome.files}`);
-    return outcome.reason === "interrupted"
-      ? { kind: "interrupted" }
-      : { kind: "failed", why: `The Worker failed: ${outcome.reason}.`, detail: outcome.detail };
+    if (outcome.reason === "interrupted") return { kind: "interrupted" };
+    // A fix Worker that fails counts against the Job's code, unless the host did not work.
+    const kind = failure && outcome.reason !== "error" ? "rejected" : "failed";
+    return { kind, why: `The Worker failed: ${outcome.reason}.`, detail: outcome.detail };
   }
   const { status, summary } = outcome.result;
   if (status === "blocked") return { kind: "stop", why: `The Worker is blocked.\n\n${summary}` };
   if (outcome.commits.length === 0) {
-    return { kind: "failed", why: "The Worker ended without a commit." };
+    const why = "The Worker ended without a commit.";
+    return { kind: failure ? "rejected" : "failed", why };
   }
   return { kind: "done", summary, report: `${summary}\n\nCommits: ${outcome.commits.length}` };
 }
 
+const build = (context: StageContext, job: JobState) => work(context, job, context.policy.build);
+
+/** How much of a command's output the fix Worker is given. */
+const OUTPUT_FOR_FIX = 32 * 1024;
+
+async function fix(context: StageContext, job: JobState): Promise<Ended> {
+  if (!job.failed) return { kind: "done", report: "No failure is on record.", next: "verify" };
+  const { command, how, output } = job.failed;
+  let text = "(it is no longer there)";
+  try {
+    text = outputTail(readFileSync(output, "utf8"), OUTPUT_FOR_FIX);
+  } catch {}
+  const ended = await work(context, job, context.policy.fix, { command, how, output: text });
+  // The description of the pull request starts with Build's, which is no longer the whole truth.
+  if (ended.kind === "done") {
+    ended.summary = `${job.summary ?? ""}\n\n**Changed after a failed check:** ${ended.summary}`;
+  }
+  return ended;
+}
+
+async function verify(context: StageContext, job: JobState): Promise<Ended> {
+  const { install, verify: command, localPorts } = context.config;
+  if (install === undefined && command === undefined) {
+    job.verified = await tip(context, job);
+    return { kind: "done", report: "No verify command." };
+  }
+  const checked = await check(context, job, {
+    ...(install !== undefined && { install }),
+    ...(command !== undefined && { verify: command, localPorts }),
+  });
+  if (checked.ended === "interrupted") return { kind: "interrupted" };
+  if (checked.failed) {
+    job.failed = checked.failed;
+    const { step, how, output } = checked.failed;
+    // The output stays here: it can hold what must not be public.
+    const why = `The ${step} command ${how}.`;
+    return { kind: "rejected", why, detail: `see ${output}`, report: why };
+  }
+  job.verified = checked.commit;
+  delete job.failed;
+  const commit = `\`${checked.commit.slice(0, 7)}\``;
+  return {
+    kind: "done",
+    report: command === undefined ? "No verify command." : `Commit ${commit} passed.`,
+  };
+}
+
+const tip = async (context: StageContext, job: JobState) =>
+  (await gitOk(["-C", context.policy.checkout, "rev-parse", `refs/heads/${job.branch}`])).trim();
+
 async function publish(context: StageContext, job: JobState): Promise<Ended> {
-  await context.outbox.push();
+  if (job.verified === undefined || (await tip(context, job)) !== job.verified) {
+    const report = "The branch is not at a commit that passed Verify, so Verify runs again.";
+    return { kind: "done", report, next: "verify" };
+  }
+  await context.outbox.push(job.verified);
   const pull = await context.outbox.openDraftPullRequest({
     stage: "publish",
     attempt: job.attempt,
@@ -235,7 +361,9 @@ export const STAGES: Record<
   }
 > = {
   prepare: { title: "Prepare", run: prepare, next: "build" },
-  build: { title: "Build", run: build, next: "publish" },
+  build: { title: "Build", run: build, next: "verify" },
+  verify: { title: "Verify", run: verify, next: "publish" },
+  fix: { title: "Fix", run: fix, next: "verify" },
   publish: { title: "Publish", run: publish, next: "done" },
 };
 

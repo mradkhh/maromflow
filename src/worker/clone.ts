@@ -267,7 +267,8 @@ export interface ArchiveLimit {
 const run = promisify(execFile);
 
 /** A Worker can take away the permissions that reading and deleting need. */
-const unlock = (path: string) => run("chmod", ["-R", "u+rwX", path]);
+/** Links in it are not followed. */
+export const unlock = (path: string) => run("chmod", ["-R", "u+rwX", path]);
 
 /**
  * Keeps the files a Worker left as one archive, for the human, without any git folder: git run in a
@@ -279,7 +280,9 @@ export async function archiveClone(
   limit: ArchiveLimit,
 ): Promise<void> {
   await unlock(clone);
-  const tar = ["--sparse", "--exclude=.git", "-cf", archive, "-C", dirname(clone), basename(clone)];
+  // Installed packages are not the Worker's work, and would fill the archive.
+  const without = ["--exclude=.git", "--exclude=node_modules"];
+  const tar = ["--sparse", ...without, "-cf", archive, "-C", dirname(clone), basename(clone)];
   // The shell's limit on the size of a file it writes is in blocks of 1024 bytes.
   const script = 'ulimit -f "$1" && shift && exec tar "$@"';
   try {
@@ -295,8 +298,9 @@ export async function archiveClone(
   }
 }
 
-export async function removeClone(clone: string): Promise<void> {
-  if (!existsSync(clone)) return;
-  await unlock(clone);
-  rmSync(clone, { recursive: true, force: true });
+/** Deletes a folder that sandboxed code could write. Links in it are deleted, never followed. */
+export async function removeTree(folder: string): Promise<void> {
+  if (!existsSync(folder)) return;
+  await unlock(folder);
+  rmSync(folder, { recursive: true, force: true });
 }

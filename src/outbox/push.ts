@@ -9,6 +9,8 @@ export type PushPlan = {
   url: string;
   branch: string;
   base: string;
+  /** The commit to send, one of the branch. Default: the branch's tip. */
+  commit: string | undefined;
   token: () => Promise<string>;
   /** How long one git command may take. */
   timeoutMs: number | undefined;
@@ -52,7 +54,7 @@ export async function pushBranch(plan: PushPlan): Promise<Pushed> {
   if (!(await gitAsk(["-C", repoDir, "rev-parse", "--verify", "--quiet", ref], timeoutMs))) {
     throw new OutboxRefusal("no-branch", `the main repo has no branch ${branch}`);
   }
-  const head = await inRepo("rev-parse", ref);
+  const head = plan.commit ?? (await inRepo("rev-parse", ref));
 
   const remote = await plan.remoteHead(branch);
   if (remote === head) return { sent: false, head };

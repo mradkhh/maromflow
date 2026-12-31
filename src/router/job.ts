@@ -1,10 +1,13 @@
 /** Takes one Job as far as it can go now: Stage, then its report, then the next Stage. */
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { OutboxRefusal } from "../outbox/index.ts";
+import { removeTree } from "../worker/clone.ts";
 import { orcaRunning } from "../worker/orca.ts";
 import type { Clock } from "./clock.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
 import { type Ended, publicText, STAGES, type StageContext } from "./stages.ts";
-import { type JobState, saveJob } from "./state.ts";
+import { type JobState, jobDir, saveJob } from "./state.ts";
 
 /**
  * How often one Job's work may meet an outage while polling still works, before the Job stops.
@@ -57,6 +60,7 @@ export async function advanceJob(
         );
         job.status = "stopped";
         delete job.report;
+        await dropFolders(context, job);
       }
       save();
       continue;
@@ -64,8 +68,11 @@ export async function advanceJob(
     // A Stage starts only while Orca is open. The Router logs that.
     if (!(await orcaRunning(context.orcaBin))) return "wait";
 
+    // As the base branch has it now. A wrong one is the Router's to report, not the Stage's.
+    context.config = await context.readConfig();
     const stage = STAGES[job.stage];
     job.attempt += 1;
+    job.runs = { ...job.runs, [job.stage]: job.attempt };
     delete job.notBefore;
     save();
     log(`#${job.issue}: ${stage.title}, attempt ${job.attempt}`);
@@ -87,7 +94,7 @@ export async function advanceJob(
             : { kind: "failed", why: "maromflow met an error.", detail: explain(error) };
       }
     }
-    if (ended.kind === "failed") {
+    if (ended.kind === "failed" || ended.kind === "rejected") {
       // A signal to the whole process group also ends the commands a Stage runs.
       if (signal.aborted) return "wait";
       log(`#${job.issue}: ${stage.title} failed: ${ended.detail ?? ended.why}`);
@@ -103,7 +110,7 @@ export async function advanceJob(
         if (ended.summary !== undefined) job.summary = ended.summary;
         job.report = {
           text: `**maromflow** ${stage.title}: done\n\n${ended.report}`,
-          next: stage.next,
+          next: ended.next ?? stage.next,
         };
         break;
       case "stop":
@@ -117,6 +124,25 @@ export async function advanceJob(
         }
         stop(`${ended.why}\n\nFailed attempts: ${job.failures}. maromflow's log has the details.`);
         break;
+      case "rejected": {
+        job.verifyFailures = (job.verifyFailures ?? 0) + 1;
+        const count = job.verifyFailures;
+        if (count >= policy.attempts) {
+          stop(`${ended.why}\n\nFailed attempts: ${count}. maromflow's log has the details.`);
+          break;
+        }
+        if (ended.report === undefined) {
+          save();
+          return "wait";
+        }
+        job.report = {
+          text:
+            `**maromflow** ${stage.title}: failed\n\n${ended.report}\n\n` +
+            `Failed attempt ${count} of ${policy.attempts}.`,
+          next: "fix",
+        };
+        break;
+      }
       case "limit":
         job.limitHits += 1;
         if (job.limitHits <= policy.limitRetries) {
@@ -146,11 +172,25 @@ async function sendReport(
   job.outages = 0;
   if (report.next === "done" || report.next === "stopped") {
     job.status = report.next;
+    await dropFolders(context, job);
     context.log(`#${job.issue}: the Job is ${report.next}`);
     return;
   }
   job.stage = report.next;
-  job.attempt = 0;
+  job.attempt = job.runs?.[report.next] ?? 0;
   job.failures = 0;
   job.limitHits = 0;
+}
+
+/** Deletes what a finished Job needs no more, and what a killed maromflow left of its Stages. */
+async function dropFolders({ configDir, log }: StageContext, job: JobState): Promise<void> {
+  const folder = jobDir(configDir, job.issue);
+  const stages = join(folder, "stages");
+  const names = existsSync(stages) ? readdirSync(stages) : [];
+  const left = names.flatMap((name) =>
+    ["clone", "home", "tmp"].map((part) => join(stages, name, part)),
+  );
+  for (const path of [join(folder, "cache"), ...left]) {
+    await removeTree(path).catch((error: Error) => log(`#${job.issue}: ${path}: ${error.message}`));
+  }
 }

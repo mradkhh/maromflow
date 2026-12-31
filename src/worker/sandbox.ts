@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,11 +36,35 @@ export interface Walls {
   readable: string[];
   writable: string[];
   readOnly: string[];
-  /** Every host the Worker may reach, the agent's API among them. */
+  /** Every host that may be reached, for a Worker the agent's API among them. */
   hosts: string[];
+  /**
+   * The command may open Unix sockets. `srt` cannot tell one from another on Linux, so those of
+   * this machine are kept out by hiding their files.
+   */
+  unixSockets?: boolean;
 }
 
-/** The `srt` settings of one Worker. `launch.ts` adds the check of each request. */
+const isWithin = (path: string, dir: string) => path === dir || path.startsWith(`${dir}/`);
+
+/** The sockets of this machine that are in no folder that is hidden as a whole. */
+function socketsInSight(): string[] {
+  const hidden = [...HIDDEN, homedir()];
+  const found = new Set<string>();
+  // Seven columns, then the path, if it has one. A name that starts with `@` is no file: the
+  // sandbox's own network does not reach it.
+  for (const line of readFileSync("/proc/net/unix", "utf8").split("\n")) {
+    const path = line.match(/^(?:\S+ +){7}(\/.*)$/)?.[1];
+    if (path === undefined) continue;
+    try {
+      const real = realpathSync(path);
+      if (!hidden.some((dir) => isWithin(real, dir))) found.add(real);
+    } catch {} // Gone, or in a folder this user cannot enter.
+  }
+  return [...found];
+}
+
+/** The `srt` settings of one launch. `launch.ts` adds the check of each request. */
 export function sandboxSettings(walls: Walls) {
   return {
     network: {
@@ -51,9 +75,16 @@ export function sandboxSettings(walls: Walls) {
       refuseOpaqueTunnels: true,
       requireHostMatch: true,
       stripResponseHeaders: ["authorization"],
+      ...(walls.unixSockets && { allowAllUnixSockets: true }),
     },
     filesystem: {
-      denyRead: [...HIDDEN, homedir(), ...sharedTmpEntries(), ...walls.hidden],
+      denyRead: [
+        ...HIDDEN,
+        homedir(),
+        ...sharedTmpEntries(),
+        ...(walls.unixSockets ? socketsInSight() : []),
+        ...walls.hidden,
+      ],
       allowRead: [
         join(dirname(srtCli), "..", "vendor"),
         ...walls.readable,
@@ -64,6 +95,29 @@ export function sandboxSettings(walls: Walls) {
       denyWrite: [SRT_SHARED_TMP, ...walls.readOnly],
     },
   };
+}
+
+/**
+ * Adds to the `bwrap` command that `srt` made. Every sandbox gets an IPC namespace of its own.
+ *
+ * With `unixSockets`, `srt`'s shared temporary space is covered by an empty folder: it is mounted
+ * as it is now, so a socket made there later would be in reach. Without its filter, user namespaces
+ * must be refused by bubblewrap, or the command could take these mounts away.
+ *
+ * Throws when any of this cannot be made sure of.
+ */
+export function closeSandbox(wrapped: string, unixSockets: boolean): string {
+  // What follows ` -- ` is the command to run, which may hold any text.
+  const options = `${wrapped.split(" -- ", 1)[0]} `;
+  const at = options.indexOf(" --dev /dev ");
+  if (at === -1) throw new Error("the sandbox cannot be closed: `srt` made another command");
+  if (unixSockets && !options.includes(" --disable-userns ")) {
+    throw new Error(
+      "the sandbox cannot be closed around Unix sockets; is bubblewrap 0.8 or later?",
+    );
+  }
+  const more = ` --unshare-ipc${unixSockets ? ` --tmpfs ${SRT_SHARED_TMP}` : ""}`;
+  return `${wrapped.slice(0, at)}${more}${wrapped.slice(at)}`;
 }
 
 /** `host` or `host:port`, where the host may start with `*.`. */

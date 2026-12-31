@@ -41,9 +41,11 @@ describe.concurrent("the Router", { timeout: 60_000 }, () => {
     expect(w.reports(1).slice(2)).toEqual([
       expect.stringMatching(/stage=prepare attempt=1 [\s\S]*Prepare: done/),
       expect.stringMatching(/stage=build attempt=1 [\s\S]*Build: done[\s\S]*Commits: 1/),
+      expect.stringMatching(/stage=verify attempt=1 [\s\S]*Verify: done[\s\S]*No verify command/),
       expect.stringMatching(/stage=publish attempt=1 [\s\S]*Publish: done[\s\S]*\/pull\/100/),
     ]);
     expect(w.github.writes).toEqual([
+      "comment #1",
       "comment #1",
       "comment #1",
       `push refs/heads/${branch}`,
