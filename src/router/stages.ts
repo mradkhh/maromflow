@@ -298,8 +298,10 @@ async function fix(context: StageContext, job: JobState): Promise<Ended> {
     text = outputTail(readFileSync(output, "utf8"), OUTPUT_FOR_FIX);
   } catch {}
   const ended = await work(context, job, context.policy.fix, { command, how, output: text });
-  // The description of the pull request stays Build's.
-  if (ended.kind === "done") delete ended.summary;
+  // The description of the pull request starts with Build's, which is no longer the whole truth.
+  if (ended.kind === "done") {
+    ended.summary = `${job.summary ?? ""}\n\n**Changed after a failed check:** ${ended.summary}`;
+  }
   return ended;
 }
 

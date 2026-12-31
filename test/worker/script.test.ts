@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -381,6 +382,7 @@ describe
         grep -r . . >/dev/null; echo "grep=$?"
         echo "content=$(cat ${["README.md", ...names].join(" ")} | tr '\\n' ' ')"
         echo planted >> .git/config 2>/dev/null && echo config=written
+        [ "$(readlink /proc/self/ns/ipc)" != '${readlinkSync("/proc/self/ns/ipc")}' ] || echo ipc=shared
         echo "done=yes"`;
       const checked = await f.check({ install: command, verify: command });
 

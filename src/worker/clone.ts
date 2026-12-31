@@ -267,7 +267,8 @@ export interface ArchiveLimit {
 const run = promisify(execFile);
 
 /** A Worker can take away the permissions that reading and deleting need. */
-const unlock = (path: string) => run("chmod", ["-R", "u+rwX", path]);
+/** Links in it are not followed. */
+export const unlock = (path: string) => run("chmod", ["-R", "u+rwX", path]);
 
 /**
  * Keeps the files a Worker left as one archive, for the human, without any git folder: git run in a

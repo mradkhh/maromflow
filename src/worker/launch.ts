@@ -13,7 +13,7 @@ import {
 import type { Agent } from "./agent.ts";
 import { bridgePorts } from "./port-bridge.ts";
 import { killStage, STAGE_MARKER } from "./process-tree.ts";
-import { closeForSockets, hostMatches } from "./sandbox.ts";
+import { closeSandbox, hostMatches } from "./sandbox.ts";
 
 /** Written by `runStage` and `runScript`. It holds no secret. */
 export interface Launch {
@@ -124,6 +124,6 @@ const command = [
   ...launch.argv,
 ];
 const made = await SandboxManager.wrapWithSandbox(command.map(word).join(" "), "bash");
-const wrapped = launch.settings.network.allowAllUnixSockets ? closeForSockets(made) : made;
+const wrapped = closeSandbox(made, launch.settings.network.allowAllUnixSockets === true);
 const child = spawn(wrapped, { shell: true, stdio: "inherit" });
 child.on("exit", (code) => void end(code ?? 1));

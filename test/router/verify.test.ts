@@ -106,8 +106,8 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     expect(w.terminals()[1]?.launch.argv.join(" ")).toContain("--model strong --effort high");
     expect(w.github.writes.filter((write) => write.startsWith("push"))).toHaveLength(1);
     expect(hostGit(w.github.bare, "show", `${BRANCH}:fixed.txt`)).toBe("x");
-    // The description of the PR is the Build's.
     expect(w.github.pulls[0]?.body).toContain("Added work.txt.");
+    expect(w.github.pulls[0]?.body).toContain("Changed after a failed check:** F");
   });
 
   test("stops at the limit with no push and no PR, with a report for every round", async () => {
@@ -284,6 +284,28 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     expect(readFileSync(join(verify, "output.log"), "utf8")).toBe("why\n");
   });
 
+  test("goes on when the install left what cannot be read", async () => {
+    const w = await withRepo({
+      install: 'mkdir -p "$HOME/d" && touch "$HOME/d/f" && chmod 000 "$HOME/d/f" "$HOME/d"',
+      verify: "true",
+    });
+    w.ticket(1);
+    await run(w, published(w), 0);
+    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "publish 1"]);
+  });
+
+  test("does not give an install that hangs its time twice", async () => {
+    const w = await withRepo(
+      { install: "[ ! -f work.txt ] || sleep 60", verify: "true" },
+      { policy: { limits: { attempts: 1, scriptSeconds: 2 } } },
+    );
+    w.ticket(1);
+    await run(w, stopped(w), 0);
+    const steps = w.runs(1).map(({ dir }) => dir.split("/").at(-1));
+    expect(steps.filter((step) => step === "install-again")).toHaveLength(0);
+    expect(w.reports(1).at(-1)).toContain("The install command ran out of time.");
+  });
+
   test("tries the install once more in Verify before the code is blamed", async () => {
     const w = await world();
     const flag = join(w.root, "registry-was-down");
@@ -450,6 +472,7 @@ echo '{"status":"done","summary":"Changed."}' > "$RESULT"`),
     expect(processesWith(left)).toEqual([]);
     expect(existsSync(srtTmp)).toBe(false);
     expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 3", "publish 1"]);
+    for (const part of ["clone", "home"]) expect(existsSync(join(left, "..", part))).toBe(false);
   });
 
   test("runs one Verify at a time", async () => {

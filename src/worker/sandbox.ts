@@ -98,19 +98,26 @@ export function sandboxSettings(walls: Walls) {
 }
 
 /**
- * For the command of a launch with `unixSockets`, as `srt` wrapped it. `srt` mounts its shared
- * temporary space as it is now, so a socket made there later would be in reach: an empty folder is
- * mounted over it. Without its filter, user namespaces must be refused by bubblewrap, or the
- * command could take these mounts away. Throws when either cannot be made sure of.
+ * Adds to the `bwrap` command that `srt` made. Every sandbox gets an IPC namespace of its own.
+ *
+ * With `unixSockets`, `srt`'s shared temporary space is covered by an empty folder: it is mounted
+ * as it is now, so a socket made there later would be in reach. Without its filter, user namespaces
+ * must be refused by bubblewrap, or the command could take these mounts away.
+ *
+ * Throws when any of this cannot be made sure of.
  */
-export function closeForSockets(wrapped: string): string {
-  const at = wrapped.indexOf(" --dev /dev ");
-  if (at === -1 || !wrapped.includes(" --disable-userns ")) {
+export function closeSandbox(wrapped: string, unixSockets: boolean): string {
+  // What follows ` -- ` is the command to run, which may hold any text.
+  const options = `${wrapped.split(" -- ", 1)[0]} `;
+  const at = options.indexOf(" --dev /dev ");
+  if (at === -1) throw new Error("the sandbox cannot be closed: `srt` made another command");
+  if (unixSockets && !options.includes(" --disable-userns ")) {
     throw new Error(
       "the sandbox cannot be closed around Unix sockets; is bubblewrap 0.8 or later?",
     );
   }
-  return `${wrapped.slice(0, at)} --tmpfs ${SRT_SHARED_TMP}${wrapped.slice(at)}`;
+  const more = ` --unshare-ipc${unixSockets ? ` --tmpfs ${SRT_SHARED_TMP}` : ""}`;
+  return `${wrapped.slice(0, at)}${more}${wrapped.slice(at)}`;
 }
 
 /** `host` or `host:port`, where the host may start with `*.`. */

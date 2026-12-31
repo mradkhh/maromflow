@@ -1,4 +1,5 @@
 /** Takes one Job as far as it can go now: Stage, then its report, then the next Stage. */
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { OutboxRefusal } from "../outbox/index.ts";
 import { removeTree } from "../worker/clone.ts";
@@ -59,7 +60,7 @@ export async function advanceJob(
         );
         job.status = "stopped";
         delete job.report;
-        await dropCache(context, job);
+        await dropFolders(context, job);
       }
       save();
       continue;
@@ -171,7 +172,7 @@ async function sendReport(
   job.outages = 0;
   if (report.next === "done" || report.next === "stopped") {
     job.status = report.next;
-    await dropCache(context, job);
+    await dropFolders(context, job);
     context.log(`#${job.issue}: the Job is ${report.next}`);
     return;
   }
@@ -181,8 +182,15 @@ async function sendReport(
   job.limitHits = 0;
 }
 
-/** A finished Job installs nothing any more. */
-async function dropCache({ configDir, log }: StageContext, job: JobState): Promise<void> {
-  const cache = join(jobDir(configDir, job.issue), "cache");
-  await removeTree(cache).catch((error: Error) => log(`#${job.issue}: ${cache}: ${error.message}`));
+/** Deletes what a finished Job needs no more, and what a killed maromflow left of its Stages. */
+async function dropFolders({ configDir, log }: StageContext, job: JobState): Promise<void> {
+  const folder = jobDir(configDir, job.issue);
+  const stages = join(folder, "stages");
+  const names = existsSync(stages) ? readdirSync(stages) : [];
+  const left = names.flatMap((name) =>
+    ["clone", "home", "tmp"].map((part) => join(stages, name, part)),
+  );
+  for (const path of [join(folder, "cache"), ...left]) {
+    await removeTree(path).catch((error: Error) => log(`#${job.issue}: ${path}: ${error.message}`));
+  }
 }

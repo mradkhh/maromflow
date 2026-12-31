@@ -28,7 +28,7 @@ export interface JobState {
   outages?: number;
   /** No attempt before this time, in milliseconds since 1970. */
   notBefore?: number;
-  /** The summary of Build, for the pull request. */
+  /** The summaries of Build and of each Fix, for the pull request. */
   summary?: string;
   /**
    * The Stage report that is not yet on GitHub, and what follows once it is. Saved before it is

@@ -49,7 +49,7 @@ export interface Script extends ScriptWalls {
 export type ScriptEnd =
   | { ended: "passed" }
   /** `how` reads after "The … command". `output` is the file that holds the end of its output. */
-  | { ended: "failed"; how: string; output: string }
+  | { ended: "failed"; how: string; output: string; timedOut?: boolean }
   | { ended: "interrupted" };
 
 /** The folders, in a Stage's folder, that a script can run in. */
@@ -227,7 +227,7 @@ async function watch(
   writeFileSync(output, Buffer.concat(chunks).subarray(-MAX_OUTPUT_BYTES), { mode: 0o600 });
   // A timer may fire a little early.
   if (timedOut || Date.now() >= launch.deadline - 50) {
-    return { ended: "failed", how: "ran out of time", output };
+    return { ended: "failed", how: "ran out of time", output, timedOut: true };
   }
   if (!existsSync(started)) {
     throw new Error(`the sandbox of a script did not start: see ${output}`);

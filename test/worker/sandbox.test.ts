@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -79,12 +80,18 @@ describe.skipIf(sandboxMissing)("a Worker in the real sandbox", () => {
     const f = setup();
     const seen: string[] = [];
     const watch = setInterval(() => seen.push(...commandLinesWith(f.token)), 50);
-    const outcome = await runStage(f.stage({ "script.sh": `sleep 1\n${WORK}` }));
+    const outcome = await runStage(
+      f.stage({ "script.sh": `sleep 1\nreadlink /proc/self/ns/ipc > ipc.txt\n${WORK}` }),
+    );
     clearInterval(watch);
 
     expect(outcome).toMatchObject({ status: "done" });
     expect(git(f.main, "rev-parse", "job/1")).toBe(git(f.worktree, "rev-parse", "HEAD"));
     expect(readFileSync(join(f.worktree, "work.txt"), "utf8")).toBe("work\n");
+    // Shared memory of the host's programs is out of reach.
+    const ipc = readFileSync(join(f.worktree, "ipc.txt"), "utf8").trim();
+    expect(ipc).toMatch(/^ipc:/);
+    expect(ipc).not.toBe(readlinkSync("/proc/self/ns/ipc"));
     expect(f.terminals()).toMatchObject([{ closed: true }]);
     // Nothing of the sandbox is left, and the token is in no argument or file.
     expect(commandLinesWith(outcome.stageDir)).toEqual([]);

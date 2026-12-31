@@ -1,7 +1,7 @@
 /** Installs and verifies the Job's branch in a fresh clone, of which nothing is taken back. */
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { makeClone, openRepo, removeTree } from "./clone.ts";
+import { makeClone, openRepo, removeTree, unlock } from "./clone.ts";
 import { git } from "./git.ts";
 import { copyHome, makeStageDir } from "./job-folder.ts";
 import { runScript, type ScriptEnd, type ScriptWalls, type StepFolder } from "./script.ts";
@@ -65,8 +65,10 @@ export async function checkBranch(options: CheckOptions): Promise<Checked> {
       if (install !== undefined) {
         let end = await run("install", install);
         // A registry can be away for a moment, which is no fault of the code. A Stage that fills
-        // the cache is tried again as a whole.
-        if (end.ended === "failed" && !fill) end = await run("install-again", install);
+        // the cache is tried again as a whole. One that hangs is not given its time twice.
+        if (end.ended === "failed" && !end.timedOut && !fill) {
+          end = await run("install-again", install);
+        }
         if (end.ended === "interrupted") return end;
         if (end.ended === "failed") {
           const { how, output } = end;
@@ -77,6 +79,8 @@ export async function checkBranch(options: CheckOptions): Promise<Checked> {
           };
         }
       }
+      // Every later Stage copies it, and one unreadable file would fail them all.
+      if (fill) await unlock(cache);
       if (verify !== undefined) {
         const end = await run("verify", verify);
         if (end.ended === "interrupted") return end;
