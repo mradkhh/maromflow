@@ -49,8 +49,8 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
   "baseBranch": "main",
   "entryLabel": "ready-for-agent",
   "allowedHosts": ["registry.npmjs.org"],
-  "install": "npm ci",
-  "verify": "npm test",
+  "install": "pnpm install --frozen-lockfile --store-dir \"$HOME/pnpm-store\"",
+  "verify": "pnpm test",
   "localPorts": [5432]
 }
 ```
@@ -64,13 +64,17 @@ Only `baseBranch` and `entryLabel` are required. A change on the base branch cou
 
 ### Install and Verify
 
-Both commands run with `bash -c` in the sandbox, without a terminal and without any login: no model token, no GitHub credential and none of your environment variables. A command that needs a variable sets it itself (`DATABASE_URL=… npm test`). Tools are found in `/usr/local/bin`, `/usr/bin` and `/bin`; one that is under your home folder is hidden. They end by their exit code or at their time limit, and every process they started ends with them.
+Both commands run with `bash -c` in the sandbox, without a terminal and without any login: no model token, no GitHub credential and none of your environment variables. A command that needs a variable sets it itself (`DATABASE_URL=… pnpm test`). Tools are found in `/usr/local/bin`, `/usr/bin` and `/bin`; one that is under your home folder is hidden. They end by their exit code or at their time limit, and every process they started ends with them.
 
-Every Stage works in a fresh clone, so `install` runs in each clone that needs packages: in Prepare (a broken install shows early), before each Worker, and in Verify. What it downloads is kept in the Job's own folder, never shared with another Job or with your caches; what Verify installs from is kept apart from what Workers can write. `install` cannot commit, and what it changes in tracked files is put back, so use a command that needs no new lockfile.
+Every Stage works in a fresh clone, so `install` runs in each clone that needs packages: in Prepare (a broken install shows early), before each Worker, and in Verify. `install` cannot commit, and what it changes in tracked files is put back, so use a command that needs no new lockfile.
 
-Verify runs in a clone of which nothing is taken back. When `install` or `verify` fails there, a fix Worker gets the end of the output and Verify runs again. Only a commit that passed is pushed. After `limits.attempts` failures, of Verify and of fix Workers together, the Job stops. The report on the issue names the command that failed and how, never its output, which stays in the Job's folder. Without `verify`, the report says so and the Job goes on.
+**The cache.** Each Job has one, which only Prepare fills: it runs code of the base branch, before any Worker. Every later install, Verify and Worker gets a copy of its own as its home folder (copy-on-write where the filesystem can), which is deleted with its clone. Nothing written after Prepare comes back into the cache, so no Stage can change what a later one installs or how it runs. Packages that a Job adds are downloaded again each time. The cache is never shared with another Job or with your own, and goes when the Job ends. A package manager must keep its downloads under `$HOME` for this to help: pnpm would otherwise put its store inside the clone, hence `--store-dir` above.
 
-**`localPorts` opens what listens there to code that a Worker wrote.** Point the tests at a throwaway database, never at one with data you care about. Inside the sandbox each named port is reached at `127.0.0.1`, `[::1]` and `localhost`, by HTTP or raw TCP; no other port of this machine is. A command cannot listen on a named port itself. A client that closes its sending side first gets no more data. With `localPorts`, the sandbox tunnels bytes it cannot read to those ports only; requests to `allowedHosts` are still read one by one.
+Verify runs in a clone of which nothing is taken back. When `install` fails there, it is tried once more. When it fails again, or `verify` fails, a fix Worker gets the end of the output and Verify runs again. Only a commit that passed is pushed. After `limits.attempts` failures, of Verify and of fix Workers together, the Job stops. The report on the issue names the command that failed and how, never its output, which stays in the Job's folder. Without `verify`, the report says so and the Job goes on.
+
+**`localPorts` opens what listens there to code that a Worker wrote.** Point the tests at a throwaway database, never at one with data you care about. Inside the sandbox each named port is reached directly at `127.0.0.1`, `[::1]` and `localhost`, by HTTP or raw TCP; no other port of this machine is, and no port is reached through the sandbox's proxy. A command cannot listen on a named port itself.
+
+**Unix sockets.** `verify` may make and use Unix sockets of its own, which tools such as `tsx` need. Those of your machine are out of its reach: they are in folders the sandbox hides, or are hidden when the command starts. **Workers and `install` cannot open any Unix socket**, so such tools fail there. To allow them for `verify`, the sandbox has to drop its system call filter for that command, which also leaves it `io_uring` and `AF_VSOCK` sockets: on a virtual machine, or with the `vsock_loopback` kernel module, a vsock service of this machine or its host would be reachable. `verify` needs bubblewrap 0.8 or later.
 
 A Job stops, with a report where one can still be sent, when its Stage keeps failing, when GitHub refuses one of its writes, or when its writes keep failing for some eight hours while the rest of GitHub answers. The next Job then runs.
 
