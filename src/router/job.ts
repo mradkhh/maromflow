@@ -64,8 +64,11 @@ export async function advanceJob(
     // A Stage starts only while Orca is open. The Router logs that.
     if (!(await orcaRunning(context.orcaBin))) return "wait";
 
+    // As the base branch has it now. A wrong one is the Router's to report, not the Stage's.
+    context.config = await context.readConfig();
     const stage = STAGES[job.stage];
     job.attempt += 1;
+    job.runs = { ...job.runs, [job.stage]: job.attempt };
     delete job.notBefore;
     save();
     log(`#${job.issue}: ${stage.title}, attempt ${job.attempt}`);
@@ -87,7 +90,7 @@ export async function advanceJob(
             : { kind: "failed", why: "maromflow met an error.", detail: explain(error) };
       }
     }
-    if (ended.kind === "failed") {
+    if (ended.kind === "failed" || ended.kind === "rejected") {
       // A signal to the whole process group also ends the commands a Stage runs.
       if (signal.aborted) return "wait";
       log(`#${job.issue}: ${stage.title} failed: ${ended.detail ?? ended.why}`);
@@ -103,7 +106,7 @@ export async function advanceJob(
         if (ended.summary !== undefined) job.summary = ended.summary;
         job.report = {
           text: `**maromflow** ${stage.title}: done\n\n${ended.report}`,
-          next: stage.next,
+          next: ended.next ?? stage.next,
         };
         break;
       case "stop":
@@ -117,6 +120,25 @@ export async function advanceJob(
         }
         stop(`${ended.why}\n\nFailed attempts: ${job.failures}. maromflow's log has the details.`);
         break;
+      case "rejected": {
+        job.verifyFailures = (job.verifyFailures ?? 0) + 1;
+        const count = job.verifyFailures;
+        if (count >= policy.attempts) {
+          stop(`${ended.why}\n\nFailed attempts: ${count}. maromflow's log has the details.`);
+          break;
+        }
+        if (ended.report === undefined) {
+          save();
+          return "wait";
+        }
+        job.report = {
+          text:
+            `**maromflow** ${stage.title}: failed\n\n${ended.report}\n\n` +
+            `Failed attempt ${count} of ${policy.attempts}.`,
+          next: "fix",
+        };
+        break;
+      }
       case "limit":
         job.limitHits += 1;
         if (job.limitHits <= policy.limitRetries) {
@@ -150,7 +172,7 @@ async function sendReport(
     return;
   }
   job.stage = report.next;
-  job.attempt = 0;
+  job.attempt = job.runs?.[report.next] ?? 0;
   job.failures = 0;
   job.limitHits = 0;
 }

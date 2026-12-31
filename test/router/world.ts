@@ -114,10 +114,17 @@ export async function world(options: WorldOptions = {}) {
 
   /** Starts a Router. `idle` resolves each time it has done all it can and sleeps. */
   function start() {
-    const args = { configDir, apiUrl: github.apiUrl, gitUrl: github.url, orcaBin, agent };
+    const scriptLauncher = options.sandbox ? undefined : here("fake-launch.ts");
+    const urls = { apiUrl: github.apiUrl, gitUrl: github.url };
+    const args = { configDir, ...urls, orcaBin, agent, scriptLauncher };
     const child = spawn(process.execPath, [here("drive.ts"), JSON.stringify(args)], {
       stdio: ["ignore", "ignore", "pipe", "ipc"],
-      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        FAKE_SCRIPTS: scripts,
+      },
     });
     routers.push(child);
     let log = "";
@@ -202,6 +209,23 @@ export async function world(options: WorldOptions = {}) {
     );
   };
 
+  /** The folders of the script runs of a Job, oldest first: `install` and `verify` ones. */
+  const runsOf = (issue: number) => {
+    const stages = join(configDir, "jobs", String(issue), "stages");
+    return readdirSync(stages)
+      .sort()
+      .flatMap((stage) =>
+        ["install", "verify"]
+          .map((step) => ({ step, dir: join(stages, stage, step) }))
+          .filter(({ dir }) => existsSync(join(dir, "launch.json"))),
+      )
+      .map(({ step, dir }) => ({
+        step,
+        dir,
+        launch: JSON.parse(readFileSync(join(dir, "launch.json"), "utf8")),
+      }));
+  };
+
   /** An issue with the entry label. */
   function ticket(number: number, more: Partial<FakeIssue> = {}): FakeIssue {
     const issue = github.addIssue({ number, title: `Ticket ${number}`, body: "Do it.", ...more });
@@ -230,6 +254,7 @@ export async function world(options: WorldOptions = {}) {
     start,
     terminals,
     brief,
+    runs: runsOf,
     ticket,
     worktreeCreations,
     /** The bodies of the comments on an issue. */

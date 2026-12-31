@@ -30,6 +30,7 @@ export interface RouterOptions {
   gitUrl?: string;
   orcaBin?: string;
   workerPollMs?: number;
+  scriptLauncher?: string;
 }
 
 type ListedIssue = Issue & {
@@ -170,6 +171,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         configDir,
         policy,
         config,
+        readConfig: repoConfig,
         github,
         base,
         outbox: outbox.job({
@@ -183,6 +185,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         agent,
         orcaBin,
         workerPollMs: options.workerPollMs,
+        scriptLauncher: options.scriptLauncher,
         signal,
         log,
       };

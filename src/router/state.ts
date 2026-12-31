@@ -1,7 +1,9 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-export type StageName = "prepare" | "build" | "publish";
+const STAGE_NAMES = ["prepare", "build", "verify", "fix", "publish"] as const;
+
+export type StageName = (typeof STAGE_NAMES)[number];
 
 /** What the Router keeps of one Job, in the Job's folder under the config folder. */
 export interface JobState {
@@ -12,7 +14,15 @@ export interface JobState {
   stage: StageName;
   /** The number of the Stage's latest attempt. Saved before the attempt starts. */
   attempt: number;
+  /** The latest attempt of each Stage, so that a Stage that runs again does not reuse a number. */
+  runs?: Partial<Record<StageName, number>>;
   failures: number;
+  /** Failures of the Job's code, in Verify and in fixing it, over all rounds. */
+  verifyFailures?: number;
+  /** The last failure of Verify, for the fix Worker. */
+  failed?: { step: "install" | "verify"; command: string; how: string; output: string };
+  /** The commit that passed Verify. Only this one is published. */
+  verified?: string;
   limitHits: number;
   /** Outages that this Job's work met, since it last got through. */
   outages?: number;
@@ -35,7 +45,7 @@ export function readJob(configDir: string, issue: number): JobState | undefined 
     const job = JSON.parse(readFileSync(path, "utf8")) as Partial<JobState> | null;
     const known =
       ["open", "done", "stopped"].includes(job?.status ?? "") &&
-      ["prepare", "build", "publish"].includes(job?.stage ?? "") &&
+      (STAGE_NAMES as readonly string[]).includes(job?.stage ?? "") &&
       typeof job?.branch === "string";
     if (!known) throw new Error("it does not hold a Job");
     return job as JobState;

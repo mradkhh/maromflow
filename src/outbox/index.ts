@@ -277,7 +277,8 @@ export function createOutbox(settings: OutboxSettings) {
     }
 
     return {
-      push(): Promise<Pushed> {
+      /** Pushes the Job's branch, or `commit` of it. */
+      push(commit?: string): Promise<Pushed> {
         return inTurn(async () => {
           await checkBranches();
           return pushBranch({
@@ -285,6 +286,7 @@ export function createOutbox(settings: OutboxSettings) {
             url,
             branch,
             base,
+            commit,
             token: github.token,
             remoteHead,
             timeoutMs: settings.gitTimeoutMs,
