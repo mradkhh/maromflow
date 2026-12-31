@@ -37,6 +37,28 @@ Stage before this one.
 - Commit your work. In commit messages use no "@name" and no issue references.
 `;
 
+/** What a Worker cannot run itself: without this it takes a service it may not reach for a fault. */
+function verifyNote(verify: string | undefined, localPorts: number[]): string {
+  if (verify === undefined) return "";
+  const services =
+    localPorts.length === 0
+      ? ""
+      : `
+- That run reaches services of this machine on these ports: ${localPorts.join(", ")}. You cannot, by design:
+  a refused connection to them is no fault, and no reason to end with "blocked". Do not retry it.
+  Do what can be done without them, commit it, and end with "done". A failure of the command comes
+  back to a Worker with its output.`;
+  return `
+## Verify
+
+After this Stage maromflow runs this command of the repository on your commit:
+
+    ${verify.replaceAll("\n", "\n    ")}
+
+- Run it, or the parts of it that can run here, before you end.${services}
+`;
+}
+
 export interface Issue {
   number: number;
   title: string;
@@ -53,11 +75,15 @@ export function brief(
   issue: Issue,
   ownerComments: string[],
   report: string | undefined,
+  checks: { verify?: string | undefined; localPorts: number[] },
   failure?: Failure,
 ) {
   const comments = ownerComments.map((text) => `\n\n## Comment of the owner\n\n${text}`).join("");
   return [
-    { name: "instructions.md", content: failure ? FIX_INSTRUCTIONS : BUILD_INSTRUCTIONS },
+    {
+      name: "instructions.md",
+      content: `${failure ? FIX_INSTRUCTIONS : BUILD_INSTRUCTIONS}${verifyNote(checks.verify, checks.localPorts)}`,
+    },
     {
       name: "issue.md",
       content: `# Issue #${issue.number}: ${issue.title}\n\n${issue.body ?? ""}${comments}\n`,

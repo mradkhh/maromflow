@@ -573,6 +573,11 @@ ${commit("fixed.txt", "Fixed.")}`),
     server.close();
 
     expect(w.brief(1)["failure.md"]).toContain("got from-the-database");
+    // Both Workers are told what they cannot run, so that they do not end over it.
+    for (const worker of [0, 1]) {
+      expect(w.brief(worker)["instructions.md"]).toContain(`got $(curl -s -m 5 ${url})`);
+      expect(w.brief(worker)["instructions.md"]).toContain(`on these ports: ${port}.`);
+    }
     expect(w.github.pulls).toHaveLength(1);
     expect(hostGit(w.github.bare, "show", `${BRANCH}:seen.txt`)).not.toContain("from-the-database");
     // The one request is the first Verify's.

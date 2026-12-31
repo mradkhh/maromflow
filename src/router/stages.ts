@@ -222,7 +222,7 @@ async function stageBrief(context: StageContext, job: JobState, failure?: Failur
         comment.user.login.toLowerCase() === policy.owner.toLowerCase(),
     )
     .map((comment) => comment.body ?? "");
-  return brief(issue, owners, report?.body, failure);
+  return brief(issue, owners, report?.body, context.config, failure);
 }
 
 /** Runs the Worker of Build or of Fix, and says how it ended. */
