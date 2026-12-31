@@ -21,6 +21,7 @@ const STAGE_TITLES = {
   prepare: "Prepare",
   build: "Build",
   verify: "Verify",
+  review: "Review",
   fix: "Fix",
   publish: "Publish",
 } as const;

@@ -126,6 +126,7 @@ export async function closeGate(
 export function resume(job: JobState, stage: StageName, note?: Note): void {
   job.failures = 0;
   job.verifyFailures = 0;
+  job.reviewFailures = 0;
   job.limitHits = 0;
   job.outages = 0;
   delete job.notBefore;

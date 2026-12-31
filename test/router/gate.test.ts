@@ -185,7 +185,7 @@ fi`);
     await router.tick(2000);
 
     expect(w.github.pulls).toHaveLength(1);
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
     expect(w.reports(1).join()).toMatch(/stage=verify attempt=2 [\s\S]*Verify: done/);
   });
 
@@ -203,7 +203,7 @@ fi`);
     await w.answer("retry");
     await router.tick(2000);
 
-    expect(w.terminals()).toHaveLength(2);
+    expect(w.terminals()).toHaveLength(3);
     expect(w.github.pulls).toHaveLength(1);
   });
 
@@ -294,7 +294,7 @@ fi`);
     w.github.label(1, ENTRY);
     await router.tick(2 * MINUTES);
     expect(w.github.pulls).toHaveLength(1);
-    expect(w.terminals()).toHaveLength(2);
+    expect(w.terminals()).toHaveLength(3);
     expect(w.brief(1)["owner.md"]).toBeUndefined();
   });
 
@@ -499,7 +499,7 @@ fi`);
 ${commit("work.txt")}`);
     w.ticket(1);
     const { router, gate } = await toGate(w);
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
     const shown = gate.shown();
     expect(shown).toContain("Stage: Publish");
     expect(shown).toContain("| .github/workflows/ci.yml");
@@ -514,7 +514,7 @@ ${commit("work.txt")}`);
     await w.answer("retry");
     await router.tick(2000);
     expect(w.github.pulls).toMatchObject([{ head: BRANCH }]);
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
   });
 
   test("sends a changed CI workflow back, and takes the change off the branch", async () => {
@@ -536,8 +536,8 @@ fi`);
     await router.tick(2000);
 
     expect(w.github.pulls).toHaveLength(1);
-    expect(w.brief(1)["owner.md"]).toContain("Taken out of the branch");
-    expect(w.brief(1)["instructions.md"]).toContain(
+    expect(w.brief(2)["owner.md"]).toContain("Taken out of the branch");
+    expect(w.brief(2)["instructions.md"]).toContain(
       "The owner of this repository sends the branch",
     );
     const files = hostGit(w.github.bare, "diff", "--name-only", `main..${BRANCH}`);
@@ -560,7 +560,7 @@ fi`);
     await w.answer("retry");
     await router.tick(2000);
     expect(w.github.pulls).toHaveLength(1);
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
     expect(w.reports(1).join()).toContain("Build: done");
   });
 

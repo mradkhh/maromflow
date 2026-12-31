@@ -260,7 +260,7 @@ describe.concurrent("a Gate for outbound texts", { timeout: 90_000 }, () => {
     await router.tick(2000);
     expect(sent(w)).toEqual(["Keep me.", "Short."]);
     expect(w.github.pulls).toHaveLength(1);
-    expect(w.terminals()).toHaveLength(2);
+    expect(w.terminals()).toHaveLength(3);
     expect(state(w)).not.toHaveProperty("redraft");
     expect(w.reports(1).join()).toContain("The texts were redrafted.");
     expect(w.reports(1).join()).not.toContain("marzipan");
@@ -299,7 +299,7 @@ describe.concurrent("a Gate for outbound texts", { timeout: 90_000 }, () => {
     expect(sent(w, 2)).toEqual(["To two, anew."]);
     expect(sent(w)).toEqual(["To one."]);
     expect(w.github.pulls).toHaveLength(1);
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
   });
 
   test("lets a refused text be dropped, while another waits to be redrafted", async () => {

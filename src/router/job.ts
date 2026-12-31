@@ -218,13 +218,19 @@ export async function advanceJob(
         });
         break;
       case "rejected": {
-        job.verifyFailures = (job.verifyFailures ?? 0) + 1;
-        const count = job.verifyFailures;
-        if (count >= policy.attempts) {
-          await stop({
-            ...ended,
-            why: `${ended.why}\n\nFailed attempts: ${count}. maromflow's log has the details.`,
-          });
+        const counter = ended.loop === "verify" ? "verifyFailures" : "reviewFailures";
+        const count = (job[counter] ?? 0) + 1;
+        job[counter] = count;
+        // With Escalation: the failures before it, one attempt on its model, and the Gate.
+        const limit = policy.escalation ? policy.escalation.after + 1 : policy.attempts;
+        if (ended.texts) {
+          const { texts, redrafted } = ended;
+          ask(context, job, { ...asking(), texts, ...(redrafted && { redrafted }) });
+        }
+        if (count >= limit) {
+          const tail = `\n\nFailed attempts: ${count}. maromflow's log has the details.`;
+          const said = ended.public === undefined ? {} : { public: `${ended.public}${tail}` };
+          await stop({ ...ended, why: `${ended.why}${tail}`, ...said });
           break;
         }
         if (ended.report === undefined) {
@@ -234,7 +240,7 @@ export async function advanceJob(
         job.report = {
           text:
             `**maromflow** ${stage.title}: failed\n\n${ended.report}\n\n` +
-            `Failed attempt ${count} of ${policy.attempts}.`,
+            `Failed attempt ${count} of ${limit}.`,
           next: "fix",
         };
         break;
