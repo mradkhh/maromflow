@@ -41,8 +41,7 @@ export function killProcess(pid: number, start: string): boolean {
 }
 
 /** The live processes of a Stage: the marked ones and everything started by them. */
-function stageProcesses(stageDir: string): { pid: number; start: string }[] {
-  const marker = `${STAGE_MARKER}=${stageDir}`;
+function stageProcesses(marked: (entry: string) => boolean): { pid: number; start: string }[] {
   const processes = readdirSync("/proc")
     .filter((name) => /^\d+$/.test(name))
     .flatMap((name) => {
@@ -51,7 +50,7 @@ function stageProcesses(stageDir: string): { pid: number; start: string }[] {
     });
   const found = new Set(
     processes
-      .filter(({ pid }) => read(`/proc/${pid}/environ`).split("\0").includes(marker))
+      .filter(({ pid }) => read(`/proc/${pid}/environ`).split("\0").some(marked))
       .map(({ pid }) => pid),
   );
   for (let added = true; added; ) {
@@ -68,10 +67,21 @@ function stageProcesses(stageDir: string): { pid: number; start: string }[] {
 }
 
 /** Kills every process of a Stage. Resolves to true once none of them is left. */
-export async function killStage(stageDir: string): Promise<boolean> {
+export function killStage(stageDir: string): Promise<boolean> {
+  const marker = `${STAGE_MARKER}=${stageDir}`;
+  return killMarked((entry) => entry === marker);
+}
+
+/** The same for every Stage whose folder is in `folder`: what a killed maromflow left running. */
+export function killStagesIn(folder: string): Promise<boolean> {
+  const marker = `${STAGE_MARKER}=${folder}/`;
+  return killMarked((entry) => entry.startsWith(marker));
+}
+
+async function killMarked(marked: (entry: string) => boolean): Promise<boolean> {
   const seen = new Map<number, string>();
   for (const deadline = Date.now() + 15_000; ; ) {
-    for (const { pid, start } of stageProcesses(stageDir)) seen.set(pid, start);
+    for (const { pid, start } of stageProcesses(marked)) seen.set(pid, start);
     for (const [pid, start] of seen) {
       if (!killProcess(pid, start)) seen.delete(pid);
     }

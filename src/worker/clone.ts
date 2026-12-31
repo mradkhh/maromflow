@@ -279,7 +279,9 @@ export async function archiveClone(
   limit: ArchiveLimit,
 ): Promise<void> {
   await unlock(clone);
-  const tar = ["--sparse", "--exclude=.git", "-cf", archive, "-C", dirname(clone), basename(clone)];
+  // Installed packages are not the Worker's work, and would fill the archive.
+  const without = ["--exclude=.git", "--exclude=node_modules"];
+  const tar = ["--sparse", ...without, "-cf", archive, "-C", dirname(clone), basename(clone)];
   // The shell's limit on the size of a file it writes is in blocks of 1024 bytes.
   const script = 'ulimit -f "$1" && shift && exec tar "$@"';
   try {
