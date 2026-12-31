@@ -42,12 +42,16 @@ echo '{"status":"done","summary":"Added work.txt."}' > "$RESULT"
 
 export const PROMPT = "Your answer:\n";
 
-/** Whether the Gate program waits for a line. A signal may follow its prompt at any time. */
-function asking(shown = ""): boolean {
-  const at = shown.lastIndexOf(PROMPT);
-  const after = shown.slice(at + PROMPT.length);
-  return at >= 0 && (after === "" || after.startsWith("\x1b]7501;"));
-}
+/** What the terminal shows, without the signals, which the program may send at any time. */
+const screen = (shown: string) =>
+  shown
+    .split("\x1b]7501;")
+    .map((part, index) => (index === 0 ? part : part.slice(part.indexOf("\x1b\\") + 2)))
+    .join("")
+    .replaceAll("\x07", "");
+
+/** Whether the Gate program waits for a line. */
+const asking = (shown = "") => screen(shown).endsWith(PROMPT);
 
 /** Waits for what another process does. */
 export async function until(done: () => boolean | undefined): Promise<void> {
@@ -246,12 +250,13 @@ export async function world(options: WorldOptions = {}) {
     const terminal = await gate();
     for (const line of lines) {
       await until(() => asking(terminal.shown()));
-      const before = terminal.shown().length;
+      const before = screen(terminal.shown()).length;
       terminal.type(line);
       // Until the program has answered back, or ended.
       await until(
         () =>
-          !terminal.alive() || (asking(terminal.shown()) && terminal.shown().length > before + 1),
+          !terminal.alive() ||
+          (asking(terminal.shown()) && screen(terminal.shown()).length > before),
       );
     }
     return terminal;

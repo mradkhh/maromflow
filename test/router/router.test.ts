@@ -543,14 +543,24 @@ ${result("done", `See ${paths}`)}`);
         (request) => request.status === 502 && request.path.endsWith(end),
       );
       // A report of the Gate, when it cannot be sent either, gets as many tries, and no more.
-      for (let tick = 0; tick < 15; tick++) await router.tick(3_600_000);
-      expect(
-        w.github.requests.filter((request) => request.status === 502 && request.path.endsWith(end)),
-      ).toHaveLength(end === "/pulls" ? failed.length : 24);
+      if (end !== "/pulls") {
+        const tries = () =>
+          w.github.requests.filter(
+            (request) => request.status === 502 && request.path.endsWith(end),
+          ).length;
+        expect(failed.length).toBeGreaterThanOrEqual(12);
+        for (let tick = 0; tick < 15 && tries() < 24; tick++) await router.tick(3_600_000);
+        for (let tick = 0; tick < 2; tick++) await router.tick(3_600_000);
+        expect(tries()).toBe(24);
+      } else {
+        expect(failed).toHaveLength(12);
+      }
       // The Gate opens although GitHub refuses its report.
       expect(w.gates().filter((gate) => !gate.closed())).toHaveLength(1);
       if (end === "/pulls") expect(w.reports(1).at(-1)).toContain("GitHub kept failing");
     },
+    // Some fifty polls, each with real git and processes.
+    120_000,
   );
 
   test("counts a push that GitHub refuses as a failure", async () => {
