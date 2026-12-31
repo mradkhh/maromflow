@@ -12,6 +12,9 @@ import { type CheckOptions, checkBranch } from "../../src/worker/check.ts";
 import { fixture, git, processesWith } from "./fixture.ts";
 import { sandboxMissing } from "./sandbox-here.ts";
 
+/** A writable folder outside those the sandbox hides as a whole. CI makes one. */
+const outside = process.env.MAROMFLOW_TEST_OUTSIDE;
+
 const made: ReturnType<typeof fixture>[] = [];
 const cleanup: (() => void)[] = [];
 afterAll(() => {
@@ -48,8 +51,8 @@ async function raw() {
   return { port: await listen(server), counted };
 }
 
-function setup(more: Partial<CheckOptions> = {}) {
-  const f = fixture({ sandbox: true });
+function setup(more: Partial<CheckOptions> = {}, under?: string) {
+  const f = fixture({ sandbox: true, ...(under && { under }) });
   made.push(f);
   const jobDir = join(f.root, "job");
   const check = (commands: Partial<CheckOptions>) =>
@@ -258,6 +261,20 @@ describe
       expect(launch.env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
     });
 
+    // Elsewhere the repository is hidden only because maromflow names it.
+    test.skipIf(!outside)(
+      "cannot read a repository outside the folders hidden anyway",
+      async () => {
+        const f = setup({}, outside);
+        const paths = [join(f.worktree, "README.md"), join(f.main, "README.md"), f.tokenFile];
+        // A file of the same folder that nothing hides: the command must be able to read it.
+        const verify = `for path in ${[...paths, f.orcaBin].join(" ")}; do
+      [ -n "$(cat "$path" 2>/dev/null)" ] && echo "read=$path"; done; true`;
+        await f.check({ verify });
+        expect(f.output("verify")).toBe(`read=${f.orcaBin}\n`);
+      },
+    );
+
     test("installs without the local ports, and cannot commit or change tracked files", async () => {
       const database = await raw();
       const f = setup();
@@ -270,7 +287,7 @@ describe
       echo package > installed
       git add -A 2>/dev/null; git commit -qm from-install 2>/dev/null && echo committed=yes
       echo "done=yes"`;
-      const verify = `echo "readme=$(cat README.md)"; echo "installed=$(cat installed)"
+      const verify = `echo "readme=$(tr '\\n' ' ' < README.md)"; echo "installed=$(cat installed)"
       echo "head=$(git log -1 --format=%s)"`;
       const checked = await f.check({ install, verify, localPorts: [port] });
 

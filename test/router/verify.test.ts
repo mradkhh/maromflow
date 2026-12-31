@@ -256,7 +256,7 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     expect(w.github.pulls).toHaveLength(1);
   });
 
-  test("takes the commands from the base branch, as it is now, never from the Job's", async () => {
+  test("takes the commands from the base branch, never from the Job's", async () => {
     const config = (verify: string) => JSON.stringify({ ...CONFIG, verify });
     const w = await withRepo({ verify: "false" });
     w.script(
@@ -271,16 +271,17 @@ echo '{"status":"done","summary":"Changed."}' > "$RESULT"`),
     await router.tick();
     expect(w.github.pulls).toEqual([]);
     expect(w.reports(1).at(-1)).toContain("Failed attempts: 3.");
+  });
 
-    const again = await withRepo({ verify: "false" }, { policy: { limits: { attempts: 9 } } });
-    again.script(workers(`sleep 1\n${commit("try-$RANDOM.txt", "Tried.")}`));
-    again.ticket(1);
-    again.ticket(2);
-    const second = again.start();
-    while (again.terminals().length < 2) await new Promise((resume) => setTimeout(resume, 20));
-    again.onGitHub("main", { ".maromflow.json": config("true") });
-    await second.idle();
-    expect(again.github.pulls.length).toBeGreaterThan(0);
+  test("takes a Repo config that the base branch gets during a Job", async () => {
+    const w = await withRepo({ verify: "false" });
+    w.script(workers(`sleep 1\n${commit("fixed.txt", "Tried.")}`));
+    w.ticket(1);
+    const router = w.start();
+    while (w.terminals().length < 2) await new Promise((resume) => setTimeout(resume, 20));
+    w.onGitHub("main", { ".maromflow.json": JSON.stringify({ ...CONFIG, verify: "true" }) });
+    await router.idle();
+    expect(w.github.pulls.map((pull) => pull.head)).toEqual([BRANCH]);
   });
 
   test("goes on after a restart between rounds, and repeats nothing", async () => {
