@@ -1,0 +1,148 @@
+/** The Router's side of a Gate: opening it, its terminal, and what follows its answer. */
+import { randomUUID } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { type Answer, readAnswer, removeAnswer } from "../gate/answer.ts";
+import { plain, terminalTitle } from "../gate/text.ts";
+import { orcaTerminals } from "../worker/orca.ts";
+import { quote } from "../worker/quote.ts";
+import { readWorkerFile } from "../worker/worker-file.ts";
+import { type Gate, type JobState, jobDir, type Note, type StageName } from "./state.ts";
+
+/** The most of a command's output that a Gate keeps; the program shows less. */
+const ERROR_CHARS = 2000;
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_TRIED = 12;
+
+export function noteTried(job: JobState, line: string): void {
+  job.tried = [...(job.tried ?? []), plain(line.split("\n", 1)[0] ?? "", 200)].slice(-MAX_TRIED);
+}
+
+export interface Stopped {
+  title: string;
+  why: string;
+  /** What the machine knows beyond `why`; it stays here. */
+  detail?: string | undefined;
+  /** The file with the whole output, when there is one. */
+  output?: string | undefined;
+  workflow?: string[] | undefined;
+  worktree?: string | undefined;
+  checkout: string;
+}
+
+/** Has the Job wait for the owner. Its terminal is opened by `keepTerminal`. */
+export function openGate(configDir: string, job: JobState, stopped: Stopped): Gate {
+  const { title, why, workflow, worktree, checkout } = stopped;
+  let { detail, output: file } = stopped;
+  if (file !== undefined) {
+    try {
+      detail = readWorkerFile(file, MAX_OUTPUT_BYTES) ?? detail;
+    } catch {}
+  } else if (detail !== undefined) {
+    file = join(jobDir(configDir, job.issue), "last-error.log");
+    writeFileSync(file, `${detail}\n`, { mode: 0o600 });
+  }
+  const gate: Gate = {
+    id: randomUUID(),
+    kind: "repeated-failure",
+    stage: job.stage,
+    title,
+    why,
+    tried: job.tried ?? [],
+    ...(detail !== undefined &&
+      file !== undefined && { error: { text: detail.slice(-ERROR_CHARS), file } }),
+    ...(workflow !== undefined && { workflow, checkout }),
+    ...(worktree !== undefined && { worktree }),
+  };
+  job.gate = gate;
+  return gate;
+}
+
+/** The Orca worktree of the Gate's terminal: the Job's, or while it has none, the checkout's. */
+const placeOf = ({ worktree }: Gate, checkout: string) =>
+  `path:${worktree !== undefined && existsSync(worktree) ? worktree : checkout}`;
+
+/**
+ * One live terminal for the Job's Gate: a new one when there is none, or when it has closed. What an
+ * earlier one left under the same title is closed first.
+ */
+export async function keepTerminal(
+  orcaBin: string,
+  configDir: string,
+  checkout: string,
+  job: JobState,
+): Promise<boolean> {
+  const { gate } = job;
+  // An answered Gate is waiting to be taken, and needs no terminal.
+  if (!gate || readAnswer(configDir, job.issue, gate.id)) return false;
+  const orca = orcaTerminals(orcaBin);
+  if (gate.terminal !== undefined && !(await orca.isClosed(gate.terminal))) return false;
+  const worktree = placeOf(gate, checkout);
+  const title = terminalTitle(job.issue, gate.stage);
+  await orca.closeTitled(worktree, title);
+  const cli = join(import.meta.dirname, "..", `cli${import.meta.filename.slice(-3)}`);
+  const words = [process.execPath, cli, "gate", "--config-dir", configDir];
+  words.push("--job", String(job.issue), "--id", gate.id);
+  // A Gate alerts once: a terminal that is opened again is silent.
+  if (gate.terminal === undefined) words.push("--alert");
+  const command = `exec ${words.map(quote).join(" ")}`;
+  gate.terminal = await orca.create(worktree, title, command).catch(async (error) => {
+    // The terminal may be open although the answer did not come.
+    await orca.closeTitled(worktree, title).catch(() => {});
+    throw error;
+  });
+  return true;
+}
+
+/** Removes what an answered Gate leaves: its answer and its terminal. */
+export async function closeGate(
+  orcaBin: string,
+  configDir: string,
+  checkout: string,
+  issue: number,
+  gate: Gate,
+): Promise<void> {
+  removeAnswer(configDir, issue);
+  const worktree = placeOf(gate, checkout);
+  // A terminal that cannot be closed holds a program that has ended.
+  await orcaTerminals(orcaBin)
+    .closeTitled(worktree, terminalTitle(issue, gate.stage))
+    .catch(() => {});
+}
+
+/**
+ * Sets an open Job to go on after the owner's "retry", with fresh counts of failures. Attempt
+ * numbers go on growing, so that every write keeps a marker of its own.
+ */
+export function resume(job: JobState, stage: StageName, note?: Note): void {
+  job.failures = 0;
+  job.verifyFailures = 0;
+  job.limitHits = 0;
+  job.outages = 0;
+  delete job.notBefore;
+  if (note) {
+    // A new note does not undo what an earlier one still has to do.
+    const { takeOut, tookOut } = job.note ?? {};
+    job.note = { ...(takeOut && { takeOut }), ...(tookOut && { tookOut }), ...note };
+  }
+  if (job.report) {
+    // The Stage is done and only its report is missing. A note still needs a Worker.
+    if (!note || job.report.next === "build" || job.report.next === "fix") return;
+    delete job.report;
+    job.stage = "fix";
+  } else if (job.note) {
+    // A note that no Worker has finished with yet goes to the next one.
+    job.stage = stage === "prepare" || stage === "build" ? stage : "fix";
+  } else {
+    // The owner may have repaired what the check ran on, so it runs before any Worker.
+    job.stage = stage === "fix" ? "verify" : stage;
+  }
+  job.attempt = job.runs?.[job.stage] ?? 0;
+}
+
+/** The note a "retry" answer brings, with what the Gate asked. */
+export function noteOf(gate: Gate, answer: Answer): Note | undefined {
+  if (answer.answer !== "retry" || answer.note === undefined) return undefined;
+  const takeOut = gate.workflow;
+  return { text: answer.note, why: gate.why, ...(takeOut?.length && { takeOut }) };
+}

@@ -2,7 +2,7 @@
 
 Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only decides.
 
-**Status:** in development. It takes a single ticket to a verified draft PR; review and the rest are not built. The plan is in the [v1 spec](https://github.com/mradkhh/maromflow/issues/14); the terms are in [GLOSSARY.md](GLOSSARY.md).
+**Status:** in development. It takes a single ticket to a verified draft PR, and asks you at a Gate when it cannot go on; review and the rest are not built. The plan is in the [v1 spec](https://github.com/mradkhh/maromflow/issues/14); the terms are in [GLOSSARY.md](GLOSSARY.md).
 
 ## Running the Router
 
@@ -70,13 +70,30 @@ Every Stage works in a fresh clone, so `install` runs in each clone that needs p
 
 **The cache.** Each Job has one, which only Prepare fills: it runs code of the base branch, before any Worker. Every later install, Verify and Worker gets a copy of its own as its home folder (copy-on-write where the filesystem can), which is deleted with its clone. Nothing written after Prepare comes back into the cache, so no Stage can change what a later one installs or how it runs. Packages that a Job adds are downloaded again each time. The cache is never shared with another Job or with your own, and goes when the Job ends. A package manager must keep its downloads under `$HOME` for this to help: pnpm would otherwise put its store inside the clone, hence `--store-dir` above.
 
-Verify runs in a clone of which nothing is taken back. When `install` fails there, it is tried once more. When it fails again, or `verify` fails, a fix Worker gets the end of the output and Verify runs again. Only a commit that passed is pushed. After `limits.attempts` failures, of Verify and of fix Workers together, the Job stops. The report on the issue names the command that failed and how, never its output, which stays in the Job's folder. Without `verify`, the report says so and the Job goes on.
+Verify runs in a clone of which nothing is taken back. When `install` fails there, it is tried once more. When it fails again, or `verify` fails, a fix Worker gets the end of the output and Verify runs again. Only a commit that passed is pushed. After `limits.attempts` failures, of Verify and of fix Workers together, a Gate opens. The report on the issue names the command that failed and how, never its output, which stays in the Job's folder. Without `verify`, the report says so and the Job goes on.
 
 **`localPorts` opens what listens there to code that a Worker wrote.** Point the tests at a throwaway database, never at one with data you care about. Inside the sandbox each named port is reached directly at `127.0.0.1`, `[::1]` and `localhost`, by HTTP or raw TCP; no other port of this machine is, and no port is reached through the sandbox's proxy. A command cannot listen on a named port itself.
 
 **Unix sockets.** `verify` may make and use Unix sockets of its own, which tools such as `tsx` need. Those of your machine are out of its reach: they are in folders the sandbox hides, or are hidden when the command starts. The exception is one that is made, or made again, outside `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media` and `/srv` while the command runs. **Workers and `install` cannot open any Unix socket**, so such tools fail there. To allow them for `verify`, the sandbox has to drop its system call filter for that command, which also leaves it `io_uring` and `AF_VSOCK` sockets: on a virtual machine, or with the `vsock_loopback` kernel module, a vsock service of this machine or its host would be reachable. `verify` needs bubblewrap 0.8 or later.
 
-A Job stops, with a report where one can still be sent, when its Stage keeps failing, when GitHub refuses one of its writes, or when its writes keep failing for some eight hours while the rest of GitHub answers. The next Job then runs.
+## Gates
+
+A Job never gives up by itself. It waits at a Gate when a Stage keeps failing, a Worker says it is blocked, a usage limit is hit too often, GitHub refuses one of its writes or keeps failing for some eight hours, or its worktree cannot be used. A change to CI workflow files opens a Gate at once. A waiting Job takes no Stage: the other Jobs go on.
+
+The Gate is a small program without an LLM in a terminal of the Job's Orca worktree. It shows the Job, the Stage, why it stopped, what was tried and the end of the last error, and waits for one line, typed on the computer or in Orca mobile:
+
+| Answer         | What happens                                                                                                                          |
+| :------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
+| `retry` (`r`)  | Failures are counted anew and the Stage runs again. After Verify or Fix, Verify runs again, as you may have repaired what it runs on. |
+| `retry <note>` | A Worker gets your note: Build again after Build, otherwise a fix Worker. The note is kept until a Worker that had it ends "done".    |
+| `hold` (`h`)   | The entry label is removed. Put it back and the Job goes on, as after `retry`.                                                        |
+| `stop` (`s`)   | After a `yes`: the label is removed and the Job is over.                                                                              |
+
+The issue gets a report that the Job waits and why, and then which of the three you answered. Your note is not posted. A typed line holds at most 4094 bytes, which is what a terminal takes; a longer one is refused. Lines pasted together are joined into one note. A Gate stays open while Orca or the Router is down, and its terminal opens again if it is gone, also when you close the tab.
+
+**After a change to CI workflow files** the App cannot push. Either read the files, push the branch yourself from your checkout with `git push --no-verify origin <branch>` and answer `retry`, or answer `retry <note>`. The `--no-verify` matters: the branch holds files that a Worker wrote, and a git hook that runs the repository's checks would run them on your machine, with your login. With `retry <note>`, maromflow then takes the changes to those files off the branch, as one commit, and keeps the commits it had under `refs/maromflow/<issue>/`.
+
+**Phone push.** Pair your phone with Orca, and turn on the "terminal bell" notification in Orca's settings: it is off by default, and an Orca window sends no push for a Gate without it. The Gate rings the bell and also marks its pane as waiting (OSC 7501). No push arrives while you are in Orca mobile. Each Gate alerts once: a terminal that is opened again is silent.
 
 A stopped or finished Job is not run again. Its state is in `jobs/<issue>/` of the config folder.
 

@@ -1,8 +1,17 @@
 // A stand-in for `orca`: `status`, `worktree create` and `terminal`. A "terminal" is a detached
 // process group. With FAKE_ORCA_DIRECT it runs the agent of the launch file itself, without the
-// sandbox. A file `closed` in its folder makes Orca closed.
+// sandbox. A file `closed` in its folder makes Orca closed. The terminal of a Gate runs its command
+// as it is, reads from a pipe that a test types into, and writes what it shows to a file.
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  constants,
+  existsSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 const dir = process.env.FAKE_ORCA_DIR as string;
@@ -71,7 +80,15 @@ if (sub === "create") {
   const log = openSync(join(dir, "terminal.log"), "a");
   const stdio = ["ignore", log, log] as ["ignore", number, number];
   let child: ReturnType<typeof spawn>;
-  if (process.env.FAKE_ORCA_DIRECT) {
+  let pty: { input: string; output: string } | undefined;
+  if (command.includes(" 'gate' ")) {
+    pty = { input: join(dir, `in-${process.pid}`), output: join(dir, `out-${process.pid}`) };
+    execFileSync("mkfifo", [pty.input]);
+    // Open for both ends, so that the program's input does not end while it runs.
+    const input = openSync(pty.input, constants.O_RDWR);
+    const output = openSync(pty.output, "a");
+    child = spawn("bash", ["-c", command], { stdio: [input, output, output], detached: true });
+  } else if (process.env.FAKE_ORCA_DIRECT) {
     const launchFile = command.match(/'([^']*launch\.json)'/)?.[1] as string;
     const launch = JSON.parse(readFileSync(launchFile, "utf8"));
     const [program, ...args] = launch.argv;
@@ -99,17 +116,26 @@ if (sub === "create") {
       command,
       worktree: flag("--worktree"),
       title: flag("--title"),
+      ...pty,
     }),
   );
   appendFileSync(join(dir, "created"), `${handle}\n`);
   // As when the answer is lost: the terminal is open and the caller does not learn its handle.
   if (process.env.FAKE_ORCA_CREATE_FAILS) process.exit(1);
+  if (pty && existsSync(join(dir, "lose-gate-terminal"))) {
+    rmSync(join(dir, "lose-gate-terminal"));
+    process.exit(1);
+  }
   reply({ ok: true, result: { terminal: { handle } } });
 } else if (sub === "list") {
-  const terminals = handles().map((handle) => ({
-    handle,
-    title: JSON.parse(readFileSync(join(dir, `${handle}.json`), "utf8")).title,
-  }));
+  const terminals = handles()
+    .filter((handle) => !existsSync(join(dir, `${handle}.json.closed`)))
+    .map((handle) => ({
+      handle,
+      ...JSON.parse(readFileSync(join(dir, `${handle}.json`), "utf8")),
+    }))
+    .filter(({ worktree }) => worktree === flag("--worktree"))
+    .map(({ handle, title }) => ({ handle, title }));
   reply({ ok: true, result: { terminals } });
 } else if (!existsSync(state) || existsSync(`${state}.closed`)) {
   reply({ ok: false, error: { code: "terminal_handle_stale" } });

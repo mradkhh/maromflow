@@ -6,17 +6,14 @@ import { removeTree } from "../worker/clone.ts";
 import { orcaRunning } from "../worker/orca.ts";
 import type { Clock } from "./clock.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
-import { type Ended, publicText, STAGES, type StageContext } from "./stages.ts";
+import { noteTried, openGate, type Stopped } from "./gate.ts";
+import { type Ended, publicText, STAGES, type StageContext, worktreeOf } from "./stages.ts";
 import { type JobState, jobDir, saveJob } from "./state.ts";
+// One Job's work may meet an outage this often while polling still works, before the Job stops at a
+// Gate. With the growing waits that is some eight hours.
+import { MAX_OUTAGE_WAIT_MS, MAX_OUTAGES } from "./unsent.ts";
 
-/**
- * How often one Job's work may meet an outage while polling still works, before the Job stops.
- * With the growing waits that is some eight hours.
- */
-const MAX_OUTAGES = 12;
-const MAX_OUTAGE_WAIT_MS = 60 * 60_000;
-
-/** "finished": the Job is done or stopped. "wait": it goes on at a later poll. */
+/** "finished": the Job needs no Stage now: it is done or stopped, or waits for the owner. */
 export async function advanceJob(
   context: StageContext,
   job: JobState,
@@ -24,10 +21,26 @@ export async function advanceJob(
 ): Promise<"finished" | "wait"> {
   const { configDir, policy, signal, log } = context;
   const save = () => saveJob(configDir, job);
-  const stop = (why: string) => {
+  /** Where the Job would end by itself, it waits for the owner instead. */
+  const stop = async (stopped: Omit<Stopped, "title" | "worktree" | "checkout">) => {
     const { title } = STAGES[job.stage];
-    job.report = { text: `**maromflow** ${title}: the Job is stopped\n\n${why}`, next: "stopped" };
-    log(`#${job.issue}: ${title} stops the Job`);
+    const worktree = await worktreeOf(policy.checkout, job.branch).catch(() => undefined);
+    const { id } = openGate(configDir, job, {
+      ...stopped,
+      title: context.issue.title,
+      worktree,
+      checkout: policy.checkout,
+    });
+    const text =
+      `**maromflow** ${title}: waiting for you at a Gate\n\n${stopped.why}\n\n` +
+      "Answer in the Gate terminal in Orca.";
+    const report = {
+      stage: `${job.stage}.gate-${id.slice(0, 8)}`,
+      attempt: Math.max(job.attempt, 1),
+      text: publicText(text, context),
+    };
+    job.unsent = [...(job.unsent ?? []), report];
+    log(`#${job.issue}: ${title} stops at a Gate`);
   };
 
   /** Waits longer after each outage. False when there were too many. */
@@ -46,7 +59,7 @@ export async function advanceJob(
   };
 
   while (!signal.aborted) {
-    if (job.status !== "open") return "finished";
+    if (job.status !== "open" || job.gate || job.hold) return "finished";
     if (job.notBefore !== undefined && clock.now() < job.notBefore) return "wait";
     if (job.report) {
       try {
@@ -54,13 +67,11 @@ export async function advanceJob(
       } catch (error) {
         passOn(error);
         if (isTransient(error) && backOff(error)) return "wait";
-        // It cannot be sent, and the Jobs behind this one must not wait for it.
-        log(
-          `#${job.issue}: the Stage report cannot be sent: ${explain(error)}; the Job is stopped`,
-        );
-        job.status = "stopped";
-        delete job.report;
-        await dropFolders(context, job);
+        // It cannot be sent. The report stays, and is sent again after a "retry".
+        log(`#${job.issue}: the Stage report cannot be sent: ${explain(error)}`);
+        const why = "The Stage report cannot be sent to GitHub.";
+        noteTried(job, `${STAGES[job.stage].title} ${job.attempt}: ${why}`);
+        await stop({ why, detail: explain(error) });
       }
       save();
       continue;
@@ -90,7 +101,11 @@ export async function advanceJob(
       } else {
         ended =
           error instanceof OutboxRefusal
-            ? { kind: "stop", why: message }
+            ? {
+                kind: "stop",
+                why: message,
+                ...(error.reason === "workflow-files" && { workflow: error.files }),
+              }
             : { kind: "failed", why: "maromflow met an error.", detail: explain(error) };
       }
     }
@@ -102,6 +117,11 @@ export async function advanceJob(
       if (!(await orcaRunning(context.orcaBin))) return "wait";
     }
 
+    if (ended.kind !== "interrupted") {
+      const outcome =
+        ended.kind === "done" ? "done" : ended.kind === "limit" ? "usage limit" : ended.why;
+      noteTried(job, `${stage.title} ${job.attempt}: ${outcome}`);
+    }
     switch (ended.kind) {
       case "interrupted":
         return "wait";
@@ -114,7 +134,7 @@ export async function advanceJob(
         };
         break;
       case "stop":
-        stop(ended.why);
+        await stop(ended);
         break;
       case "failed":
         job.failures += 1;
@@ -122,13 +142,19 @@ export async function advanceJob(
           save();
           return "wait";
         }
-        stop(`${ended.why}\n\nFailed attempts: ${job.failures}. maromflow's log has the details.`);
+        await stop({
+          ...ended,
+          why: `${ended.why}\n\nFailed attempts: ${job.failures}. maromflow's log has the details.`,
+        });
         break;
       case "rejected": {
         job.verifyFailures = (job.verifyFailures ?? 0) + 1;
         const count = job.verifyFailures;
         if (count >= policy.attempts) {
-          stop(`${ended.why}\n\nFailed attempts: ${count}. maromflow's log has the details.`);
+          await stop({
+            ...ended,
+            why: `${ended.why}\n\nFailed attempts: ${count}. maromflow's log has the details.`,
+          });
           break;
         }
         if (ended.report === undefined) {
@@ -151,7 +177,7 @@ export async function advanceJob(
           save();
           return "wait";
         }
-        stop(`The Worker hit a usage limit ${job.limitHits} times.`);
+        await stop({ why: `The Worker hit a usage limit ${job.limitHits} times.` });
         break;
     }
     if (job.report) job.report.text = publicText(job.report.text, context);
@@ -183,7 +209,10 @@ async function sendReport(
 }
 
 /** Deletes what a finished Job needs no more, and what a killed maromflow left of its Stages. */
-async function dropFolders({ configDir, log }: StageContext, job: JobState): Promise<void> {
+export async function dropFolders(
+  { configDir, log }: Pick<StageContext, "configDir" | "log">,
+  job: JobState,
+): Promise<void> {
   const folder = jobDir(configDir, job.issue);
   const stages = join(folder, "stages");
   const names = existsSync(stages) ? readdirSync(stages) : [];

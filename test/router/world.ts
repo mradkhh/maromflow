@@ -5,14 +5,18 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
+  constants,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +39,27 @@ git add -A
 git commit -qm "Add work.txt"
 echo '{"status":"done","summary":"Added work.txt."}' > "$RESULT"
 `;
+
+export const PROMPT = "Your answer:\n";
+
+/** What the terminal shows, without the signals, which the program may send at any time. */
+const screen = (shown: string) =>
+  shown
+    .split("\x1b]7501;")
+    .map((part, index) => (index === 0 ? part : part.slice(part.indexOf("\x1b\\") + 2)))
+    .join("")
+    .replaceAll("\x07", "");
+
+/** Whether the Gate program waits for a line. */
+const asking = (shown = "") => screen(shown).endsWith(PROMPT);
+
+/** Waits for what another process does. */
+export async function until(done: () => boolean | undefined): Promise<void> {
+  for (let tries = 0; !done(); tries++) {
+    if (tries > 1500) throw new Error("waited too long");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
 
 export interface WorldOptions {
   /** Merged over the Policy of the test. */
@@ -176,8 +201,8 @@ export async function world(options: WorldOptions = {}) {
     };
   }
 
-  /** What Orca was asked to open for Workers. */
-  const terminals = () => {
+  /** Every terminal Orca was asked to open, oldest first. */
+  const opened = () => {
     const created = join(orcaDir, "created");
     if (!existsSync(created)) return [];
     return readFileSync(created, "utf8")
@@ -185,7 +210,63 @@ export async function world(options: WorldOptions = {}) {
       .split("\n")
       .map((handle) => {
         const file = join(orcaDir, `${handle}.json`);
-        const { worktree, command } = JSON.parse(readFileSync(file, "utf8"));
+        return { handle, file, ...JSON.parse(readFileSync(file, "utf8")) };
+      });
+  };
+
+  /** The terminals of Gates. What the program shows is read, and lines are typed into it. */
+  const gates = () =>
+    opened()
+      .filter((terminal) => terminal.input !== undefined)
+      .map(({ handle, file, pid, title, worktree, command, input, output }) => ({
+        handle: handle as string,
+        title: title as string,
+        worktree: worktree as string,
+        command: command as string,
+        closed: () => existsSync(`${file}.closed`),
+        alive: () => processesWith(command.match(/'--id' '([^']+)'/)[1]).includes(pid),
+        shown: () => readFileSync(output, "utf8"),
+        type(line: string): void {
+          // Not waiting: a program that has ended reads nothing, and the test must not hang.
+          const pipe = openSync(input, constants.O_WRONLY | constants.O_NONBLOCK);
+          writeSync(pipe, `${line}\n`);
+          closeSync(pipe);
+        },
+        /** The tab is closed by the human, with no answer. */
+        closeTab(): void {
+          process.kill(-pid, "SIGHUP");
+          writeFileSync(`${file}.closed`, "");
+        },
+      }));
+
+  /** The latest Gate terminal, once its program waits for a line. */
+  async function gate(count = gates().length || 1) {
+    await until(() => gates().length >= count && asking(gates()[count - 1]?.shown()));
+    return gates()[count - 1] as ReturnType<typeof gates>[number];
+  }
+
+  /** Types into the latest Gate terminal, each line once the program asks for it. */
+  async function answer(...lines: string[]) {
+    const terminal = await gate();
+    for (const line of lines) {
+      await until(() => asking(terminal.shown()));
+      const before = screen(terminal.shown()).length;
+      terminal.type(line);
+      // Until the program has answered back, or ended.
+      await until(
+        () =>
+          !terminal.alive() ||
+          (asking(terminal.shown()) && screen(terminal.shown()).length > before),
+      );
+    }
+    return terminal;
+  }
+
+  /** What Orca was asked to open for Workers. */
+  const terminals = () =>
+    opened()
+      .filter((terminal) => terminal.input === undefined)
+      .map(({ file, worktree, command }) => {
         const launchFile = (command as string).match(/'([^']*launch\.json)'/)?.[1] as string;
         return {
           worktree: worktree as string,
@@ -199,7 +280,6 @@ export async function world(options: WorldOptions = {}) {
           },
         };
       });
-  };
 
   /** The files of the Job brief that the Worker in the n-th terminal was given. */
   const brief = (n = 0) => {
@@ -253,6 +333,9 @@ export async function world(options: WorldOptions = {}) {
     onGitHub,
     start,
     terminals,
+    gates,
+    gate,
+    answer,
     brief,
     runs: runsOf,
     ticket,

@@ -199,7 +199,7 @@ ${result("done", "Changed the config.")}`);
     expect(w.github.pulls).toHaveLength(1);
   });
 
-  test("stops a blocked Job without a push or a PR", async () => {
+  test("opens a Gate for a blocked Job, without a push or a PR", async () => {
     const w = await world();
     w.script(`set -e\necho x > x && git add x && git commit -qm x
 ${result("blocked", "Which colour?")}`);
@@ -208,7 +208,7 @@ ${result("blocked", "Which colour?")}`);
     await router.idle();
     await router.tick();
 
-    expect(w.reports(1).at(-1)).toMatch(/Build: the Job is stopped[\s\S]*Which colour\?/);
+    expect(w.reports(1).at(-1)).toMatch(/Build: waiting for you at a Gate[\s\S]*Which colour\?/);
     expect(w.github.writes).toEqual(["comment #1", "comment #1"]);
     expect(w.terminals()).toHaveLength(1);
     await router.stop();
@@ -216,7 +216,7 @@ ${result("blocked", "Which colour?")}`);
     expect(w.terminals()).toHaveLength(1);
   });
 
-  test("counts a Build without a commit as a failure, and stops at the limit", async () => {
+  test("counts a Build without a commit as a failure, and opens a Gate at the limit", async () => {
     const w = await world({ policy: { limits: { attempts: 2 } } });
     w.script(result("done", "Nothing to do."));
     w.ticket(1);
@@ -228,7 +228,7 @@ ${result("blocked", "Which colour?")}`);
 
     expect(w.terminals()).toHaveLength(2);
     expect(w.reports(1).at(-1)).toMatch(
-      /stage=build attempt=2 [\s\S]*ended without a commit[\s\S]*Failed attempts: 2/,
+      /stage=build\.gate-\w+ attempt=2 [\s\S]*ended without a commit[\s\S]*Failed attempts: 2/,
     );
     expect(w.github.pulls).toEqual([]);
   });
@@ -353,7 +353,7 @@ ${result("blocked", "Which colour?")}`);
     expect(w.github.pulls).toHaveLength(1);
   });
 
-  test("stops the Job with a report when the Outbox refuses", async () => {
+  test("opens a Gate with a report when the Outbox refuses", async () => {
     const w = await world();
     w.script(`set -e
 mkdir -p .github/workflows && echo x > .github/workflows/x.yml
@@ -363,7 +363,7 @@ ${result("done", "Changed CI.")}`);
     const router = w.start();
     await router.idle();
     await router.tick();
-    expect(w.reports(1).at(-1)).toMatch(/Publish: the Job is stopped[\s\S]*workflow files/);
+    expect(w.reports(1).at(-1)).toMatch(/Publish: waiting for you at a Gate[\s\S]*workflow files/);
     expect(w.github.pulls).toEqual([]);
     expect(w.terminals()).toHaveLength(1);
   });
@@ -495,7 +495,7 @@ ${result("done", `See ${paths}`)}`);
     expect(w.github.pulls).toHaveLength(1);
   });
 
-  test("stops a Job whose reports GitHub refuses, and takes the next one", async () => {
+  test("opens a Gate for a Job whose reports GitHub refuses, and takes the next one", async () => {
     const w = await world();
     const matches = (request: string) => request.includes("/issues/1/comments");
     w.github.settings.outage = { status: 410, matches };
@@ -542,10 +542,25 @@ ${result("done", `See ${paths}`)}`);
       const failed = w.github.requests.filter(
         (request) => request.status === 502 && request.path.endsWith(end),
       );
-      // A report of the stop, when it cannot be sent either, gets as many tries.
-      expect(failed).toHaveLength(12);
+      // A report of the Gate, when it cannot be sent either, gets as many tries, and no more.
+      if (end !== "/pulls") {
+        const tries = () =>
+          w.github.requests.filter(
+            (request) => request.status === 502 && request.path.endsWith(end),
+          ).length;
+        expect(failed.length).toBeGreaterThanOrEqual(12);
+        for (let tick = 0; tick < 15 && tries() < 24; tick++) await router.tick(3_600_000);
+        for (let tick = 0; tick < 2; tick++) await router.tick(3_600_000);
+        expect(tries()).toBe(24);
+      } else {
+        expect(failed).toHaveLength(12);
+      }
+      // The Gate opens although GitHub refuses its report.
+      expect(w.gates().filter((gate) => !gate.closed())).toHaveLength(1);
       if (end === "/pulls") expect(w.reports(1).at(-1)).toContain("GitHub kept failing");
     },
+    // Some fifty polls, each with real git and processes.
+    120_000,
   );
 
   test("counts a push that GitHub refuses as a failure", async () => {
@@ -556,7 +571,9 @@ ${result("done", `See ${paths}`)}`);
     await router.idle();
     await router.tick();
     await router.tick();
-    expect(w.reports(1).at(-1)).toMatch(/Publish: the Job is stopped[\s\S]*Failed attempts: 3/);
+    expect(w.reports(1).at(-1)).toMatch(
+      /Publish: waiting for you at a Gate[\s\S]*Failed attempts: 3/,
+    );
     expect(router.log()).not.toContain("ghs_");
   });
 
@@ -579,7 +596,7 @@ ${result("done", `See ${paths}`)}`);
     writeFileSync(join(w.checkout, ".git", "shallow"), `${head}\n`);
     w.ticket(1);
     await w.start().idle();
-    expect(w.reports(1).at(-1)).toMatch(/Prepare: the Job is stopped[\s\S]*shallow/);
+    expect(w.reports(1).at(-1)).toMatch(/Prepare: waiting for you at a Gate[\s\S]*shallow/);
     expect(w.worktreeCreations()).toEqual([]);
   });
 

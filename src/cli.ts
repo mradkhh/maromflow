@@ -6,6 +6,7 @@ const USAGE = `Usage: maromflow <command>
 
 Commands:
   run            Take labelled tickets to draft pull requests (--help for more)
+  gate           Show a Gate and take its answer (the Router starts it)
   run-worker     Run one Worker in the sandbox (--help for its options)
   outbox-check   Check the GitHub App against a throwaway repo (--help for more)
 
@@ -23,6 +24,10 @@ async function main(args: string[]): Promise<number> {
   if (args[0] === "run") {
     const { routerCommand } = await import("./router/command.ts");
     return routerCommand(args.slice(1));
+  }
+  if (args[0] === "gate") {
+    const { gateCommand } = await import("./gate/program.ts");
+    return gateCommand(args.slice(1));
   }
   if (args[0] === "run-worker") {
     const { runWorkerCommand } = await import("./worker/command.ts");

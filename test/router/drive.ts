@@ -28,11 +28,13 @@ try {
       sleep: (ms, signal) =>
         new Promise<void>((resolve) => {
           until = now + ms;
+          const abort = () => wake?.();
           wake = () => {
             wake = undefined;
+            signal.removeEventListener("abort", abort);
             resolve();
           };
-          signal.addEventListener("abort", () => wake?.(), { once: true });
+          signal.addEventListener("abort", abort, { once: true });
           sleeping();
         }),
     },

@@ -342,6 +342,20 @@ export function createOutbox(settings: OutboxSettings) {
         return inTurn(() => postOnce(issue, { kind: "report", job: id, stage, attempt }, safe));
       },
 
+      /** Takes a label off the Job's issue. One that is not there counts as taken off. */
+      removeLabel(label: string): Promise<{ sent: boolean }> {
+        return inTurn(async () => {
+          const path = `${repoPath}/issues/${issue}/labels/${encodeURIComponent(label)}`;
+          try {
+            await github.request("DELETE", path);
+            return { sent: true };
+          } catch (error) {
+            if (error instanceof GitHubError && error.status === 404) return { sent: false };
+            throw error;
+          }
+        });
+      },
+
       /** Any comment that is not a Stage report on the Job's issue needs a Gate's answer. */
       async comment(
         request: Attempt & { issue: number; text: string },
