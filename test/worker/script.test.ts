@@ -33,7 +33,13 @@ afterAll(() => {
 });
 
 async function listen(server: Server, host = "127.0.0.1") {
-  await new Promise<void>((done) => server.listen(0, host, done));
+  // On `::1` alone, a server of another test may have the same number on 127.0.0.1, which is tried
+  // first. So the number comes from below those the system gives out.
+  const port = host === "::1" ? 20_000 + (process.pid % 10_000) : 0;
+  await new Promise<void>((done, failed) => {
+    server.once("error", failed);
+    server.listen(port, host, done);
+  });
   cleanup.push(() => server.close());
   return (server.address() as { port: number }).port;
 }
