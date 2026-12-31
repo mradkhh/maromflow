@@ -47,7 +47,17 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
 
 `app.keyFile`, `effort`, `stages.fix`, `stages.review`, `escalation`, `overrides` and `limits` may be left out; the values shown for `app.keyFile`, `limits` and `escalation.after` are the defaults. There is no default model: without `stages.fix` or `stages.review`, that Worker is run as `stages.build`. `scriptSeconds` is the time limit of one run of the install or verify command; left out, it is `stageMinutes`.
 
-**Escalation** moves a failing fix loop to a stronger model before the Gate. With `escalation`, a loop [ends](#review) like this: `after` failures, then one more fix Worker run as `escalation`, then the Gate. With the default, 2, that is two failures, one attempt on the stronger model, and the Gate. `limits.attempts` then no longer counts in the two fix loops. Without `escalation` nothing is escalated, and a fix loop ends at `limits.attempts`. Only the fix Worker changes: Build and Review are never escalated.
+**Escalation** moves a failing fix loop to a stronger model before the Gate. With `escalation`, a loop [ends](#review) like this: `after` failures, then one more fix Worker run as `escalation`, then the Gate. With the default, 2, that is two failures, one attempt on the stronger model, and the Gate. `limits.attempts` then no longer counts in the two fix loops. Only the fix Worker changes: Build and Review are never escalated, and neither is a redraft.
+
+**Escalation is off until your Policy names a model for it**, since maromflow picks no model. Without `escalation` nothing is escalated, and a fix loop ends at `limits.attempts`. The author's Policy, which the [spec](https://github.com/mradkhh/maromflow/issues/14) gives as the defaults, has Build and fix on Sonnet and Review on Opus, all at medium effort, and Opus after two failures:
+
+```json
+"stages": {
+  "build": { "model": "sonnet", "effort": "medium" },
+  "review": { "model": "opus", "effort": "medium" }
+},
+"escalation": { "model": "opus", "effort": "medium", "after": 2 }
+```
 
 **Override labels.** A label named under `overrides`, put on a Job's issue, has every Worker of that Job (Build, fix and Review) run with its model and effort, in place of the Policy's. Leaving `effort` out means no effort is passed. Escalation does not replace an Override: the loop still ends after the same number of failures, but the last attempt runs on your label's model. The labels are read when each Worker starts, so a change counts from the next Worker on. Two Override labels that disagree stop the Job at a Gate: take one off and answer `retry`. Label names count without regard to case. Whoever may set a label on the issue can set an Override.
 
@@ -111,7 +121,9 @@ A Review changes nothing. If its Worker commits on the Job's branch, the Stage h
 
 A loop ends at its Gate when its count reaches `limits.attempts`, or with [Escalation](#running-the-router) at `escalation.after` + 1. A count starts anew only when you answer `retry` or end a Hold at a failure Gate, so no loop runs for ever, also when each Review finds something new. A usage limit, a restart and a Stage that could not run at all are not counted here; `limits.attempts` bounds the last of these for each Stage.
 
-To tell a Review that a finding is wrong, comment on the issue (every later Worker reads your comments) or answer the Gate with `retry <note>`, which the fix Worker gets.
+To dismiss a finding, answer the Gate with `retry <note>` and say why: the fix Worker may then change nothing, and the next Review reads your note. A comment on the issue reaches every later Worker too.
+
+The report on the issue holds as many findings as GitHub takes in one comment, and says how many are left out; the fix Worker gets all of them. When the branch on GitHub holds commits that maromflow has not checked, no pull request is opened or changed: a Gate says which commit is there.
 
 ## Gates
 
@@ -124,9 +136,11 @@ The Gate is a small program without an LLM in a terminal of the Job's Orca workt
 | Answer         | What happens                                                                                                                          |
 | :------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
 | `retry` (`r`)  | Failures are counted anew and the Stage runs again. After Verify or Fix, Verify runs again, as you may have repaired what it runs on. |
-| `retry <note>` | A Worker gets your note: Build again after Build, otherwise a fix Worker. The note is kept until a Worker that had it ends "done".    |
+| `retry <note>` | A Worker gets your note: Build again after Build, the Review again when a Review stopped with nothing open, otherwise a fix Worker.   |
 | `hold` (`h`)   | The entry label is removed. Put it back and the Job goes on, as after `retry`.                                                        |
 | `stop` (`s`)   | After a `yes`: the label is removed and the Job is over.                                                                              |
+
+Your note is kept until a Review has given its verdict, so the Review reads it too. A fix Worker that has your note may end without a commit once, and the Job goes on to Verify and Review: that is how you dismiss a finding, or say there is nothing left to do. A second empty fix on the same note counts as a failure.
 
 The issue gets a report that the Job waits and why, and then which of the three you answered. Your note is not posted. A typed line holds at most 4094 bytes, which is what a terminal takes; a longer one is refused. Lines pasted together are joined into one note. A Gate stays open while Orca or the Router is down, and its terminal opens again if it is gone, also when you close the tab.
 
