@@ -14,6 +14,8 @@ export interface JobState {
   attempt: number;
   failures: number;
   limitHits: number;
+  /** Outages that this Job's work met, since it last got through. */
+  outages?: number;
   /** No attempt before this time, in milliseconds since 1970. */
   notBefore?: number;
   /** The summary of Build, for the pull request. */
@@ -30,7 +32,13 @@ export const jobDir = (configDir: string, issue: number) => join(configDir, "job
 export function readJob(configDir: string, issue: number): JobState | undefined {
   const path = join(jobDir(configDir, issue), "state.json");
   try {
-    return JSON.parse(readFileSync(path, "utf8")) as JobState;
+    const job = JSON.parse(readFileSync(path, "utf8")) as Partial<JobState> | null;
+    const known =
+      ["open", "done", "stopped"].includes(job?.status ?? "") &&
+      ["prepare", "build", "publish"].includes(job?.stage ?? "") &&
+      typeof job?.branch === "string";
+    if (!known) throw new Error("it does not hold a Job");
+    return job as JobState;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new Error(`cannot read the Job state ${path}: ${(error as Error).message}`);

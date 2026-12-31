@@ -71,6 +71,9 @@ export function readPolicy(configDir: string): Policy {
   // A timer holds at most this many minutes.
   if (stageMinutes > 35_000) f.fail("limits.stageMinutes", "is too large");
 
+  const pollSeconds = f.count(limits.pollSeconds, "limits.pollSeconds", 120);
+  if (pollSeconds > 2_000_000) f.fail("limits.pollSeconds", "is too large");
+
   return {
     repository,
     checkout,
@@ -86,7 +89,7 @@ export function readPolicy(configDir: string): Policy {
       ...(build.effort !== undefined && { effort: f.text(build.effort, "stages.build.effort") }),
     },
     stageTimeLimitMs: stageMinutes * 60_000,
-    pollMs: f.count(limits.pollSeconds, "limits.pollSeconds", 120) * 1000,
+    pollMs: pollSeconds * 1000,
     attempts: f.count(limits.attempts, "limits.attempts", 3),
     limitRetries: f.count(limits.limitRetries, "limits.limitRetries", 5, 0),
     limitWaitMs: f.count(limits.limitWaitMinutes, "limits.limitWaitMinutes", 30) * 60_000,

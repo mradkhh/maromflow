@@ -1,5 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, test } from "vitest";
@@ -295,9 +304,13 @@ ${result("blocked", "Which colour?")}`);
     w.ticket(1);
     const router = w.start();
     await router.idle();
+    const start = w.github.branchHead("main")?.slice(0, 7);
+    // The base moves before the next attempt, which finds the worktree there.
+    w.onGitHub("main", { "later.txt": "later\n" });
     await router.tick();
     expect(w.worktreeCreations()).toHaveLength(1);
     expect(w.github.pulls).toMatchObject([{ head: BRANCH }]);
+    expect(w.reports(1)[0]).toContain(`at \`${start}\``);
   });
 
   test("publishes after an outage of GitHub without a second Build", async () => {
@@ -317,8 +330,8 @@ ${result("blocked", "Which colour?")}`);
     w.github.settings.outage = undefined;
     // And when the answer to the call that opened it is lost.
     w.github.loseAnswer((request) => request.method === "POST" && request.path.endsWith("/pulls"));
-    await next.tick();
-    await next.tick();
+    await next.tick(3_600_000);
+    await next.tick(3_600_000);
     expect(w.github.pulls).toHaveLength(1);
     expect(w.terminals()).toHaveLength(1);
     expect(w.reports(1).at(-1)).toContain("Publish: done");
@@ -363,6 +376,9 @@ ${result("done", "Changed CI.")}`);
     ].join("\n");
     w.script(`set -e
 base=$(git rev-parse HEAD)
+echo c > clean.txt && git add -A
+git commit -qm "fix(auth): Map<string, number>" -m "Signed-off-by: Ada <ada@example.com>"
+git rev-parse HEAD > "$OUT/clean"
 git checkout -qb side && echo s > side.txt && git add -A && git commit -qm "A plain message"
 git checkout -q - && echo w > work.txt && git add -A
 GIT_AUTHOR_NAME=Ada GIT_AUTHOR_EMAIL=ada@example.com GIT_AUTHOR_DATE="@1000000000 +0500" \\
@@ -385,7 +401,10 @@ ${result("done", "Done.")}`);
       hostGit(w.github.bare, "log", "--topo-order", format, `${base}..${branch}`);
     expect(log("--format=%T %an %ae %ad %cd")).toBe(readFileSync(join(out, "made"), "utf8").trim());
     const messages = log("--format=%B");
-    expect(messages).not.toMatch(/@octocat|fix:|Fixes #|closes #|repo#3|\/\/github\.com|<!--/);
+    expect(messages).not.toMatch(/@octocat|#1|#3|\/\/github\.com|<!-- maromflow:/);
+    // A commit with nothing to break is the very commit the Worker made.
+    const clean = readFileSync(join(out, "clean"), "utf8").trim();
+    expect(log("--format=%H").split("\n")).toContain(clean);
     expect(messages.replaceAll("\u200B", "")).toContain("fix: widgets, ask @octocat");
     expect(messages).toContain("A plain message");
     expect(log("--format=%P").split("\n")[0]?.split(" ")).toHaveLength(2);
@@ -393,6 +412,236 @@ ${result("done", "Done.")}`);
     expect(hostGit(w.github.bare, "merge-base", "main", branch)).toBe(base);
     expect(hostGit(w.checkout, "rev-parse", branch)).toBe(w.github.branchHead(branch));
   });
+
+  test("drops signatures and other encodings from the commits it rewrites", async () => {
+    const w = await world();
+    w.script(`set -e
+# Adds header lines after the committer of HEAD.
+headers() {
+  git cat-file commit HEAD | awk -v add="$1" '{print} /^committer / {print add}' > "$OUT/commit"
+  git update-ref HEAD "$(git hash-object -t commit -w "$OUT/commit")"
+}
+echo a > a && git add -A && git commit -qm "Ask @octocat"
+headers "$(printf 'gpgsig -----BEGIN PGP SIGNATURE-----\\n abc\\n -----END PGP SIGNATURE-----')"
+echo b > b && git add -A && git commit -qm "Plain"
+headers "encoding ISO-8859-1"
+${result("done", "Done.")}`);
+    w.ticket(1);
+    await w.start().idle();
+    const commit = (name: string) => hostGit(w.github.bare, "cat-file", "commit", name);
+    expect(commit(`${BRANCH}~1`)).not.toContain("gpgsig");
+    expect(commit(`${BRANCH}~1`)).not.toContain("PGP");
+    expect(commit(BRANCH)).not.toContain("encoding");
+    expect(commit(BRANCH)).toContain("Plain");
+  });
+
+  test("sends no folder of this machine to GitHub", async () => {
+    const w = await world();
+    const paths = `${w.checkout}/a ${w.configDir}/b ${homedir()}/c`;
+    w.script(`set -e
+echo x > x && git add -A && git commit -qm 'See ${paths}'
+${result("done", `See ${paths}`)}`);
+    w.ticket(1);
+    await w.start().idle();
+    const sent = [
+      w.github.pulls[0]?.body ?? "",
+      w.reports(1).join("\n"),
+      hostGit(w.github.bare, "log", "-1", "--format=%B", BRANCH),
+    ];
+    for (const text of sent.map((made) => made.replaceAll("\u200B", ""))) {
+      expect(text).toContain("<checkout>/a <maromflow>/b ~/c");
+      expect(text).not.toContain(homedir());
+    }
+  });
+
+  test("gives the Worker the time limit of the Policy", async () => {
+    const w = await world({ policy: { limits: { stageMinutes: 5 } } });
+    w.ticket(1);
+    const before = Date.now();
+    await w.start().idle();
+    const deadline = w.terminals()[0]?.launch.deadline ?? 0;
+    expect(deadline).toBeGreaterThanOrEqual(before + 5 * 60_000);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
+  });
+
+  test("hides the config folder and the App's key from the Worker", async () => {
+    const w = await world();
+    const key = join(w.root, "elsewhere.pem");
+    copyFileSync(join(w.configDir, "github-app.pem"), key);
+    chmodSync(key, 0o600);
+    const file = join(w.configDir, "policy.json");
+    const policy = JSON.parse(readFileSync(file, "utf8"));
+    policy.app.keyFile = key;
+    writeFileSync(file, JSON.stringify(policy));
+    w.ticket(1);
+    await w.start().idle();
+    const hidden = w.terminals()[0]?.launch.settings.filesystem.denyRead;
+    expect(hidden).toEqual(expect.arrayContaining([w.configDir, key]));
+  });
+
+  test("starts no next Stage once Orca has closed", async () => {
+    const w = await world();
+    w.script(`touch '${join(w.orcaDir, "closed")}'\n${WORK}`);
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    await router.tick();
+    expect(w.reports(1).at(-1)).toContain("Build: done");
+    expect(w.github.pulls).toEqual([]);
+    w.orcaClosed(false);
+    await router.tick();
+    expect(w.github.pulls).toHaveLength(1);
+  });
+
+  test("stops a Job whose reports GitHub refuses, and takes the next one", async () => {
+    const w = await world();
+    const matches = (request: string) => request.includes("/issues/1/comments");
+    w.github.settings.outage = { status: 410, matches };
+    w.ticket(1);
+    w.ticket(2);
+    const router = w.start();
+    await router.idle();
+    await router.tick();
+    expect(w.github.pulls.map((pull) => pull.head)).toEqual(["maromflow/2-ticket-2"]);
+    expect(router.log()).toContain("#1: the Stage report cannot be sent");
+    expect(w.terminals()).toHaveLength(1);
+  });
+
+  test.each([
+    ["opening its PR", "POST", "/pulls"],
+    ["posting its report", "POST", "/issues/1/comments"],
+  ])(
+    "gives up on a Job that GitHub keeps failing when %s, and takes the next one",
+    async (_, method, end) => {
+      const w = await world();
+      const matches = (request: string, body: Record<string, unknown>) =>
+        request.startsWith(method) &&
+        request.endsWith(end) &&
+        (end !== "/pulls" || String(body.head).includes("/1-"));
+      const down = { status: 502, matches };
+      w.github.settings.outage = down;
+      w.ticket(1);
+      w.ticket(2);
+      let router = w.start();
+      await router.idle();
+      for (let tick = 0; tick < 4; tick++) await router.tick(3_600_000);
+      // An outage of all of GitHub counts against no Job.
+      w.github.settings.outage = { status: 500 };
+      for (let tick = 0; tick < 15; tick++) await router.tick(3_600_000);
+      w.github.settings.outage = down;
+      // The count goes on in a new Router.
+      await router.stop();
+      router = w.start();
+      await router.idle();
+      for (let tick = 0; tick < 30 && w.github.pulls.length === 0; tick++) {
+        await router.tick(3_600_000);
+      }
+      expect(w.github.pulls.map((pull) => pull.head)).toEqual(["maromflow/2-ticket-2"]);
+      const failed = w.github.requests.filter(
+        (request) => request.status === 502 && request.path.endsWith(end),
+      );
+      // A report of the stop, when it cannot be sent either, gets as many tries.
+      expect(failed).toHaveLength(12);
+      if (end === "/pulls") expect(w.reports(1).at(-1)).toContain("GitHub kept failing");
+    },
+  );
+
+  test("counts a push that GitHub refuses as a failure", async () => {
+    const w = await world();
+    w.github.settings.rejectPush = true;
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    await router.tick();
+    await router.tick();
+    expect(w.reports(1).at(-1)).toMatch(/Publish: the Job is stopped[\s\S]*Failed attempts: 3/);
+    expect(router.log()).not.toContain("ghs_");
+  });
+
+  test("stops at once when Orca numbers the name, and deletes nothing", async () => {
+    const w = await world();
+    mkdirSync(join(w.root, "workspaces", "maromflow-widgets-1"), { recursive: true });
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    await router.tick();
+    expect(w.worktreeCreations()).toHaveLength(1);
+    expect(w.reports(1).at(-1)).toContain("`maromflow-widgets-1-2`");
+    expect(router.log()).toContain(join("workspaces", "maromflow-widgets-1-2"));
+    expect(hostGit(w.checkout, "rev-parse", `${BRANCH}-2`)).toBeTruthy();
+  });
+
+  test("refuses a shallow checkout before it makes anything", async () => {
+    const w = await world();
+    const head = hostGit(w.checkout, "rev-parse", "HEAD");
+    writeFileSync(join(w.checkout, ".git", "shallow"), `${head}\n`);
+    w.ticket(1);
+    await w.start().idle();
+    expect(w.reports(1).at(-1)).toMatch(/Prepare: the Job is stopped[\s\S]*shallow/);
+    expect(w.worktreeCreations()).toEqual([]);
+  });
+
+  test("skips a Job whose state it cannot read, and never starts it anew", async () => {
+    const w = await world();
+    for (const [number, content] of [
+      [1, "{"],
+      [2, "null"],
+    ] as const) {
+      mkdirSync(join(w.configDir, "jobs", String(number)), { recursive: true });
+      writeFileSync(join(w.configDir, "jobs", String(number), "state.json"), content);
+      w.ticket(number);
+    }
+    w.ticket(3);
+    const router = w.start();
+    await router.idle();
+    await router.tick();
+    expect(w.github.pulls.map((pull) => pull.head)).toEqual(["maromflow/3-ticket-3"]);
+    expect(router.log()).toContain("#1 is skipped");
+    expect(router.log()).toContain("#2 is skipped");
+    expect(w.worktreeCreations()).toHaveLength(1);
+  });
+
+  test("says why the network failed", async () => {
+    const w = await world();
+    w.github.loseAnswer((request) => request.path === `/api/repos/${w.github.repository}`);
+    const router = w.start();
+    await router.idle();
+    expect(router.log()).toMatch(/fetch failed \(.+\)/);
+  });
+
+  test("names the kept commits after a usage limit", async () => {
+    const w = await world();
+    w.script("echo x > x && git add -A && git commit -qm x; exit 42");
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    expect(router.log()).toContain("its commits are kept at refs/maromflow/");
+  });
+
+  test("sends text that GitHub can store", async () => {
+    const w = await world();
+    w.script(`set -e
+echo x > x && git add -A && git commit -qm x
+cat > "$RESULT" <<'END'
+{"status":"done","summary":"a\\u0000b\\ud800c"}
+END`);
+    w.ticket(1);
+    await w.start().idle();
+    for (const text of [w.github.pulls[0]?.body ?? "", ...w.reports(1)]) {
+      expect(text).not.toContain("\0");
+      expect(text.isWellFormed()).toBe(true);
+    }
+    expect(w.github.pulls[0]?.body).toContain("ab\ufffdc");
+  });
+
+  test.each(["1000000000000", "Infinity", "soon"])(
+    "does not sleep for a retry-after of %s",
+    async (after) => {
+      const w = await world();
+      w.github.settings.outage = { status: 429, headers: { "retry-after": after } };
+      expect(await w.start().idle()).toBe(120_000);
+    },
+  );
 
   test("ends the running Worker on a signal, and goes on with the Job later", async () => {
     const w = await world({ policy: { limits: { attempts: 1 } } });
@@ -428,6 +677,7 @@ ${result("done", "Done.")}`);
     [{ stages: { build: {} } }, '"stages.build.model" must be a non-empty string'],
     [{ limits: { pollSecond: 1 } }, '"limits.pollSecond" is not a known field'],
     [{ tokenFile: "none" }, '"tokenFile" must be a file'],
+    [{ limits: { pollSeconds: 3_000_000 } }, '"limits.pollSeconds" is too large'],
   ])("refuses a wrong Policy and names the field: %j", async (policy, message) => {
     const w = await world({ policy });
     const cli = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
@@ -453,5 +703,21 @@ ${result("done", "Read the brief.")}`);
     await w.start().idle();
     expect(hostGit(w.github.bare, "show", `${BRANCH}:seen.txt`)).toContain("# Issue #1: Ticket 1");
     expect(hostGit(w.github.bare, "show", `${BRANCH}:seen.txt`)).not.toContain("writable");
+  });
+});
+
+/** A folder outside those the sandbox hides as a whole. CI makes one. */
+const outside = process.env.MAROMFLOW_TEST_OUTSIDE;
+
+describe.skipIf(sandboxMissing || !outside)("a config folder outside the hidden folders", () => {
+  test("is hidden from the Worker all the same", { timeout: 60_000 }, async () => {
+    const w = await world({ sandbox: true, configUnder: outside as string });
+    w.script(`set -e
+if cat '${join(w.configDir, "policy.json")}' 2>/dev/null; then exit 7; fi
+cp "$BRIEF/issue.md" seen.txt && git add -A && git commit -qm seen
+${result("done", "Looked.")}`);
+    w.ticket(1);
+    await w.start().idle();
+    expect(w.github.pulls).toHaveLength(1);
   });
 });

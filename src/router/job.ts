@@ -2,9 +2,16 @@
 import { OutboxRefusal } from "../outbox/index.ts";
 import { orcaRunning } from "../worker/orca.ts";
 import type { Clock } from "./clock.ts";
-import { isTransient } from "./errors.ts";
+import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
 import { type Ended, publicText, STAGES, type StageContext } from "./stages.ts";
 import { type JobState, saveJob } from "./state.ts";
+
+/**
+ * How often one Job's work may meet an outage while polling still works, before the Job stops.
+ * With the growing waits that is some eight hours.
+ */
+const MAX_OUTAGES = 12;
+const MAX_OUTAGE_WAIT_MS = 60 * 60_000;
 
 /** "finished": the Job is done or stopped. "wait": it goes on at a later poll. */
 export async function advanceJob(
@@ -20,14 +27,40 @@ export async function advanceJob(
     log(`#${job.issue}: ${title} stops the Job`);
   };
 
+  /** Waits longer after each outage. False when there were too many. */
+  const backOff = (error: unknown): boolean => {
+    job.outages = (job.outages ?? 0) + 1;
+    log(`#${job.issue}: ${explain(error)}; outage ${job.outages} of ${MAX_OUTAGES}`);
+    if (job.outages >= MAX_OUTAGES) return false;
+    const wait = Math.min(policy.pollMs * 2 ** (job.outages - 1), MAX_OUTAGE_WAIT_MS);
+    job.notBefore = clock.now() + wait;
+    save();
+    return true;
+  };
+  /** A rate limit or a refused token is about every Job: the Router waits, and counts nothing. */
+  const passOn = (error: unknown) => {
+    if (isRateLimit(error) || isTokenError(error)) throw error;
+  };
+
   while (!signal.aborted) {
+    if (job.status !== "open") return "finished";
+    if (job.notBefore !== undefined && clock.now() < job.notBefore) return "wait";
     if (job.report) {
-      await sendReport(context, job, job.report);
+      try {
+        await sendReport(context, job, job.report);
+      } catch (error) {
+        passOn(error);
+        if (isTransient(error) && backOff(error)) return "wait";
+        // It cannot be sent, and the Jobs behind this one must not wait for it.
+        log(
+          `#${job.issue}: the Stage report cannot be sent: ${explain(error)}; the Job is stopped`,
+        );
+        job.status = "stopped";
+        delete job.report;
+      }
       save();
       continue;
     }
-    if (job.status !== "open") return "finished";
-    if (job.notBefore !== undefined && clock.now() < job.notBefore) return "wait";
     // A Stage starts only while Orca is open. The Router logs that.
     if (!(await orcaRunning(context.orcaBin))) return "wait";
 
@@ -40,12 +73,19 @@ export async function advanceJob(
     try {
       ended = await stage.run(context, job);
     } catch (error) {
-      if (isTransient(error)) throw error;
+      passOn(error);
       const { message } = error as Error;
-      ended =
-        error instanceof OutboxRefusal
-          ? { kind: "stop", why: message }
-          : { kind: "failed", why: "maromflow met an error.", detail: message };
+      if (isTransient(error)) {
+        if (backOff(error)) return "wait";
+        // The report of the stop gets tries of its own.
+        job.outages = 0;
+        ended = { kind: "stop", why: "GitHub kept failing. maromflow's log has the details." };
+      } else {
+        ended =
+          error instanceof OutboxRefusal
+            ? { kind: "stop", why: message }
+            : { kind: "failed", why: "maromflow met an error.", detail: explain(error) };
+      }
     }
     if (ended.kind === "failed") {
       // A signal to the whole process group also ends the commands a Stage runs.
@@ -59,6 +99,7 @@ export async function advanceJob(
       case "interrupted":
         return "wait";
       case "done":
+        job.outages = 0;
         if (ended.summary !== undefined) job.summary = ended.summary;
         job.report = {
           text: `**maromflow** ${stage.title}: done\n\n${ended.report}`,
@@ -100,16 +141,9 @@ async function sendReport(
   report: NonNullable<JobState["report"]>,
 ): Promise<void> {
   const { stage, attempt } = job;
-  try {
-    await context.outbox.stageReport({ stage, attempt, text: report.text });
-  } catch (error) {
-    if (!(error instanceof OutboxRefusal)) throw error;
-    context.log(`#${job.issue}: the Stage report was refused: ${error.message}`);
-    job.status = "stopped";
-    delete job.report;
-    return;
-  }
+  await context.outbox.stageReport({ stage, attempt, text: report.text });
   delete job.report;
+  job.outages = 0;
   if (report.next === "done" || report.next === "stopped") {
     job.status = report.next;
     context.log(`#${job.issue}: the Job is ${report.next}`);

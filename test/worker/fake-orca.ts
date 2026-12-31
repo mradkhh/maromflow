@@ -35,13 +35,18 @@ if (group === "worktree") {
   appendFileSync(join(dir, "worktrees"), `${JSON.stringify(process.argv.slice(3))}\n`);
   const repo = flag("--repo").replace(/^path:/, "");
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
-  // As Orca does: a taken branch name gets a number.
+  // As Orca does: a taken folder or branch name gets a number, and both do.
   let branch = flag("--branch");
+  let path = join(dir, "..", "workspaces", flag("--name"));
+  let taken = existsSync(path);
   try {
     git("rev-parse", "--verify", "--quiet", `refs/heads/${branch}`);
-    branch = `${branch}-2`;
+    taken = true;
   } catch {}
-  const path = join(dir, "..", "workspaces", flag("--name"));
+  if (taken) {
+    branch = `${branch}-2`;
+    path = `${path}-2`;
+  }
   git("worktree", "add", "-q", "-b", branch, path, flag("--base-branch"));
   // As when the answer is lost: the worktree is there and the caller does not know.
   if (existsSync(join(dir, "lose-worktree"))) {

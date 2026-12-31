@@ -1,10 +1,11 @@
 /** The three Stages of this chain: what each does, and how it ended. */
 import { homedir } from "node:os";
+import { basename } from "node:path";
 import { git, gitAsk, gitOk } from "../outbox/git.ts";
 import type { GitHubClient } from "../outbox/github.ts";
 import type { JobOutbox } from "../outbox/index.ts";
 import { readMarker } from "../outbox/marker.ts";
-import { neutralise } from "../outbox/neutralise.ts";
+import { neutraliseCommit } from "../outbox/neutralise.ts";
 import type { Policy } from "../settings/policy.ts";
 import type { RepoConfig } from "../settings/repo-config.ts";
 import type { Agent } from "../worker/agent.ts";
@@ -46,13 +47,65 @@ export function publicText(text: string, { configDir, policy }: StageContext): s
     .replaceAll(homedir(), "~");
 }
 
+async function worktrees(checkout: string): Promise<{ path: string; branch?: string }[]> {
+  const list = await gitOk(["-C", checkout, "worktree", "list", "--porcelain", "-z"]);
+  const found: { path: string; branch?: string }[] = [];
+  for (const line of list.split("\0")) {
+    if (line.startsWith("worktree ")) found.push({ path: line.slice("worktree ".length) });
+    const last = found.at(-1);
+    if (line.startsWith("branch refs/heads/") && last) {
+      last.branch = line.slice("branch refs/heads/".length);
+    }
+  }
+  return found;
+}
+
 /** The folder of the worktree that has `branch` checked out. */
 async function worktreeOf(checkout: string, branch: string): Promise<string | undefined> {
-  const list = await gitOk(["-C", checkout, "worktree", "list", "--porcelain", "-z"]);
-  let path: string | undefined;
-  for (const line of list.split("\0")) {
-    if (line.startsWith("worktree ")) path = line.slice("worktree ".length);
-    if (line === `branch refs/heads/${branch}`) return path;
+  return (await worktrees(checkout)).find((worktree) => worktree.branch === branch)?.path;
+}
+
+/**
+ * Has Orca make the worktree. Orca numbers a name that is taken: that is not the Job's worktree,
+ * and another attempt would leave one more.
+ */
+async function newWorktree(
+  context: StageContext,
+  job: JobState,
+  base: string,
+): Promise<Ended | undefined> {
+  const { checkout, repository } = context.policy;
+  const name = `maromflow-${repository.split("/")[1]}-${job.issue}`;
+  const before = new Set((await worktrees(checkout)).map((worktree) => worktree.path));
+  let failure: unknown;
+  try {
+    await createWorktree(context.orcaBin, { repo: checkout, name, branch: job.branch, base });
+  } catch (error) {
+    // The answer may be lost after the worktree was made.
+    failure = error;
+  }
+  const after = await worktrees(checkout);
+  if (!after.some((worktree) => worktree.branch === job.branch)) {
+    // Others may make worktrees at the same time: only one with this Job's name counts.
+    const other = after.find(
+      (worktree) =>
+        !before.has(worktree.path) &&
+        (basename(worktree.path).startsWith(name) || worktree.branch?.startsWith(job.branch)),
+    );
+    if (other) {
+      context.log(`#${job.issue}: Orca made ${other.path} on ${other.branch}; delete it yourself`);
+      return {
+        kind: "stop",
+        why:
+          `Orca made the worktree \`${basename(other.path)}\` on the branch ` +
+          `\`${other.branch}\`, not on \`${job.branch}\`: a name was taken. ` +
+          "maromflow deleted nothing.",
+      };
+    }
+  }
+  if (failure) throw failure;
+  if (!after.some((worktree) => worktree.branch === job.branch)) {
+    return { kind: "failed", why: `Orca made no worktree on the branch \`${job.branch}\`.` };
   }
   return undefined;
 }
@@ -60,9 +113,16 @@ async function worktreeOf(checkout: string, branch: string): Promise<string | un
 /** Makes the Job's branch and worktree. What an earlier attempt made is used again. */
 async function prepare(context: StageContext, job: JobState): Promise<Ended> {
   const { checkout } = context.policy;
+  const shallow = await gitOk(["-C", checkout, "rev-parse", "--is-shallow-repository"]);
+  if (shallow.trim() === "true") {
+    return {
+      kind: "stop",
+      why: "The checkout is a shallow clone, which cannot be published from. Run `git fetch --unshallow`.",
+    };
+  }
   const head = await context.base.fetchBranch(job.base);
+  const ref = `refs/heads/${job.branch}`;
   if ((await worktreeOf(checkout, job.branch)) === undefined) {
-    const ref = `refs/heads/${job.branch}`;
     const at = await git(["-C", checkout, "rev-parse", "--verify", "--quiet", ref]);
     if (at.code === 0) {
       // Left by an attempt that stopped midway. Orca would give a new branch another name.
@@ -75,19 +135,14 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
       }
       await gitOk(["-C", checkout, "update-ref", "-d", ref, tip]);
     }
-    await createWorktree(context.orcaBin, {
-      repo: checkout,
-      name: `maromflow-${job.issue}`,
-      branch: job.branch,
-      base: head,
-    });
-    if ((await worktreeOf(checkout, job.branch)) === undefined) {
-      return { kind: "failed", why: `Orca made no worktree on the branch \`${job.branch}\`.` };
-    }
+    const ended = await newWorktree(context, job, head);
+    if (ended) return ended;
   }
+  // A worktree of an earlier attempt may start at an older commit of the base.
+  const start = (await gitOk(["-C", checkout, "merge-base", head, ref])).trim();
   return {
     kind: "done",
-    report: `Branch \`${job.branch}\` from \`${job.base}\` at \`${head.slice(0, 7)}\`.`,
+    report: `Branch \`${job.branch}\` from \`${job.base}\` at \`${start.slice(0, 7)}\`.`,
   };
 }
 
@@ -133,16 +188,18 @@ async function build(context: StageContext, job: JobState): Promise<Ended> {
     timeLimitMs: policy.stageTimeLimitMs,
     allowedHosts: config.allowedHosts,
     hidden: [context.configDir, policy.app.keyFile],
-    commitMessage: (message) => neutralise(publicText(message, context), policy.repository),
+    commitMessage: (message) => neutraliseCommit(publicText(message, context)),
     agent: context.agent,
     orcaBin: context.orcaBin,
     ...(context.workerPollMs !== undefined && { pollMs: context.workerPollMs }),
     signal: context.signal,
   });
   if (outcome.notDeleted) log(`#${job.issue}: could not delete ${outcome.notDeleted}`);
+  if (outcome.status !== "done" && outcome.ref) {
+    log(`#${job.issue}: its commits are kept at ${outcome.ref}`);
+  }
   if (outcome.status === "limit-hit") return { kind: "limit" };
   if (outcome.status === "failed") {
-    if (outcome.ref) log(`#${job.issue}: its commits are kept at ${outcome.ref}`);
     if (outcome.files) log(`#${job.issue}: its files are kept in ${outcome.files}`);
     return outcome.reason === "interrupted"
       ? { kind: "interrupted" }

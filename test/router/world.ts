@@ -43,6 +43,8 @@ export interface WorldOptions {
   repoConfig?: object | string;
   /** Run Workers in the real sandbox. */
   sandbox?: boolean;
+  /** Where the config folder is made, in place of next to the checkout. */
+  configUnder?: string;
 }
 
 export type World = Awaited<ReturnType<typeof world>>;
@@ -60,7 +62,10 @@ export async function world(options: WorldOptions = {}) {
     mkdirSync(path);
     return path;
   };
-  const [configDir, orcaDir, scripts] = [dir("config"), dir("orca"), dir("scripts")];
+  const [orcaDir, scripts] = [dir("orca"), dir("scripts")];
+  const configDir = options.configUnder
+    ? mkdtempSync(join(options.configUnder, "maromflow-config-"))
+    : dir("config");
 
   /** Commits files to a branch of the repository on GitHub, made from `from` if it is new. */
   function onGitHub(branch: string, files: Record<string, string>, from = branch): void {
@@ -180,6 +185,8 @@ export async function world(options: WorldOptions = {}) {
           closed: existsSync(`${file}.closed`),
           launch: JSON.parse(readFileSync(launchFile, "utf8")) as {
             stageDir: string;
+            deadline: number;
+            settings: { filesystem: { denyRead: string[] } };
             allowedHosts: string[];
             argv: string[];
           },
@@ -241,6 +248,7 @@ export async function world(options: WorldOptions = {}) {
       }
       await github.close();
       rmSync(root, { recursive: true, force: true });
+      rmSync(configDir, { recursive: true, force: true });
     },
   };
   worlds.push(made);

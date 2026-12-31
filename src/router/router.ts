@@ -13,7 +13,7 @@ import { hostMatches } from "../worker/sandbox.ts";
 import { baseBranches } from "./base.ts";
 import type { Issue } from "./brief.ts";
 import { type Clock, systemClock } from "./clock.ts";
-import { askedWait } from "./errors.ts";
+import { askedWait, explain } from "./errors.ts";
 import { advanceJob } from "./job.ts";
 import { lockRouter } from "./lock.ts";
 import { branchName } from "./stages.ts";
@@ -108,9 +108,16 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     const ready: ListedIssue[] = [];
     for (const issue of issues) {
       if (issue.pull_request) continue;
-      const job = readJob(configDir, issue.number);
-      if (job?.status === "open") return [job, issue];
       const subject = `#${issue.number}`;
+      let job: JobState | undefined;
+      try {
+        job = readJob(configDir, issue.number);
+      } catch (error) {
+        // Skipped, never started anew: what it has done is not known.
+        note(subject, `${(error as Error).message}; #${issue.number} is skipped`);
+        continue;
+      }
+      if (job?.status === "open") return [job, issue];
       if (job) {
         note(subject, `#${issue.number}: its Job is ${job.status}`);
         continue;
@@ -193,7 +200,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         said.delete("error");
       } catch (error) {
         // Nothing is lost: the Job's state says where to go on.
-        note("error", `${(error as Error).message}; trying again later`);
+        note("error", `${explain(error)}; trying again later`);
         wait = Math.max(wait, askedWait(error, clock.now()));
       }
       if (!signal.aborted) await clock.sleep(wait, signal);

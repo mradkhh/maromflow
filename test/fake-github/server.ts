@@ -124,7 +124,11 @@ export async function startFakeGitHub(
     failWith: undefined as { status: number; headers: Record<string, string> } | undefined,
     /** API requests that match are answered like this and do nothing. */
     outage: undefined as
-      | { status: number; headers?: Record<string, string>; matches?: (r: string) => boolean }
+      | {
+          status: number;
+          headers?: Record<string, string>;
+          matches?: (r: string, body: Record<string, unknown>) => boolean;
+        }
       | undefined,
   };
   /** Stalled connections the client has not yet closed. */
@@ -242,7 +246,7 @@ export async function startFakeGitHub(
       return { status, body: { message: "refused" }, headers };
     }
 
-    if (settings.outage && (settings.outage.matches?.(`${method} ${path}`) ?? true)) {
+    if (settings.outage && (settings.outage.matches?.(`${method} ${path}`, body) ?? true)) {
       const { status, headers = {} } = settings.outage;
       return { status, body: { message: "unavailable" }, headers };
     }
@@ -497,9 +501,12 @@ export async function startFakeGitHub(
         ...answer.headers,
       };
       if (seen.method === "GET" && status === 200) {
-        const hash = createHash("sha1").update(`${headers.link ?? ""}\n${body}`);
-        headers.etag = `W/"${hash.digest("hex")}"`;
-        if (request.headers["if-none-match"] === headers.etag) status = 304;
+        // As GitHub does it: the ETag is of the body alone, and a 304 has no `Link`.
+        headers.etag = `W/"${createHash("sha1").update(body).digest("hex")}"`;
+        if (request.headers["if-none-match"] === headers.etag) {
+          status = 304;
+          delete headers.link;
+        }
       }
       Object.assign(seen, { status });
       response.writeHead(status, headers);
