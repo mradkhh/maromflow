@@ -330,8 +330,9 @@ describe
       const paths = [...own, late, ...ofThisMachine];
       const verify = `
         curl -s -m 5 http://127.0.0.1:${port}/ >/dev/null
-        # Every socket that can be seen at all, but for the ones of the named ports.
-        export SEEN=$({ find / -xdev -type s; find /tmp -type s; } 2>/dev/null | grep -v '/port-[0-9]*[.]sock$' | sort -u)
+        # Every socket to be seen where sockets appear, but for the ones of the named ports. The
+        # host's own are tried by their paths; the whole disk takes too long to search.
+        export SEEN=$(find /tmp /run /var /home /root /mnt /media /srv /dev -type s 2>/dev/null | grep -v '/port-[0-9]*[.]sock$')
         PATHS='${JSON.stringify(paths)}' '${process.execPath}' -e '
           const seen = process.env.SEEN.split("\\n").filter(Boolean);
           const input = { paths: JSON.parse(process.env.PATHS), seen, refused: ${refused} };
@@ -342,6 +343,7 @@ describe
       const checked = await f.check({ verify, localPorts: [port] });
 
       expect(checked).toMatchObject({ ended: "checked" });
+      expect(checked).not.toHaveProperty("failed");
       const said = lines(f.output("verify"));
       expect(said).not.toHaveProperty("userns");
       expect(said.done).toBe("yes");
