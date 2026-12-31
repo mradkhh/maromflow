@@ -276,6 +276,18 @@ export async function startFakeGitHub(
         .sort((a, b) => b.number - a.number);
       return page(found.map(shapeIssue), at);
     }
+    const unlabel = rest.match(/^\/issues\/(\d+)\/labels\/([^/]+)$/);
+    if (unlabel && method === "DELETE") {
+      const issue = issues.get(Number(unlabel[1]));
+      const name = decodeURIComponent(unlabel[2] as string);
+      const at = issue?.labels.indexOf(name) ?? -1;
+      if (!issue || at < 0) return { status: 404, body: { message: "Label does not exist" } };
+      issue.labels.splice(at, 1);
+      const created_at = new Date(Date.UTC(2026, 0, 1, 0, 0, ++labelled)).toISOString();
+      issue.events.push({ event: "unlabeled", created_at, label: { name } });
+      writes.push(`unlabel #${issue.number} ${name}`);
+      return { status: 200, body: issue.labels.map((label) => ({ name: label })) };
+    }
     const events = rest.match(/^\/issues\/(\d+)\/events$/);
     if (events) return page(issues.get(Number(events[1]))?.events ?? [], at);
 
