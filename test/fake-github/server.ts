@@ -432,6 +432,8 @@ export async function startFakeGitHub(
     });
     const output: Buffer[] = [];
     backend.stdout.on("data", (chunk: Buffer) => output.push(chunk));
+    // `http-backend` may end without reading it all; its answer says why.
+    backend.stdin.on("error", () => {});
     backend.stdin.end(input);
     await new Promise((resolve) => backend.on("close", resolve));
 
