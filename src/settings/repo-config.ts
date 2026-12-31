@@ -14,7 +14,13 @@ export interface RepoConfig {
   verify?: string;
   /** Ports of this machine that the verify command may reach. */
   localPorts: number[];
+  /** Outbound texts that need no Gate. */
+  textsWithoutGate: TextKind[];
 }
+
+/** "job-issue-comment": a comment on the Job's own issue. */
+const TEXT_KINDS = ["job-issue-comment"] as const;
+export type TextKind = (typeof TEXT_KINDS)[number];
 
 /** The sandbox's own listeners inside. */
 const TAKEN_PORTS = [1080, 3128];
@@ -42,6 +48,7 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
     "install",
     "verify",
     "localPorts",
+    "textsWithoutGate",
   ]);
   const hosts = root.allowedHosts ?? [];
   if (!Array.isArray(hosts)) f.fail("allowedHosts", "must be a list");
@@ -64,7 +71,18 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
     if ((ports as unknown[]).indexOf(port) !== index) f.fail(field, "is there twice");
     return port as number;
   });
+  const kinds = root.textsWithoutGate ?? [];
+  if (!Array.isArray(kinds)) f.fail("textsWithoutGate", "must be a list");
+  const textsWithoutGate = (kinds as unknown[]).map((kind, index) => {
+    const field = `textsWithoutGate[${index}]`;
+    if (!(TEXT_KINDS as readonly unknown[]).includes(kind)) {
+      f.fail(field, `must be "${TEXT_KINDS.join('" or "')}"`);
+    }
+    if ((kinds as unknown[]).indexOf(kind) !== index) f.fail(field, "is there twice");
+    return kind as TextKind;
+  });
   return {
+    textsWithoutGate,
     baseBranch: f.text(root.baseBranch, "baseBranch"),
     entryLabel: f.text(root.entryLabel, "entryLabel"),
     allowedHosts,

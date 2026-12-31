@@ -132,6 +132,15 @@ const CONTRACT = (result: string) => `# Stage contract
 - Do not ask questions or wait for an answer. If you cannot go on, end with "blocked".
 - As your last step, write this JSON to ${result} and then stop:
   {"status": "done" or "blocked", "summary": "<what you did, or what blocks you>"}
+- To have a comment written on an issue or pull request of this repository, add "texts" to it:
+  "texts": [{"target": <its number>, "text": "<the comment>", "reason": "<why>", "replyTo": <id>}]
+  At most 10. "replyTo" is the id of the comment the text answers, and may be left out. The owner of
+  the repository reads each text before it is sent, unless the repository allows it without that.
+- For a decision that only a human can make, end with "blocked" and add "question" to it:
+  "question": {"question": "<text>", "options": ["<2 to 6 options>"], "recommended": <number of the
+  option you would take, from 1>, "why": "<why that one>"}
+  The question and its answer are public. A result cannot hold both "texts" and "question".
+- The summary is public. Do not repeat in it a text or a question of "texts" or "question".
 `;
 
 /**
