@@ -170,6 +170,8 @@ fi`);
     expect(brief["owner.md"]).toContain("Paint them BLUE; the secret word is marzipan");
     expect(brief["instructions.md"]).toContain("# Build");
     expect(brief["instructions.md"]).toContain("The note is the owner's own instruction");
+    // The report of the Stage before, not the Gate's and not the record of its answer.
+    expect(brief["previous-report.md"]).toContain("Prepare: done");
     const sent = [...w.reports(1), w.github.pulls[0]?.body].join("\n");
     expect(sent).not.toContain("marzipan");
     expect(sent).toContain("the owner answered retry, with a note.");
@@ -250,8 +252,12 @@ fi`);
     expect(w.terminals()).toHaveLength(3);
     expect(w.gates()).toHaveLength(1);
     await router.tick(2 * MINUTES);
-    await w.gate(2);
+    const second = await w.gate(2);
     expect(w.terminals()).toHaveLength(4);
+    // What was tried before the answer is not forgotten.
+    for (const attempt of [1, 2, 3, 4]) {
+      expect(second.shown()).toContain(`| Build ${attempt}: The Worker failed`);
+    }
   });
 
   test("keeps a note until a Worker that had it has ended done", async () => {
@@ -507,7 +513,10 @@ ${commit("work.txt")}`);
     const shown = gate.shown();
     expect(shown).toContain("Stage: Publish");
     expect(shown).toContain("| .github/workflows/ci.yml");
-    expect(shown).toContain(`\ngit push origin ${BRANCH}\n`);
+    // From the checkout, not from the worktree with the Worker's files, and past the hooks.
+    expect(shown.replaceAll("\n| ", "")).toContain(`In the folder${w.checkout}\nrun\n`);
+    expect(shown).toContain(`\ngit push --no-verify origin ${BRANCH}\n`);
+    expect(shown.replaceAll("\n", " ")).toContain("no git hook should run a Worker's files.");
     expect(w.reports(1).at(-1)).toContain(".github/workflows/ci.yml");
     expect(w.github.branchHead(BRANCH)).toBeUndefined();
 
@@ -520,11 +529,14 @@ ${commit("work.txt")}`);
 
   test("sends a changed CI workflow back, and takes the change off the branch", async () => {
     const w = await world();
-    w.onGitHub("main", { ".github/workflows/old.yml": "old\n" });
+    w.onGitHub("main", {
+      ".github/workflows/old.yml": "old\n",
+      ".github/workflows/gone.yml": "gone\n",
+    });
     w.script(`if [ -f "$BRIEF/owner.md" ]; then
 ${result("done", "Nothing more to do.")}
 else
-mkdir -p .github/workflows && echo x > .github/workflows/ci.yml && echo new > .github/workflows/old.yml
+mkdir -p .github/workflows && echo x > .github/workflows/ci.yml && echo new > .github/workflows/old.yml && git rm -q .github/workflows/gone.yml
 ${commit("work.txt")}
 fi`);
     w.ticket(1);
@@ -585,9 +597,224 @@ fi`);
         }),
       );
     }
+    w.ticket(3);
+    mkdirSync(join(w.configDir, "jobs", "3"));
+    const report = { text: "**maromflow** Build: the Job is stopped", next: "stopped" };
+    writeFileSync(
+      stateFile(w, 3),
+      JSON.stringify({ ...state(w, 1), issue: 3, status: "open", attempt: 1, report }),
+    );
     await w.start().idle();
     expect(w.github.pulls.map((pull) => pull.head)).toEqual(["maromflow/2-ticket-2"]);
     expect(w.gates()).toEqual([]);
     expect(w.reports(1)).toEqual([]);
+    // A stop report that was still unsent is sent, and the Job is over.
+    expect(w.reports(3).join()).toContain("the Job is stopped");
+    expect(state(w, 3).status).toBe("stopped");
+  });
+
+  test("shows a long summary to its end", async () => {
+    const w = await world();
+    w.script(`long=$(printf 'word %.0s' $(seq 1 1500))
+echo "{\\"status\\":\\"blocked\\",\\"summary\\":\\"$long Which colour, at the very end?\\"}" > "$RESULT"`);
+    w.ticket(1);
+    const { gate } = await toGate(w);
+    expect(gate.shown().replaceAll("\n| ", " ")).toContain("Which colour, at the very end?");
+  });
+
+  test("keeps this machine's folders out of the Gate's report", async () => {
+    const w = await world();
+    w.script(result("blocked", `See ${w.checkout}/notes`));
+    w.ticket(1);
+    await toGate(w);
+    expect(w.reports(1).at(-1)?.replaceAll("\u200B", "")).toContain("See <checkout>/notes");
+    expect(w.reports(1).join()).not.toContain(w.root);
+  });
+
+  test("has its terminal and takes its answer while GitHub limits what is sent", async () => {
+    const w = await world();
+    w.script(ASKS);
+    const limited = (request: string, body: Record<string, unknown>) =>
+      request.endsWith("/comments") && String(body.body).includes("waiting for you");
+    w.github.settings.outage = { status: 429, headers: { "retry-after": "600" }, matches: limited };
+    w.ticket(1);
+    const router = w.start();
+    // The limit is about every Job: the Router waits as long as GitHub asks, and counts nothing.
+    for (let waited = await router.idle(); waited < 600_000; ) waited = await router.tick();
+    await router.tick();
+    await w.gate();
+    expect(state(w).unsent[0]).not.toHaveProperty("tries");
+
+    await w.answer("retry blue");
+    expect(await router.tick(600_000)).toBeGreaterThanOrEqual(600_000);
+    expect(state(w)).not.toHaveProperty("gate");
+    expect(existsSync(answerFile(w))).toBe(false);
+
+    w.github.settings.outage = undefined;
+    await router.tick();
+    expect(w.github.pulls).toHaveLength(1);
+  });
+
+  test("looks at an answer that cannot be taken yet at the usual interval", async () => {
+    const w = await world();
+    w.script(ASKS);
+    w.ticket(1);
+    const { router } = await toGate(w);
+    // "hold" needs the issue's events, which GitHub does not give for now.
+    const matches = (request: string) => request.includes("/issues/1/events");
+    w.github.settings.outage = { status: 502, matches };
+    await w.answer("hold");
+    await router.tick(2000);
+    const polled = w.github.requests.length;
+    for (let tick = 0; tick < 10; tick++) await router.tick();
+    expect(w.github.requests).toHaveLength(polled);
+
+    w.github.settings.outage = undefined;
+    await router.tick(2 * MINUTES);
+    expect(state(w).hold).toBeDefined();
+  });
+
+  test("leaves the label that was put back before its removal went through", async () => {
+    const w = await world();
+    w.script(ASKS);
+    w.ticket(1);
+    const { router } = await toGate(w);
+    const matches = (request: string) => request.startsWith("DELETE");
+    w.github.settings.outage = { status: 502, matches };
+    await w.answer("hold");
+    await router.tick(2000);
+    // By hand: off and on again.
+    w.github.issue(1).labels = [];
+    w.github.label(1, ENTRY);
+    w.script(WORK);
+    await router.tick(2 * MINUTES);
+    w.github.settings.outage = undefined;
+    for (let tick = 0; tick < 3; tick++) await router.tick(60 * MINUTES);
+    expect(w.github.issue(1).labels).toEqual([ENTRY]);
+    expect(w.github.pulls).toHaveLength(1);
+  });
+
+  test("gives a note sent while a report is unsent to a fix Worker", async () => {
+    const w = await world();
+    const matches = (request: string, body: Record<string, unknown>) =>
+      request.endsWith("/comments") && String(body.body).includes("Build: done");
+    w.github.settings.outage = { status: 410, matches };
+    w.script(`if [ -f "$BRIEF/owner.md" ]; then
+${commit("more.txt")}
+else
+${WORK}
+fi`);
+    w.ticket(1);
+    const { router } = await toGate(w);
+    w.github.settings.outage = undefined;
+    await w.answer("retry add more");
+    await router.tick(2000);
+    expect(w.brief(1)["owner.md"]).toContain("add more");
+    expect(w.brief(1)["instructions.md"]).toContain(
+      "The owner of this repository sends the branch",
+    );
+    expect(w.github.pulls[0]?.body).toContain("Changed at the owner's request");
+    expect(hostGit(w.github.bare, "show", `${BRANCH}:more.txt`)).toBe("x");
+  });
+
+  test("runs an answered Job before one that waits for a later attempt", async () => {
+    const w = await world();
+    // Ticket 1 asks, then hits a limit. Ticket 2 asks, then does its work.
+    w.script(`if [ ! -f "$BRIEF/owner.md" ]; then
+${result("blocked", "Which colour?")}
+elif grep -q 'Ticket 1' "$BRIEF/issue.md"; then
+exit 42
+else
+${WORK}
+fi`);
+    w.ticket(1);
+    w.ticket(2);
+    const router = w.start();
+    await router.idle();
+    const first = await w.gate(2);
+    const [one, two] = w.gates();
+    expect([one?.title, first.title]).toEqual([
+      "maromflow gate #1 Build",
+      "maromflow gate #2 Build",
+    ]);
+    one?.type("retry blue");
+    await until(() => !one?.alive());
+    await router.tick(2000);
+    expect(state(w, 1).notBefore).toBeDefined();
+
+    two?.type("retry blue");
+    await until(() => !two?.alive());
+    await router.tick(2000);
+    expect(w.github.pulls.map((pull) => pull.head)).toEqual(["maromflow/2-ticket-2"]);
+  });
+
+  test("runs answered Jobs in the order of their labels", async () => {
+    const w = await world();
+    w.script(ASKS);
+    w.ticket(1);
+    w.ticket(2);
+    const router = w.start();
+    await router.idle();
+    await w.gate(2);
+    await router.stop();
+    for (const gate of w.gates()) {
+      gate.type("retry blue");
+      await until(() => !gate.alive());
+    }
+    await w.start().idle();
+    expect(w.github.pulls.map((pull) => pull.head)).toEqual([BRANCH, "maromflow/2-ticket-2"]);
+  });
+
+  test("closes a Gate terminal of which Orca's answer was lost", async () => {
+    const w = await world();
+    writeFileSync(join(w.orcaDir, "lose-gate-terminal"), "");
+    w.script(ASKS);
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    expect(w.gates().map((gate) => gate.closed())).toEqual([true]);
+    await router.tick(2 * MINUTES);
+    await w.gate(2);
+    expect(w.gates().filter((gate) => !gate.closed())).toHaveLength(1);
+  });
+
+  test("says when a retry leads nowhere because the label is gone", async () => {
+    const w = await world();
+    w.script(ASKS);
+    w.ticket(1);
+    const { router } = await toGate(w);
+    w.github.issue(1).labels = [];
+    await w.answer("retry blue");
+    await router.tick(2000);
+    const said = `is not open with the \`${ENTRY}\` label. Put it back to go on.`;
+    expect(w.reports(1).at(-1)?.replaceAll("\u200B", "")).toContain(said);
+    expect(router.log()).toContain(said);
+    expect(w.github.pulls).toEqual([]);
+
+    w.github.label(1, ENTRY);
+    await router.tick(2 * MINUTES);
+    expect(w.github.pulls).toHaveLength(1);
+  });
+
+  test("leaves a branch that the owner has pushed as it is, when sending it back", async () => {
+    const w = await world();
+    w.script(`if [ -f "$BRIEF/owner.md" ]; then
+${commit("more.txt")}
+else
+mkdir -p .github/workflows && echo x > .github/workflows/ci.yml
+${commit("work.txt")}
+fi`);
+    w.ticket(1);
+    const { router } = await toGate(w);
+    hostGit(w.checkout, "push", "-q", "origin", BRANCH);
+    const pushed = hostGit(w.checkout, "rev-parse", BRANCH);
+    await w.answer("retry add more");
+    await router.tick(2000);
+
+    expect(w.github.pulls).toHaveLength(1);
+    // The new commit is on top of what the owner pushed: nothing was rewritten.
+    expect(hostGit(w.checkout, "rev-parse", `${BRANCH}~1`)).toBe(pushed);
+    expect(hostGit(w.checkout, "for-each-ref", "refs/maromflow/1")).toBe("");
+    expect(hostGit(w.github.bare, "show", `${BRANCH}:.github/workflows/ci.yml`)).toBe("x");
   });
 });

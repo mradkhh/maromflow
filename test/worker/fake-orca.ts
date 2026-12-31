@@ -125,6 +125,10 @@ if (sub === "create") {
   appendFileSync(join(dir, "created"), `${handle}\n`);
   // As when the answer is lost: the terminal is open and the caller does not learn its handle.
   if (process.env.FAKE_ORCA_CREATE_FAILS) process.exit(1);
+  if (pty && existsSync(join(dir, "lose-gate-terminal"))) {
+    rmSync(join(dir, "lose-gate-terminal"));
+    process.exit(1);
+  }
   reply({ ok: true, result: { terminal: { handle } } });
 } else if (sub === "list") {
   const terminals = handles()

@@ -76,7 +76,8 @@ export function gateText(job: JobState): string {
   if (!gate) return "";
   const parts = [
     `GATE: repeated failure\nJob #${issue}\n${quoted(gate.title, 200)}\nStage: ${STAGE_TITLES[gate.stage]}`,
-    `Why it stopped:\n${quoted(gate.why, 1200)}`,
+    // Room for the longest summary of a Worker, whose question is often at its end.
+    `Why it stopped:\n${quoted(gate.why, 10_000)}`,
     `Tried so far:\n${gate.tried.map((line) => quoted(line, 200)).join("\n") || `${MARK}nothing`}`,
   ];
   if (gate.error) {
@@ -89,8 +90,9 @@ export function gateText(job: JobState): string {
     const shown = gate.workflow.slice(0, 10).map((file) => quoted(file, 200));
     const more = gate.workflow.length - shown.length;
     const files = [...shown, ...(more > 0 ? [`and ${more} more`] : [])].join("\n");
-    const where = gate.worktree
-      ? `In the folder\n${wrap(plain(gate.worktree, 1000), MARK)}\nrun`
+    // The checkout, not the Job's worktree, whose files a Worker wrote.
+    const where = gate.checkout
+      ? `In the folder\n${wrap(plain(gate.checkout, 1000), MARK)}\nrun`
       : "Run";
     parts.push(
       [
@@ -100,7 +102,8 @@ export function gateText(job: JobState): string {
         wrap("Either read them and push the branch yourself, then answer retry."),
         `${where}`,
         // One line, however long, so that it can be copied.
-        `git push origin ${plain(branch, 300)}`,
+        `git push --no-verify origin ${plain(branch, 300)}`,
+        wrap("(--no-verify: no git hook should run a Worker's files.)"),
         "",
         wrap(
           "Or answer retry <note> to send the work back. The changes to these files are then " +

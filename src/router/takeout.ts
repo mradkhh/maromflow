@@ -27,26 +27,13 @@ export async function takeOut(options: {
   };
   const run = async (...args: string[]) =>
     (await gitOk(["-C", worktree, "--literal-pathspecs", ...args], env)).trim();
-  const records = async (...args: string[]) => (await run(...args)).split("\0").filter(Boolean);
   rmSync(index, { force: true });
   try {
     const head = await run("rev-parse", `refs/heads/${branch}`);
     const fork = await run("merge-base", base, head);
     await run("read-tree", head);
-    const changed = await records("ls-files", "-z", "--", ...files);
-    if (changed.length > 0) await run("update-index", "--force-remove", "--", ...changed);
-    for (const record of await records(
-      "ls-tree",
-      "-r",
-      "-z",
-      "--full-tree",
-      fork,
-      "--",
-      ...files,
-    )) {
-      const [mode, , object, path] = record.match(/^(\d+) (\S+) (\S+)\t([\s\S]*)$/)?.slice(1) ?? [];
-      await run("update-index", "--add", "--cacheinfo", `${mode},${object},${path}`);
-    }
+    // In the temporary index, the files are as they were where the branch left the base.
+    await run("reset", "--quiet", fork, "--", ...files);
     const tree = await run("write-tree");
     const message = "The Job's work, without its changes to CI workflow files";
     const made = await run("commit-tree", tree, "-p", fork, "-m", message);

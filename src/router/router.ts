@@ -114,8 +114,11 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       repoDir: policy.checkout,
     });
 
-  /** Does what the answer of the Job's Gate asks, when it has one. */
-  async function takeAnswer(job: JobState, config: RepoConfig): Promise<void> {
+  /**
+   * Does what the answer of the Job's Gate asks, when it has one. `listed`: its open issue has the
+   * entry label, without which a "retry" leads nowhere until it does.
+   */
+  async function takeAnswer(job: JobState, listed: boolean, config: RepoConfig): Promise<void> {
     const { gate } = job;
     const answer = gate && readAnswer(configDir, job.issue, gate.id);
     if (!gate || !answer) return;
@@ -130,12 +133,19 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       hold: "hold. Put the label back to go on",
       stop: "stop. The Job is stopped",
     }[answer.answer];
+    let unlabelled = "";
+    if (answer.answer === "retry" && !listed) {
+      unlabelled =
+        ` Nothing runs for now: the issue is not open with the \`${config.entryLabel}\` label.` +
+        " Put it back to go on.";
+      log(`#${job.issue}:${unlabelled}`);
+    }
     job.unsent = [
       ...(job.unsent ?? []),
       {
         stage: `${gate.stage}.answer-${gate.id.slice(0, 8)}`,
         attempt: Math.max(job.attempt, 1),
-        text: `**maromflow** Gate: the owner answered ${record}.`,
+        text: `**maromflow** Gate: the owner answered ${record}.${unlabelled}`,
       },
       ...(answer.answer === "retry" ? [] : [{ unlabel: config.entryLabel }]),
     ];
@@ -146,7 +156,6 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     } else {
       resume(job, gate.stage, noteOf(gate, answer));
     }
-    delete job.tried;
     delete job.gate;
     // Saved before the answer is removed, so that a stop in between loses nothing.
     saveJob(configDir, job);
@@ -155,28 +164,40 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     log(`#${job.issue}: the Gate was answered: ${answer.answer}`);
   }
 
-  /** All that a Job needs beside its Stages. `listed`: its open issue has the entry label. */
-  async function tend(job: JobState, listed: boolean, config: RepoConfig): Promise<void> {
-    await takeAnswer(job, config);
+  /** Goes on with a Job on Hold whose issue got the entry label anew. */
+  async function endHold(job: JobState, listed: boolean, config: RepoConfig): Promise<void> {
+    if (!job.hold || !listed) return;
     // Only a label put on anew counts: one whose removal has not gone through resumes nothing.
-    if (
-      job.hold &&
-      listed &&
-      (await labelledAt(job.issue, config.entryLabel)) > job.hold.labelledAt
-    ) {
-      job.unsent = job.unsent?.filter((write) => !("unlabel" in write)) ?? [];
-      resume(job, job.hold.stage);
-      delete job.hold;
-      saveJob(configDir, job);
-      log(`#${job.issue}: the label is back; the Job goes on`);
+    if ((await labelledAt(job.issue, config.entryLabel)) <= job.hold.labelledAt) return;
+    job.unsent = job.unsent?.filter((write) => !("unlabel" in write)) ?? [];
+    resume(job, job.hold.stage);
+    delete job.hold;
+    saveJob(configDir, job);
+    log(`#${job.issue}: the label is back; the Job goes on`);
+  }
+
+  const send = (job: JobState) =>
+    sendUnsent({ configDir, outbox: jobOutbox(job), clock, pollMs: policy.pollMs, log }, job);
+
+  async function showGate(job: JobState): Promise<void> {
+    if (await keepTerminal(orcaBin, configDir, policy.checkout, job)) saveJob(configDir, job);
+  }
+
+  /**
+   * Runs `step` for each Job. One Job's trouble holds up no other; a limit on everything is thrown,
+   * once every Job has had its turn.
+   */
+  async function forEach(jobs: JobState[], step: (job: JobState) => Promise<void>): Promise<void> {
+    let limit: unknown;
+    for (const job of jobs) {
+      try {
+        await step(job);
+      } catch (error) {
+        if (isRateLimit(error) || isTokenError(error)) limit ??= error;
+        else note(`job ${job.issue}`, `#${job.issue}: ${explain(error)}; trying again later`);
+      }
     }
-    const sending = { configDir, outbox: jobOutbox(job), clock, pollMs: policy.pollMs, log };
-    await sendUnsent(sending, job);
-    try {
-      if (await keepTerminal(orcaBin, configDir, policy.checkout, job)) saveJob(configDir, job);
-    } catch (error) {
-      note(`gate ${job.issue}`, `#${job.issue}: no Gate terminal: ${explain(error)}`);
-    }
+    if (limit !== undefined) throw limit;
   }
 
   /** The Jobs on this machine. One whose state cannot be read is left out, never started anew. */
@@ -194,6 +215,9 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     return jobs;
   }
 
+  const readable = (jobs: Map<number, JobState | "unreadable">) =>
+    [...jobs.values()].filter((job) => job !== "unreadable");
+
   /** The Job that is under way, or else a new one for the issue that was labelled first. */
   async function nextJob(config: RepoConfig): Promise<[JobState, ListedIssue] | undefined> {
     const query = new URLSearchParams({
@@ -204,16 +228,13 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     const issues = await github.pollList<ListedIssue>(`${github.repoPath}/issues?${query}`);
     const labelled = new Set(issues.map((issue) => issue.number));
     const jobs = localJobs();
-    for (const job of jobs.values()) {
-      if (job === "unreadable") continue;
-      try {
-        await tend(job, labelled.has(job.issue), config);
-      } catch (error) {
-        // One Job's trouble holds up no other; a limit on everything does.
-        if (isRateLimit(error) || isTokenError(error)) throw error;
-        note(`tend ${job.issue}`, `#${job.issue}: ${explain(error)}; trying again later`);
-      }
-    }
+    const local = readable(jobs);
+    const listed = (job: JobState) => labelled.has(job.issue);
+    // Every answer is taken before anything is sent: a limit that GitHub puts on sending holds up
+    // none. The Gates have their terminals by now.
+    await forEach(local, (job) => takeAnswer(job, listed(job), config));
+    await forEach(local, (job) => endHold(job, listed(job), config));
+    await forEach(local, send);
     const open: [JobState, ListedIssue][] = [];
     const ready: ListedIssue[] = [];
     for (const issue of issues) {
@@ -238,7 +259,15 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         ready.push(issue);
       }
     }
-    // A Job that has been answered may be under way beside one that waits for a later attempt.
+    // Jobs that have been answered may be under way beside one that waits for a later attempt.
+    // Those that can run now go in the order of their labels.
+    if (open.length > 1) {
+      const at = new Map<number, number>();
+      for (const [, { number, created_at }] of open) {
+        at.set(number, await labelledAt(number, config.entryLabel, created_at));
+      }
+      open.sort(([a], [b]) => (at.get(a.issue) ?? 0) - (at.get(b.issue) ?? 0) || a.issue - b.issue);
+    }
     const due = open.find(([job]) => job.notBefore === undefined || clock.now() >= job.notBefore);
     if (due ?? open[0]) return due ?? open[0];
     const queue: { issue: ListedIssue; at: number }[] = [];
@@ -274,6 +303,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       }
       if (said.has("orca")) log("Orca is back");
       said.delete("orca");
+      // Before GitHub is asked anything, which a limit may refuse for a long time.
+      await forEach(readable(localJobs()), showGate);
       const config = await repoConfig();
       const next = await nextJob(config);
       if (!next) return;

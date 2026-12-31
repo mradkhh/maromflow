@@ -27,11 +27,12 @@ export interface Stopped {
   output?: string | undefined;
   workflow?: string[] | undefined;
   worktree?: string | undefined;
+  checkout: string;
 }
 
 /** Has the Job wait for the owner. Its terminal is opened by `keepTerminal`. */
 export function openGate(configDir: string, job: JobState, stopped: Stopped): Gate {
-  const { title, why, workflow, worktree } = stopped;
+  const { title, why, workflow, worktree, checkout } = stopped;
   let { detail, output: file } = stopped;
   if (file !== undefined) {
     try {
@@ -50,7 +51,7 @@ export function openGate(configDir: string, job: JobState, stopped: Stopped): Ga
     tried: job.tried ?? [],
     ...(detail !== undefined &&
       file !== undefined && { error: { text: detail.slice(-ERROR_CHARS), file } }),
-    ...(workflow !== undefined && { workflow }),
+    ...(workflow !== undefined && { workflow, checkout }),
     ...(worktree !== undefined && { worktree }),
   };
   job.gate = gate;

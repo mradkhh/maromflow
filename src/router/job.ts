@@ -22,10 +22,15 @@ export async function advanceJob(
   const { configDir, policy, signal, log } = context;
   const save = () => saveJob(configDir, job);
   /** Where the Job would end by itself, it waits for the owner instead. */
-  const stop = async (stopped: Omit<Stopped, "title" | "worktree">) => {
+  const stop = async (stopped: Omit<Stopped, "title" | "worktree" | "checkout">) => {
     const { title } = STAGES[job.stage];
     const worktree = await worktreeOf(policy.checkout, job.branch).catch(() => undefined);
-    const { id } = openGate(configDir, job, { ...stopped, title: context.issue.title, worktree });
+    const { id } = openGate(configDir, job, {
+      ...stopped,
+      title: context.issue.title,
+      worktree,
+      checkout: policy.checkout,
+    });
     const text =
       `**maromflow** ${title}: waiting for you at a Gate\n\n${stopped.why}\n\n` +
       "Answer in the Gate terminal in Orca.";

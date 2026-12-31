@@ -20,6 +20,8 @@ export interface Gate {
   error?: { text: string; file: string };
   /** The CI workflow files of a refused push; empty when GitHub did not name them. */
   workflow?: string[];
+  /** The checkout, where the owner can push such a branch. */
+  checkout?: string;
   /** The Job's worktree, once it has one. */
   worktree?: string;
   /** The handle of the Gate's latest terminal. */
@@ -78,7 +80,11 @@ export interface JobState {
    * The Stage report that is not yet on GitHub, and what follows once it is. Saved before it is
    * sent, so that a second send has the same text.
    */
-  report?: { text: string; next: StageName | "done" | "stopped" };
+  report?: {
+    text: string;
+    /** "stopped" is in states that the version without Gates left, with its report unsent. */
+    next: StageName | "done" | "stopped";
+  };
 }
 
 export const jobDir = (configDir: string, issue: number) => join(configDir, "jobs", String(issue));
