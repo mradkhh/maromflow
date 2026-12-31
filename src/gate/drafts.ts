@@ -68,8 +68,20 @@ export async function writeDrafts(
 }
 
 /** Writes a draft anew. It fails when something is at its place. */
-export const writeDraft = (file: string, text: string) =>
+const writeDraft = (file: string, text: string) =>
   writeFileSync(file, `${text}\n`, { flag: "wx", mode: 0o600 });
+
+/** Writes a draft that is gone, with its folder when that is gone too. */
+export function restoreDraft(file: string, text: string): void {
+  const folder = dirname(file);
+  try {
+    mkdirSync(folder, { mode: 0o700 });
+    writeFileSync(join(folder, ".gitignore"), IGNORE, { flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  writeDraft(file, text);
+}
 
 export type Draft = { text: string } | { problem: string; missing?: true };
 

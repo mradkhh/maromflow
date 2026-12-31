@@ -28,6 +28,8 @@ export function noteTried(job: JobState, line: string): void {
 export interface Stopped {
   title: string;
   why: string;
+  /** What the issue says in place of `why`, when that holds what the owner said. */
+  public?: string | undefined;
   /** What the machine knows beyond `why`; it stays here. */
   detail?: string | undefined;
   /** The file with the whole output, when there is one. */
@@ -132,8 +134,8 @@ export function resume(job: JobState, stage: StageName, note?: Note): void {
     const { takeOut, tookOut } = job.note ?? {};
     job.note = { ...(takeOut && { takeOut }), ...(tookOut && { tookOut }), ...note };
   }
-  if ((job.outgoing?.length || job.pending) && !note) {
-    // Only what was to be sent or asked is left to do: the Job stays where it is.
+  if (job.redraft) {
+    // The redraft is left to do, by a Worker of the Stage that asked: a Fix does not turn to Verify.
     job.attempt = job.runs?.[job.stage] ?? 0;
     return;
   }

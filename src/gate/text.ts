@@ -148,6 +148,15 @@ export const TEXT_HINT = "Type approve, edit, redo <why>, drop, hold or stop.";
 /** A text to be sent is shown whole, as it is: `clean` has taken out what would not show. */
 export const exact = (text: string) => wrap(text, MARK);
 
+/** The line after a text: that it ends here, how long it is, and where it goes. */
+export function closing({ target, to }: GateText, index: number, text: string): string {
+  const shut = [to?.closed && "closed", to?.locked && "locked"].filter(Boolean).join(" and ");
+  return wrap(
+    `End of text ${index + 1}: ${[...text].length} characters, to #${target}.` +
+      (shut ? ` It is ${shut}.` : ""),
+  );
+}
+
 /** One text of a Gate. `draft` is the text as it is now, or why there is none. */
 export function textItem(
   item: GateText,
@@ -168,10 +177,18 @@ export function textItem(
         ]
       : []),
     ...(item.problem ? [wrap(`NOTE: ${item.problem}`)] : []),
-    "text" in draft ? `The text to send:\n${exact(draft.text)}` : wrap(draft.problem),
+    "text" in draft
+      ? `The text to send:\n${exact(draft.text)}\n${closing(item, index, draft.text)}`
+      : wrap(draft.problem),
   ];
   return `\n${[...parts, TEXT_ANSWERS].join("\n\n")}`;
 }
+
+/** An answer in the owner's own words, before it goes out. */
+export const ownWords = (text: string) => {
+  const ask = wrap("It will be public on the issue. Type yes to send it.");
+  return `\nYour answer:\n${exact(text)}\n${ask}`;
+};
 
 export const QUESTION_HINT = "Type an option's number, your own answer, hold or stop.";
 

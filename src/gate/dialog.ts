@@ -17,11 +17,13 @@ import {
   splitLine,
 } from "./answer.ts";
 import { clean } from "./clean.ts";
-import { type Draft, readDraft, room, writeDraft } from "./drafts.ts";
+import { type Draft, readDraft, restoreDraft, room } from "./drafts.ts";
 import {
+  closing,
   exact,
   FAILURE_HINT,
   failureText,
+  ownWords,
   QUESTION_HINT,
   questionText,
   TEXT_HINT,
@@ -33,6 +35,8 @@ import {
 export interface Turn {
   say?: string;
   answer?: Answer;
+  /** A text has just appeared: what is typed right now was not typed about it. */
+  settle?: true;
 }
 
 export interface Dialog {
@@ -58,24 +62,39 @@ function failure(job: JobState, gate: FailureGate): Dialog {
 /** Answer words of the other kinds: alone, one is more likely a slip than an answer. */
 const OTHER_WORDS = /^(retry|r|approve|a|edit|e|redo|drop|d|yes|y|no|n)$/;
 
+/** Another way to name an option, which is more likely a pick than an answer to post. */
+const PICK = /^(variant|opt|choice|number|nr|no|#)[\s.:#]*\d+[.)!]?$/i;
+
 function question(gate: QuestionGate): Dialog {
   const count = gate.question.options.length;
+  /** An answer in the owner's own words that waits for its yes. */
+  let words: string | undefined;
   return {
     open: () => ({ say: questionText(gate) }),
     take(line) {
-      const number = line.trim().match(/^(\d+)[.)]?$/)?.[1];
+      const typed = line.trim();
+      if (words !== undefined) {
+        const text = words;
+        words = undefined;
+        if (/^y(es)?[.!]?$/i.test(typed)) return { answer: { answer: "free", text } };
+        return { say: wrap(`Not sent. ${QUESTION_HINT}`) };
+      }
+      const number = typed.match(/^(?:option\s*)?(\d+)[.)!]?$/i)?.[1];
       if (number !== undefined) {
         const option = Number(number);
         if (option >= 1 && option <= count) return { answer: { answer: "option", option } };
         return { say: wrap(`There is no option ${number}. ${QUESTION_HINT}`) };
       }
+      if (PICK.test(typed))
+        return { say: wrap("To take an option, type its number: 1, or option 1.") };
       const [word, rest] = splitLine(line);
       const text = clean(line).trim();
       if (!text || (!rest && OTHER_WORDS.test(word))) return { say: wrap(QUESTION_HINT) };
       if (text.length > MAX_NOTE_CHARS) {
         return { say: wrap(`Your answer is over ${MAX_NOTE_CHARS} characters. Shorten it.`) };
       }
-      return { answer: { answer: "free", text } };
+      words = text;
+      return { say: ownWords(text) };
     },
   };
 }
@@ -100,7 +119,7 @@ function texts(configDir: string, job: JobState, gate: TextGate): Dialog {
     const draft = read();
     shown = "text" in draft ? draft.text : undefined;
     const screen = textItem(item, index, gate.texts.length, draft);
-    return { say: `${said ? `${said}\n` : ""}${screen}` };
+    return { say: `${said ? `${said}\n` : ""}${screen}`, settle: true };
   }
 
   function decide(decision: Decision, said: string): Turn {
@@ -129,7 +148,7 @@ function texts(configDir: string, job: JobState, gate: TextGate): Dialog {
         const draft = read();
         if ("problem" in draft && draft.missing) {
           try {
-            writeDraft(item.file, shown ?? item.text);
+            restoreDraft(item.file, shown ?? item.text);
           } catch {
             return { say: wrap(draft.problem) };
           }
@@ -149,7 +168,9 @@ function texts(configDir: string, job: JobState, gate: TextGate): Dialog {
       if (draft.text !== shown) {
         shown = draft.text;
         const now = `The draft changed. This is the text now:`;
-        return { say: `${wrap(now)}\n${exact(shown)}\n${wrap("Answer approve to send it.")}` };
+        const end = closing(item, index, shown);
+        const say = `${wrap(now)}\n${exact(shown)}\n${end}\n${wrap("Answer approve to send it.")}`;
+        return { say, settle: true };
       }
       return decide({ answer: "approve", text: shown }, "approved");
     },

@@ -41,10 +41,10 @@ export type Decision =
 
 export interface GateText extends OutboundText {
   /** What GitHub has at `target`; none when there is nothing that can be written on. */
-  to?: { kind: "issue" | "pull request"; title: string };
+  to?: { kind: "issue" | "pull request"; title: string; closed?: true; locked?: true };
   /** The comment it answers, as GitHub has it. */
   answers?: { author: string; body: string };
-  /** What is wrong with `target` or `replyTo`. */
+  /** What is wrong with `target` or `replyTo`, or why GitHub refused it. */
   problem?: string;
   /** The draft file, which the owner may edit. */
   file: string;
@@ -59,6 +59,8 @@ export interface TextGate extends GateBase {
   texts: GateText[];
   /** The summary of a Worker that ended "blocked". */
   blocked?: string;
+  /** A redraft asked for these: that summary may tell of what the owner said. */
+  redrafted?: true;
 }
 
 export interface QuestionGate extends GateBase {
@@ -78,15 +80,17 @@ export const textStage = (gate: TextGate, index: number) =>
 export interface Pending {
   stage: StageName;
   attempt: number;
-  texts?: OutboundText[];
+  /** `refused`: why GitHub did not take a text that was to be sent. */
+  texts?: (OutboundText & { refused?: string })[];
   question?: Question;
   blocked?: string;
+  redrafted?: true;
 }
 
 /** A comment that the Job waits to have sent. */
-export interface Outgoing {
-  target: number;
-  text: string;
+export interface Outgoing extends OutboundText {
+  /** The Stage that asked, and the name under which the comment is marked. */
+  from: StageName;
   stage: string;
   attempt: number;
   /** No Gate approved it: the Repo config allows it, and it is sent neutralised. */
@@ -149,10 +153,10 @@ export interface JobState {
   /** Comments to send before the next Stage. */
   outgoing?: Outgoing[];
   /** A Worker ended "blocked" and asked for texts: its Gate opens once they are dealt with. */
-  blocked?: string;
+  blocked?: { summary: string; redrafted?: true };
   redraft?: Redraft;
   /** The owner's answers to business questions, for every later Worker. */
-  decisions?: { question: string; answer: string }[];
+  decisions?: { question: string; options: string[]; answer: string }[];
   note?: Note;
   tried?: string[];
   unsent?: Unsent[];

@@ -47,7 +47,7 @@ export async function advanceJob(
       worktree,
       checkout: policy.checkout,
     });
-    waiting(gate, stopped.why);
+    waiting(gate, stopped.public ?? stopped.why);
   };
 
   /** Waits longer after each outage. False when there were too many. */
@@ -84,17 +84,15 @@ export async function advanceJob(
       continue;
     }
     if (job.outgoing?.length) {
-      let refused: string[];
       try {
-        refused = await sendOutgoing(context, job);
+        // A refused text is pending again: its Gate opens next.
+        for (const why of await sendOutgoing(context, job)) noteTried(job, why);
         job.outages = 0;
       } catch (error) {
         passOn(error);
         if (isTransient(error) && backOff(error)) return "wait";
-        refused = [`GitHub kept failing: ${explain(error)}`];
-      }
-      if (refused.length > 0) {
-        const why = refused.join("\n");
+        // Whether it arrived is not known, so it is kept as it is, and sent again after a "retry".
+        const why = `GitHub kept failing: ${explain(error)}`;
         noteTried(job, why);
         await stop({ why, detail: why });
       }
@@ -117,10 +115,11 @@ export async function advanceJob(
       save();
       continue;
     }
-    if (job.blocked !== undefined) {
-      const why = `The Worker is blocked.\n\n${job.blocked}`;
+    if (job.blocked) {
+      const { summary, redrafted } = job.blocked;
       delete job.blocked;
-      await stop({ why });
+      const why = "The Worker is blocked.";
+      await stop({ why: `${why}\n\n${summary}`, ...(redrafted && { public: why }) });
       save();
       continue;
     }
@@ -187,7 +186,10 @@ export async function advanceJob(
           text: `**maromflow** ${stage.title}: done\n\n${ended.report}`,
           next: ended.next ?? stage.next,
         };
-        if (ended.texts) ask(context, job, { ...asking(), texts: ended.texts });
+        if (ended.texts) {
+          const { texts, redrafted } = ended;
+          ask(context, job, { ...asking(), texts, ...(redrafted && { redrafted }) });
+        }
         break;
       case "ask":
         job.outages = 0;
@@ -198,6 +200,7 @@ export async function advanceJob(
           ...(ended.question && { question: ended.question }),
           ...(ended.texts && { texts: ended.texts }),
           ...(ended.blocked !== undefined && { blocked: ended.blocked }),
+          ...(ended.redrafted && { redrafted: ended.redrafted }),
         });
         break;
       case "stop":

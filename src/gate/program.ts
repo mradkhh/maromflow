@@ -21,6 +21,8 @@ import {
 const LINE_BYTES = 4095;
 /** Lines that arrive this close together are one paste. */
 const PASTE_MS = 200;
+/** How long typing is ignored after a text appears, so that no answer to the last one counts. */
+const SETTLE_MS = 2000;
 /** Between the `working` report and the `blocked` one, so that Orca sees a change. */
 const BLOCKED_AFTER_MS = 2000;
 
@@ -85,8 +87,16 @@ export async function gateCommand(args: string[]): Promise<number> {
   // The terminal edits the line itself. Nothing is redrawn, which a phone shows garbled.
   const lines = createInterface({ input: process.stdin, terminal: false });
   let ended = false;
-  // On a line of its own, with the typing under it.
-  const prompt = () => process.stdout.write("\nYour answer:\n");
+  let quietUntil = 0;
+  let quiet: NodeJS.Timeout | undefined;
+  // On a line of its own, with the typing under it. It comes once typing counts.
+  const prompt = () => {
+    const write = () => process.stdout.write("\nYour answer:\n");
+    clearTimeout(quiet);
+    const wait = quietUntil - Date.now();
+    if (wait > 0) quiet = setTimeout(write, wait);
+    else write();
+  };
   /** Set while "stop" waits for its yes. */
   let confirming = false;
   const send = (answer: Answer) => {
@@ -100,13 +110,16 @@ export async function gateCommand(args: string[]): Promise<number> {
     lines.close();
   };
   /** The dialog's lines are wrapped where they are made. */
-  const follow = ({ say: text, answer }: Turn) => {
+  const follow = ({ say: text, answer, settle }: Turn) => {
     if (text !== undefined) process.stdout.write(`${text}\n`);
+    if (settle) quietUntil = Date.now() + SETTLE_MS;
     if (answer) send(answer);
   };
-  const take = (text: string, cut: boolean) => {
+  const take = (text: string, cut: boolean, typedAt: number) => {
     if (ended) return;
-    if (cut) {
+    if (typedAt < quietUntil) {
+      say("Ignored: the text had only just appeared. Type it again.");
+    } else if (cut) {
       confirming = false;
       say(
         "That line is too long for the terminal, and its end is lost. Nothing was sent. " +
@@ -135,7 +148,9 @@ export async function gateCommand(args: string[]): Promise<number> {
   };
   let pasted: string[] = [];
   let pause: NodeJS.Timeout | undefined;
+  let typedAt = 0;
   lines.on("line", (line) => {
+    if (pasted.length === 0) typedAt = Date.now();
     pasted.push(line);
     clearTimeout(pause);
     pause = setTimeout(() => {
@@ -144,6 +159,7 @@ export async function gateCommand(args: string[]): Promise<number> {
       take(
         all.join("\n"),
         all.some((one) => Buffer.byteLength(one) >= LINE_BYTES),
+        typedAt,
       );
     }, PASTE_MS);
   });
@@ -153,6 +169,7 @@ export async function gateCommand(args: string[]): Promise<number> {
   // The end of the input is no answer: the Gate stays, and the Router opens it again.
   await closed;
   clearTimeout(pause);
+  clearTimeout(quiet);
   clearTimeout(alert);
   process.stdin.destroy();
   return 0;

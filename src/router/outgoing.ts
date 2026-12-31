@@ -1,21 +1,25 @@
 /** Sends the comments a Job waits to have sent: those a Gate approved, and those that need none. */
 import type { JobOutbox } from "../outbox/index.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
-import { type JobState, saveJob } from "./state.ts";
+import { type JobState, type Outgoing, saveJob } from "./state.ts";
+
+/** Says who wrote a comment that nobody read before it was posted. */
+const UNREAD = "*A Worker of maromflow wrote this comment.*";
 
 /**
- * Tries each once. What GitHub or the Outbox refuses stays in the Job, and is returned as reasons;
- * an outage or a limit is thrown. Each is sent once: the Outbox looks on GitHub first.
+ * Tries each once. An outage or a limit is thrown. What GitHub or the Outbox refuses for good stays
+ * pending, to be asked about again. Each is sent once: the Outbox looks on GitHub first.
  */
 export async function sendOutgoing(
   { configDir, outbox }: { configDir: string; outbox: JobOutbox },
   job: JobState,
 ): Promise<string[]> {
-  const refused: string[] = [];
+  const reasons: string[] = [];
   for (const item of [...(job.outgoing ?? [])]) {
     const { target, text, stage, attempt, allowed } = item;
+    let refused: string | undefined;
     try {
-      if (allowed) await outbox.stageReport({ stage, attempt, text });
+      if (allowed) await outbox.stageReport({ stage, attempt, text: `${UNREAD}\n\n${text}` });
       else {
         await outbox.comment(
           { stage, attempt, issue: target, text },
@@ -24,11 +28,20 @@ export async function sendOutgoing(
       }
     } catch (error) {
       if (isRateLimit(error) || isTokenError(error) || isTransient(error)) throw error;
-      refused.push(`The comment on #${target} was not sent: ${explain(error)}`);
-      continue;
+      refused = explain(error);
+      reasons.push(`The comment on #${target} was not sent: ${refused}`);
     }
     job.outgoing = job.outgoing?.filter((other) => other !== item) ?? [];
+    if (refused !== undefined) askAgain(job, item, refused);
     saveJob(configDir, job);
   }
-  return refused;
+  return reasons;
+}
+
+/** Puts a refused text among those whose Gate opens next. */
+function askAgain(job: JobState, item: Outgoing, refused: string): void {
+  const { from, attempt, target, text, reason, replyTo } = item;
+  const asked = { target, text, reason, ...(replyTo !== undefined && { replyTo }), refused };
+  const pending = job.pending ?? { stage: from, attempt };
+  job.pending = { ...pending, texts: [...(pending.texts ?? []), asked] };
 }

@@ -39,11 +39,24 @@ export interface StageContext {
 }
 
 export type Ended =
-  | { kind: "done"; report: string; summary?: string; next?: StageName; texts?: OutboundText[] }
+  | {
+      kind: "done";
+      report: string;
+      summary?: string;
+      next?: StageName;
+      texts?: OutboundText[];
+      redrafted?: true;
+    }
   /** The Worker ended "blocked" and asked the owner for something. */
-  | { kind: "ask"; question?: Question; texts?: OutboundText[]; blocked?: string }
+  | {
+      kind: "ask";
+      question?: Question;
+      texts?: OutboundText[];
+      blocked?: string;
+      redrafted?: true;
+    }
   /** The Job cannot go on, and another attempt would not help. */
-  | { kind: "stop"; why: string; detail?: string; workflow?: string[] }
+  | { kind: "stop"; why: string; public?: string; detail?: string; workflow?: string[] }
   /**
    * Another attempt may help. `why` goes to GitHub, `detail` stays here, and `output` is a file
    * that holds more.
@@ -301,16 +314,20 @@ async function work(
     ...asked,
     text: publicText(asked.text, context),
   }));
-  // A redraft is over once the Worker has ended with texts or "done". A question keeps it.
+  // A redraft is over once the Worker has ended with texts. A question keeps it, and a failure.
   const redraft = job.redraft;
+  const redrafted = redraft && { redrafted: true as const };
   if (status === "blocked") {
     if (texts) {
       delete job.redraft;
-      return { kind: "ask", texts, blocked: summary };
+      return { kind: "ask", texts, blocked: summary, ...redrafted };
     }
     if (question) return { kind: "ask", question: publicQuestion(question, context) };
-    return { kind: "stop", why: `The Worker is blocked.\n\n${summary}` };
+    // The summary of a redraft may tell of what the owner said: only the Gate shows it.
+    const hidden = redraft && { public: "The Worker that was to redraft the texts is blocked." };
+    return { kind: "stop", why: `The Worker is blocked.\n\n${summary}`, ...hidden };
   }
+  if (redraft && !texts) return { kind: "failed", why: "The Worker redrafted no text." };
   // With the workflow changes taken out there may be nothing left to do, and a redraft needs none.
   if (outcome.commits.length === 0 && !job.note?.tookOut && !redraft) {
     const why = "The Worker ended without a commit.";
@@ -318,12 +335,12 @@ async function work(
   }
   delete job.redraft;
   if (redraft?.blocked !== undefined) {
-    return { kind: "ask", ...(texts && { texts }), blocked: redraft.blocked };
+    return { kind: "ask", ...(texts && { texts }), blocked: redraft.blocked, ...redrafted };
   }
   delete job.note;
   const asked = texts && { texts };
   // Its summary may tell of the texts the owner sent back, so it is not published.
-  if (redraft) return { kind: "done", report: "The texts were redrafted.", ...asked };
+  if (redraft) return { kind: "done", report: "The texts were redrafted.", ...asked, ...redrafted };
   const report = `${summary}\n\nCommits: ${outcome.commits.length}`;
   return { kind: "done", summary, report, ...asked };
 }

@@ -12,30 +12,35 @@ import type { GateText, JobState, Pending } from "./state.ts";
  * needs no Gate is queued, and the rest is kept until its Gate opens.
  */
 export function ask(context: StageContext, job: JobState, pending: Pending): void {
-  const { texts, question, stage, attempt, blocked } = pending;
+  const { texts, question, stage, attempt, blocked, redrafted } = pending;
   if (question) {
     job.pending = pending;
     return;
   }
-  const ownIssue = context.config.textsWithoutGate.includes("job-issue-comment");
+  // What a redraft writes was asked for by the owner, who reads all of it.
+  const ownIssue = !redrafted && context.config.textsWithoutGate.includes("job-issue-comment");
   const allowed = (text: OutboundText) => ownIssue && text.target === job.issue;
   const gated = (texts ?? []).filter((text) => !allowed(text));
   job.outgoing = [
     ...(job.outgoing ?? []),
-    ...(texts ?? []).filter(allowed).map(({ target, text }, index) => ({
-      target,
-      text,
+    ...(texts ?? []).filter(allowed).map((text, index) => ({
+      ...text,
+      from: stage,
       stage: `${stage}.note-${index + 1}`,
       attempt,
       allowed: true as const,
     })),
   ];
   if (gated.length > 0) job.pending = { ...pending, texts: gated };
-  else if (blocked !== undefined) job.blocked = blocked;
+  else if (blocked !== undefined) {
+    job.blocked = { summary: blocked, ...(redrafted && { redrafted }) };
+  }
 }
 
 type Found = {
   title: string;
+  state: string;
+  locked?: boolean;
   pull_request?: object;
 };
 type Comment = { body?: string; user: { login: string } | null; issue_url: string };
@@ -47,6 +52,7 @@ async function look<T>(context: StageContext, path: string): Promise<T | { missi
   } catch (error) {
     if (!(error instanceof GitHubError) || isTransient(error)) throw error;
     if (error.status === 404 || error.status === 410) return { missing: "GitHub has none." };
+    if (error.status >= 300 && error.status < 400) return { missing: "It has moved." };
     context.log(explain(error));
     return { missing: "GitHub does not give it." };
   }
@@ -55,8 +61,15 @@ async function look<T>(context: StageContext, path: string): Promise<T | { missi
 /** A text of the Gate as the owner is to see it: its target and message as GitHub has them. */
 async function describe(
   context: StageContext,
-  asked: OutboundText,
+  { refused, ...asked }: OutboundText & { refused?: string },
 ): Promise<Omit<GateText, "file">> {
+  const found = await lookUp(context, asked);
+  if (refused === undefined) return found;
+  const problem = [`It was not sent: ${refused}`, found.problem].filter(Boolean).join(" ");
+  return { ...found, problem };
+}
+
+async function lookUp(context: StageContext, asked: OutboundText): Promise<Omit<GateText, "file">> {
   const { target, replyTo } = asked;
   const issue = await look<Found>(context, `/issues/${target}`);
   if ("missing" in issue) {
@@ -66,6 +79,8 @@ async function describe(
   const to = {
     kind: issue.pull_request ? ("pull request" as const) : ("issue" as const),
     title: issue.title,
+    ...(issue.state === "closed" && { closed: true as const }),
+    ...(issue.locked && { locked: true as const }),
   };
   if (replyTo === undefined) return { ...asked, to };
   const comment = await look<Comment>(context, `/issues/comments/${replyTo}`);
@@ -84,7 +99,7 @@ export async function openPendingGate(context: StageContext, job: JobState): Pro
   const { pending } = job;
   const { issue, policy } = context;
   if (!pending) return;
-  const { stage, attempt, question, texts = [], blocked } = pending;
+  const { stage, attempt, question, texts = [], blocked, redrafted } = pending;
   const id = randomUUID();
   const worktree = await worktreeOf(policy.checkout, job.branch);
   const base = { id, stage, attempt, title: issue.title, ...(worktree && { worktree }) };
@@ -104,6 +119,7 @@ export async function openPendingGate(context: StageContext, job: JobState): Pro
       kind: "outbound-text",
       texts: described.map((text, index) => ({ ...text, file: files[index] as string })),
       ...(blocked !== undefined && { blocked }),
+      ...(redrafted && { redrafted }),
     };
   }
   delete job.pending;

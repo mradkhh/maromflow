@@ -1,6 +1,7 @@
 /** What the owner's answer changes in a Job. */
 import { randomUUID } from "node:crypto";
 import { type Answer, readDecisions } from "../gate/answer.ts";
+import { decisionText } from "./decision.ts";
 import { noteOf, resume } from "./gate.ts";
 import {
   type Gate,
@@ -44,19 +45,38 @@ function takeTexts(configDir: string, job: JobState, gate: TextGate): void {
   }));
   job.outgoing = [
     ...(job.outgoing ?? []),
-    ...texts.flatMap(({ target, decision }, index) =>
+    ...texts.flatMap(({ decision, ...asked }, index) =>
       decision.answer === "approve"
-        ? [{ target, text: decision.text, stage: textStage(gate, index), attempt: gate.attempt }]
+        ? [
+            {
+              ...asked,
+              text: decision.text,
+              from: gate.stage,
+              stage: textStage(gate, index),
+              attempt: gate.attempt,
+            },
+          ]
         : [],
     ),
   ];
-  if (texts.some(({ decision }) => decision.answer === "redo")) {
-    job.redraft = { texts, ...(gate.blocked !== undefined && { blocked: gate.blocked }) };
-    again(job, gate.stage);
-  } else {
-    delete job.redraft;
-    if (gate.blocked !== undefined) job.blocked = gate.blocked;
+  // A redraft of the same round may wait already: this Gate then asked about a refused text.
+  const earlier = job.redraft;
+  if (!earlier && !texts.some(({ decision }) => decision.answer === "redo")) {
+    if (gate.blocked !== undefined) {
+      const { blocked: summary, redrafted } = gate;
+      job.blocked = { summary, ...(redrafted && { redrafted }) };
+    }
+    return;
   }
+  const askedAnew = (target: number, sent: string) =>
+    gate.texts.some((other) => other.target === target && other.text === sent);
+  const kept = (earlier?.texts ?? []).filter(
+    ({ target, decision }) => decision.answer !== "approve" || !askedAnew(target, decision.text),
+  );
+  const blocked = gate.blocked ?? earlier?.blocked ?? job.blocked?.summary;
+  delete job.blocked;
+  job.redraft = { texts: [...kept, ...texts], ...(blocked !== undefined && { blocked }) };
+  again(job, gate.stage);
 }
 
 /** The answer goes on the issue, and to this and every later Worker. */
@@ -69,13 +89,10 @@ function takeDecision(
   const { question, options } = gate.question;
   const given =
     answer.answer === "option" ? `${answer.option}. ${options[answer.option - 1]}` : answer.text;
-  job.decisions = [...(job.decisions ?? []), { question, answer: given }];
-  report(
-    job,
-    gate,
-    "decision",
-    forIssue(`**maromflow** Decision of the owner\n\nQuestion: ${question}\n\nAnswer: ${given}`),
-  );
+  const decided = { question, options, answer: given };
+  job.decisions = [...(job.decisions ?? []), decided];
+  const record = `**maromflow** Decision of the owner\n\n${decisionText(decided)}`;
+  report(job, gate, "decision", forIssue(record));
   again(job, gate.stage);
 }
 
@@ -137,7 +154,7 @@ export function applyAnswer(taking: Taking): string | undefined {
     gate.kind === "business-question"
   ) {
     takeDecision(job, gate, answer, forIssue);
-    if (idle) say(`the question. ${idle}`);
+    if (idle) say("the question");
   }
   if (answer.answer === "hold" || answer.answer === "stop") {
     job.unsent = [...(job.unsent ?? []), { unlabel: entryLabel }];
