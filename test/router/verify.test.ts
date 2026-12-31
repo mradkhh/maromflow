@@ -164,7 +164,7 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
   test("ends a command at its time limit with all it started", async () => {
     const w = await withRepo(
       { verify: "echo started; sleep 300 & sleep 300" },
-      { policy: { limits: { scriptSeconds: 1, attempts: 1 } } },
+      { policy: { limits: { scriptSeconds: 3, attempts: 1 } } },
     );
     w.ticket(1);
     await run(w, stopped(w), 0);
@@ -275,11 +275,15 @@ echo '{"status":"done","summary":"Changed."}' > "$RESULT"`),
 
   test("takes a Repo config that the base branch gets during a Job", async () => {
     const w = await withRepo({ verify: "false" });
-    w.script(workers(`sleep 1\n${commit("fixed.txt", "Tried.")}`));
+    // The fix Worker waits until the base branch has its new config.
+    const changed = join(w.root, "changed");
+    const wait = `while [ ! -f '${changed}' ]; do sleep 0.05; done`;
+    w.script(workers(`${wait}\n${commit("fixed.txt", "Tried.")}`));
     w.ticket(1);
     const router = w.start();
     while (w.terminals().length < 2) await new Promise((resume) => setTimeout(resume, 20));
     w.onGitHub("main", { ".maromflow.json": JSON.stringify({ ...CONFIG, verify: "true" }) });
+    writeFileSync(changed, "");
     await router.idle();
     expect(w.github.pulls.map((pull) => pull.head)).toEqual([BRANCH]);
   });
