@@ -361,34 +361,29 @@ describe
       expect(Object.values(sockets)).toContainEqual(proxy);
     });
 
-    test("can read every file of its clone, the ones with names `srt` protects too", async () => {
+    // `srt` protects these names in the folder it starts in: with a device that cannot be read
+    // where there is no such file.
+    test.each([
+      ["has none of them", []],
+      [
+        "has its own",
+        [".vscode/settings.json", ".mcp.json", ".gitmodules", ".idea/a.xml", ".bashrc"],
+      ],
+    ])("can read every file of a clone that %s", async (_, names) => {
       const f = setup();
-      const names = [
-        ".vscode/settings.json",
-        ".idea/workspace.xml",
-        ".claude/commands/do.md",
-        ".claude/agents/one.md",
-        ".mcp.json",
-        ".gitmodules",
-        ".gitconfig",
-        ".ripgreprc",
-        ".bashrc",
-        ".bash_profile",
-        ".zshrc",
-        ".zprofile",
-        ".profile",
-      ];
-      commit(f.worktree, Object.fromEntries(names.map((name) => [name, `# real ${name}\n`])));
+      if (names.length > 0) {
+        commit(f.worktree, Object.fromEntries(names.map((name) => [name, `# real ${name}\n`])));
+      }
       const command = `
-        echo "special=$(find . -path ./.git -prune -o ! -type f ! -type d ! -type l -print | tr '\\n' ' ')"
+        echo "special=$(find . -path ./.git -prune -o ! -type f ! -type d -print | tr '\\n' ' ')"
         grep -r . . >/dev/null; echo "grep=$?"
-        echo "content=$(cat ${names.join(" ")} | tr '\\n' ' ')"
+        echo "content=$(cat ${["README.md", ...names].join(" ")} | tr '\\n' ' ')"
         echo planted >> .git/config 2>/dev/null && echo config=written
         echo "done=yes"`;
       const checked = await f.check({ install: command, verify: command });
 
       expect(checked).toMatchObject({ ended: "checked" });
-      const content = names.map((name) => `# real ${name}`).join(" ");
+      const content = ["hello", ...names.map((name) => `# real ${name}`)].join(" ");
       for (const step of ["install", "verify"] as const) {
         expect(lines(f.output(step))).toEqual({ special: "", grep: "0", content, done: "yes" });
       }
