@@ -14,6 +14,7 @@ import { checkBranch } from "../worker/check.ts";
 import { createWorktree } from "../worker/orca.ts";
 import { outputTail } from "../worker/output.ts";
 import { runStage } from "../worker/run-stage.ts";
+import type { OutboundText, Question } from "../worker/stage-result.ts";
 import { type baseBranches, baseRef } from "./base.ts";
 import { brief, type Failure, type Issue } from "./brief.ts";
 import { type JobState, jobDir, type StageName } from "./state.ts";
@@ -38,7 +39,9 @@ export interface StageContext {
 }
 
 export type Ended =
-  | { kind: "done"; report: string; summary?: string; next?: StageName }
+  | { kind: "done"; report: string; summary?: string; next?: StageName; texts?: OutboundText[] }
+  /** The Worker ended "blocked" and asked the owner for something. */
+  | { kind: "ask"; question?: Question; texts?: OutboundText[]; blocked?: string }
   /** The Job cannot go on, and another attempt would not help. */
   | { kind: "stop"; why: string; detail?: string; workflow?: string[] }
   /**
@@ -55,7 +58,10 @@ export type Ended =
   | { kind: "interrupted" };
 
 /** Text for GitHub, without the folders of this machine. */
-export function publicText(text: string, { configDir, policy }: StageContext): string {
+export function publicText(
+  text: string,
+  { configDir, policy }: Pick<StageContext, "configDir" | "policy">,
+): string {
   return text
     .replaceAll(configDir, "<maromflow>")
     .replaceAll(policy.checkout, "<checkout>")
@@ -172,7 +178,7 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
   };
 }
 
-type Comment = { body?: string; user: { login: string; type: string } | null };
+type Comment = { id: number; body?: string; user: { login: string; type: string } | null };
 
 /** What installing keeps of a Job. Only Prepare, which runs code of the base only, fills it. */
 const cache = (context: StageContext, job: JobState) =>
@@ -228,9 +234,14 @@ async function stageBrief(context: StageContext, job: JobState, failure?: Failur
         comment.user?.type === "User" &&
         comment.user.login.toLowerCase() === policy.owner.toLowerCase(),
     )
-    .map((comment) => comment.body ?? "");
+    .map(({ id, user, body }) => ({ id, author: user?.login ?? "", body: body ?? "" }));
   const owner = job.note && { note: job.note, fix: job.stage === "fix" };
-  return brief(issue, owners, report?.body, context.config, failure, owner);
+  return brief(issue, owners, report?.body, context.config, {
+    ...(failure && { failure }),
+    ...(owner && { owner }),
+    ...(job.redraft && { redraft: job.redraft }),
+    ...(job.decisions && { decisions: job.decisions }),
+  });
 }
 
 /** Runs the Worker of Build or of Fix, and says how it ended. */
@@ -285,16 +296,44 @@ async function work(
     const why = `The Worker failed: ${outcome.reason}.`;
     return { kind, why, detail: outcome.detail };
   }
-  const { status, summary } = outcome.result;
-  if (status === "blocked") return { kind: "stop", why: `The Worker is blocked.\n\n${summary}` };
-  // With the workflow changes taken out there may be nothing left to do.
-  if (outcome.commits.length === 0 && !job.note?.tookOut) {
+  const { status, summary, question } = outcome.result;
+  const texts = outcome.result.texts?.map((asked) => ({
+    ...asked,
+    text: publicText(asked.text, context),
+  }));
+  // A redraft is over once the Worker has ended with texts or "done". A question keeps it.
+  const redraft = job.redraft;
+  if (status === "blocked") {
+    if (texts) {
+      delete job.redraft;
+      return { kind: "ask", texts, blocked: summary };
+    }
+    if (question) return { kind: "ask", question: publicQuestion(question, context) };
+    return { kind: "stop", why: `The Worker is blocked.\n\n${summary}` };
+  }
+  // With the workflow changes taken out there may be nothing left to do, and a redraft needs none.
+  if (outcome.commits.length === 0 && !job.note?.tookOut && !redraft) {
     const why = "The Worker ended without a commit.";
     return { kind: failure ? "rejected" : "failed", why };
   }
+  delete job.redraft;
+  if (redraft?.blocked !== undefined) {
+    return { kind: "ask", ...(texts && { texts }), blocked: redraft.blocked };
+  }
   delete job.note;
-  return { kind: "done", summary, report: `${summary}\n\nCommits: ${outcome.commits.length}` };
+  const asked = texts && { texts };
+  // Its summary may tell of the texts the owner sent back, so it is not published.
+  if (redraft) return { kind: "done", report: "The texts were redrafted.", ...asked };
+  const report = `${summary}\n\nCommits: ${outcome.commits.length}`;
+  return { kind: "done", summary, report, ...asked };
 }
+
+const publicQuestion = (asked: Question, context: StageContext): Question => ({
+  question: publicText(asked.question, context),
+  options: asked.options.map((option) => publicText(option, context)),
+  recommended: asked.recommended,
+  why: publicText(asked.why, context),
+});
 
 const build = (context: StageContext, job: JobState) => work(context, job, context.policy.build);
 
@@ -302,6 +341,8 @@ const build = (context: StageContext, job: JobState) => work(context, job, conte
 const OUTPUT_FOR_FIX = 32 * 1024;
 
 async function fix(context: StageContext, job: JobState): Promise<Ended> {
+  // Only texts are asked of it; a failure on record is for the Verify that follows.
+  if (job.redraft) return work(context, job, context.policy.fix);
   if (!job.failed && !job.note) {
     return { kind: "done", report: "No failure is on record.", next: "verify" };
   }
@@ -318,7 +359,7 @@ async function fix(context: StageContext, job: JobState): Promise<Ended> {
   const why = failure ? "after a failed check" : "at the owner's request";
   const ended = await work(context, job, context.policy.fix, failure);
   // The description of the pull request starts with Build's, which is no longer the whole truth.
-  if (ended.kind === "done") {
+  if (ended.kind === "done" && ended.summary !== undefined) {
     ended.summary = `${job.summary ?? ""}\n\n**Changed ${why}:** ${ended.summary}`;
   }
   return ended;

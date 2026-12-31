@@ -1,10 +1,17 @@
 /**
- * What the Gate program prints. The title of the issue, a Worker's summary and the output of
- * commands are untrusted: they are shown without control sequences, and every line of theirs starts
- * with a mark that no line of the program's own has.
+ * What the Gate program prints. The title of the issue, a Worker's words, comments on GitHub and
+ * the output of commands are untrusted: they are shown without control sequences, and every line of
+ * theirs starts with a mark that no line of the program's own has.
  */
 import { stripVTControlCharacters } from "node:util";
-import type { JobState } from "../router/state.ts";
+import type {
+  FailureGate,
+  Gate,
+  GateText,
+  JobState,
+  QuestionGate,
+  StageName,
+} from "../router/state.ts";
 
 /** Below the width of a phone, so that the terminal wraps no line by itself. */
 const WIDTH = 40;
@@ -17,6 +24,14 @@ const STAGE_TITLES = {
   fix: "Fix",
   publish: "Publish",
 } as const;
+
+const KINDS = {
+  "repeated-failure": { name: "repeated failure", push: "stopped" },
+  "outbound-text": { name: "outbound text", push: "has text to send" },
+  "business-question": { name: "business question", push: "asks a question" },
+} as const;
+
+export const kindName = (gate: Gate) => KINDS[gate.kind].name;
 
 /** `text` without anything a terminal acts on. Of a long one the start or the end is kept. */
 export function plain(text: string, max: number, keep: "start" | "end" = "start"): string {
@@ -63,19 +78,24 @@ export function wrap(text: string, mark = "", width = WIDTH): string {
 const quoted = (text: string, max: number, keep?: "start" | "end") =>
   wrap(plain(text, max, keep) || "(nothing)", MARK);
 
-export const ANSWERS = `Answers:
+export function header(job: JobState, gate: Gate): string {
+  return (
+    `\nGATE: ${kindName(gate)}\nJob #${job.issue}\n${quoted(gate.title, 200)}\n` +
+    `Stage: ${STAGE_TITLES[gate.stage]}\n`
+  );
+}
+
+export const FAILURE_ANSWERS = `Answers:
 retry         try again
 retry <note>  send back with a note
 hold          pause, label comes off
 stop          end the Job`;
 
-export const HINT = "Type retry, retry <note>, hold or stop.";
+export const FAILURE_HINT = "Type retry, retry <note>, hold or stop.";
 
-export function gateText(job: JobState): string {
-  const { gate, issue, branch } = job;
-  if (!gate) return "";
+export function failureText(job: JobState, gate: FailureGate): string {
+  const { branch } = job;
   const parts = [
-    `GATE: repeated failure\nJob #${issue}\n${quoted(gate.title, 200)}\nStage: ${STAGE_TITLES[gate.stage]}`,
     // Room for the longest summary of a Worker, whose question is often at its end.
     `Why it stopped:\n${quoted(gate.why, 10_000)}`,
     `Tried so far:\n${gate.tried.map((line) => quoted(line, 200)).join("\n") || `${MARK}nothing`}`,
@@ -112,7 +132,62 @@ export function gateText(job: JobState): string {
       ].join("\n"),
     );
   }
-  return `\n${[...parts, ANSWERS].join("\n\n")}\n`;
+  return `\n${[...parts, FAILURE_ANSWERS].join("\n\n")}\n`;
+}
+
+export const TEXT_ANSWERS = `Answers:
+approve (a)   send it as shown
+edit (e)      change it first
+redo <why>    have it written anew
+drop (d)      send nothing
+hold (h)      pause the Job
+stop (s)      end the Job`;
+
+export const TEXT_HINT = "Type approve, edit, redo <why>, drop, hold or stop.";
+
+/** A text to be sent is shown whole, as it is: `clean` has taken out what would not show. */
+export const exact = (text: string) => wrap(text, MARK);
+
+/** One text of a Gate. `draft` is the text as it is now, or why there is none. */
+export function textItem(
+  item: GateText,
+  index: number,
+  count: number,
+  draft: { text: string } | { problem: string },
+): string {
+  const to = item.to
+    ? `On ${item.to.kind} #${item.target}:\n${quoted(item.to.title, 200)}`
+    : `On #${item.target}`;
+  const parts = [
+    `Text ${index + 1} of ${count}\n${to}`,
+    `Why:\n${quoted(item.reason, 2000)}`,
+    ...(item.answers
+      ? [
+          `It answers comment ${item.replyTo}\nof:\n${quoted(item.answers.author, 100)}\n` +
+            `which says:\n${quoted(item.answers.body, 4000)}`,
+        ]
+      : []),
+    ...(item.problem ? [wrap(`NOTE: ${item.problem}`)] : []),
+    "text" in draft ? `The text to send:\n${exact(draft.text)}` : wrap(draft.problem),
+  ];
+  return `\n${[...parts, TEXT_ANSWERS].join("\n\n")}`;
+}
+
+export const QUESTION_HINT = "Type an option's number, your own answer, hold or stop.";
+
+export function questionText({ question }: QuestionGate): string {
+  const options = question.options.map((option, index) => `Option ${index + 1}:\n${exact(option)}`);
+  return `\n${[
+    `The question:\n${exact(question.question)}`,
+    ...options,
+    `The Worker recommends option ${question.recommended}:\n${exact(question.why)}`,
+    wrap("Your answer and the question will be public on the issue."),
+    `Answers:
+<number>      take that option
+<your words>  answer in your own
+hold (h)      pause the Job
+stop (s)      end the Job`,
+  ].join("\n\n")}\n`;
 }
 
 /** At most `max` bytes of UTF-8, with no half character, as base64. */
@@ -122,25 +197,26 @@ function encoded(text: string, max: number): string {
   return Buffer.from(cut).toString("base64");
 }
 
-export const terminalTitle = (issue: number, stage: keyof typeof STAGE_TITLES) =>
+export const terminalTitle = (issue: number, stage: StageName) =>
   `maromflow gate #${issue} ${STAGE_TITLES[stage]}`;
 
 /** Empties the screen and its scrollback: the login shell may have printed a screenful. */
 export const CLEAR_SCREEN = "\x1b[2J\x1b[3J\x1b[H";
 
-export const titleSignal = (job: JobState) =>
-  job.gate ? `\x1b]0;${terminalTitle(job.issue, job.gate.stage)}\x07` : "";
+export const titleSignal = (job: JobState, gate: Gate) =>
+  `\x1b]0;${terminalTitle(job.issue, gate.stage)}\x07`;
 
 /**
  * The reports of the Program Status Protocol (OSC 7501) that have Orca alert its owner: `working`,
  * and then `blocked`, which the alert is for.
  */
-export function statusSignals(job: JobState): [string, string] {
-  const { gate, issue } = job;
+export function statusSignals(job: JobState, gate: Gate): [string, string] {
   const report = (body: string) => `\x1b]7501;${body}:app=maromflow\x1b\\`;
-  if (!gate) return ["", ""];
-  const title = encoded(`#${issue} ${gate.title}`, 192);
-  const msg = encoded(`${STAGE_TITLES[gate.stage]} stopped. Answer the Gate.`, 2048);
+  const title = encoded(`#${job.issue} ${gate.title}`, 192);
+  const msg = encoded(
+    `${STAGE_TITLES[gate.stage]} ${KINDS[gate.kind].push}. Answer the Gate.`,
+    2048,
+  );
   return [report("state=working"), report(`state=blocked:kind=question:title=${title}:msg=${msg}`)];
 }
 

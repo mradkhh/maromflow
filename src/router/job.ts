@@ -1,14 +1,17 @@
 /** Takes one Job as far as it can go now: Stage, then its report, then the next Stage. */
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { kindName } from "../gate/text.ts";
 import { OutboxRefusal } from "../outbox/index.ts";
 import { removeTree } from "../worker/clone.ts";
 import { orcaRunning } from "../worker/orca.ts";
+import { ask, openPendingGate } from "./ask.ts";
 import type { Clock } from "./clock.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
 import { noteTried, openGate, type Stopped } from "./gate.ts";
+import { sendOutgoing } from "./outgoing.ts";
 import { type Ended, publicText, STAGES, type StageContext, worktreeOf } from "./stages.ts";
-import { type JobState, jobDir, saveJob } from "./state.ts";
+import { type Gate, type JobState, jobDir, saveJob } from "./state.ts";
 // One Job's work may meet an outage this often while polling still works, before the Job stops at a
 // Gate. With the growing waits that is some eight hours.
 import { MAX_OUTAGE_WAIT_MS, MAX_OUTAGES } from "./unsent.ts";
@@ -21,26 +24,30 @@ export async function advanceJob(
 ): Promise<"finished" | "wait"> {
   const { configDir, policy, signal, log } = context;
   const save = () => saveJob(configDir, job);
-  /** Where the Job would end by itself, it waits for the owner instead. */
-  const stop = async (stopped: Omit<Stopped, "title" | "worktree" | "checkout">) => {
-    const { title } = STAGES[job.stage];
-    const worktree = await worktreeOf(policy.checkout, job.branch).catch(() => undefined);
-    const { id } = openGate(configDir, job, {
-      ...stopped,
-      title: context.issue.title,
-      worktree,
-      checkout: policy.checkout,
-    });
+  /** Says on the issue that the Job waits at its Gate. */
+  const waiting = (gate: Gate, why: string) => {
+    const { title } = STAGES[gate.stage];
     const text =
-      `**maromflow** ${title}: waiting for you at a Gate\n\n${stopped.why}\n\n` +
+      `**maromflow** ${title}: waiting for you at a Gate\n\n${why}\n\n` +
       "Answer in the Gate terminal in Orca.";
     const report = {
-      stage: `${job.stage}.gate-${id.slice(0, 8)}`,
+      stage: `${gate.stage}.gate-${gate.id.slice(0, 8)}`,
       attempt: Math.max(job.attempt, 1),
       text: publicText(text, context),
     };
     job.unsent = [...(job.unsent ?? []), report];
     log(`#${job.issue}: ${title} stops at a Gate`);
+  };
+  /** Where the Job would end by itself, it waits for the owner instead. */
+  const stop = async (stopped: Omit<Stopped, "title" | "worktree" | "checkout">) => {
+    const worktree = await worktreeOf(policy.checkout, job.branch).catch(() => undefined);
+    const gate = openGate(configDir, job, {
+      ...stopped,
+      title: context.issue.title,
+      worktree,
+      checkout: policy.checkout,
+    });
+    waiting(gate, stopped.why);
   };
 
   /** Waits longer after each outage. False when there were too many. */
@@ -73,6 +80,47 @@ export async function advanceJob(
         noteTried(job, `${STAGES[job.stage].title} ${job.attempt}: ${why}`);
         await stop({ why, detail: explain(error) });
       }
+      save();
+      continue;
+    }
+    if (job.outgoing?.length) {
+      let refused: string[];
+      try {
+        refused = await sendOutgoing(context, job);
+        job.outages = 0;
+      } catch (error) {
+        passOn(error);
+        if (isTransient(error) && backOff(error)) return "wait";
+        refused = [`GitHub kept failing: ${explain(error)}`];
+      }
+      if (refused.length > 0) {
+        const why = refused.join("\n");
+        noteTried(job, why);
+        await stop({ why, detail: why });
+      }
+      save();
+      continue;
+    }
+    if (job.pending) {
+      try {
+        await openPendingGate(context, job);
+        job.outages = 0;
+        const gate = job.gate as Gate | undefined;
+        if (gate) waiting(gate, `Kind: ${kindName(gate)}.`);
+      } catch (error) {
+        passOn(error);
+        if (isTransient(error) && backOff(error)) return "wait";
+        // It stays pending, and its Gate is opened again after a "retry".
+        const why = "maromflow could not open the Gate for what the Worker asked.";
+        await stop({ why, detail: explain(error) });
+      }
+      save();
+      continue;
+    }
+    if (job.blocked !== undefined) {
+      const why = `The Worker is blocked.\n\n${job.blocked}`;
+      delete job.blocked;
+      await stop({ why });
       save();
       continue;
     }
@@ -119,9 +167,16 @@ export async function advanceJob(
 
     if (ended.kind !== "interrupted") {
       const outcome =
-        ended.kind === "done" ? "done" : ended.kind === "limit" ? "usage limit" : ended.why;
+        ended.kind === "done"
+          ? "done"
+          : ended.kind === "ask"
+            ? "asked you"
+            : ended.kind === "limit"
+              ? "usage limit"
+              : ended.why;
       noteTried(job, `${stage.title} ${job.attempt}: ${outcome}`);
     }
+    const asking = () => ({ stage: job.stage, attempt: job.attempt });
     switch (ended.kind) {
       case "interrupted":
         return "wait";
@@ -132,6 +187,18 @@ export async function advanceJob(
           text: `**maromflow** ${stage.title}: done\n\n${ended.report}`,
           next: ended.next ?? stage.next,
         };
+        if (ended.texts) ask(context, job, { ...asking(), texts: ended.texts });
+        break;
+      case "ask":
+        job.outages = 0;
+        job.failures = 0;
+        job.limitHits = 0;
+        ask(context, job, {
+          ...asking(),
+          ...(ended.question && { question: ended.question }),
+          ...(ended.texts && { texts: ended.texts }),
+          ...(ended.blocked !== undefined && { blocked: ended.blocked }),
+        });
         break;
       case "stop":
         await stop(ended);

@@ -1,19 +1,28 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { OutboundText, Question } from "../worker/stage-result.ts";
 
 const STAGE_NAMES = ["prepare", "build", "verify", "fix", "publish"] as const;
 
 export type StageName = (typeof STAGE_NAMES)[number];
 
-/** A point where the Job waits for the owner. The Gate program only reads it. */
-export interface Gate {
+interface GateBase {
   /** Its own for every Gate, so that an answer cannot count for another. */
   id: string;
-  kind: "repeated-failure";
-  /** The Stage that stopped. */
+  /** The Stage that stopped or asked. */
   stage: StageName;
   /** The title of the Job's issue. */
   title: string;
+  /** The Job's worktree, once it has one. */
+  worktree?: string;
+  /** The handle of the Gate's latest terminal. */
+  terminal?: string;
+  /** It has alerted already. */
+  silent?: true;
+}
+
+export interface FailureGate extends GateBase {
+  kind: "repeated-failure";
   why: string;
   /** The Job's attempts so far, each with its outcome. */
   tried: string[];
@@ -22,10 +31,73 @@ export interface Gate {
   workflow?: string[];
   /** The checkout, where the owner can push such a branch. */
   checkout?: string;
-  /** The Job's worktree, once it has one. */
-  worktree?: string;
-  /** The handle of the Gate's latest terminal. */
-  terminal?: string;
+}
+
+/** What the owner said about one outbound text. An approval holds the exact text it was for. */
+export type Decision =
+  | { answer: "approve"; text: string }
+  | { answer: "redo"; reason: string; draft: string }
+  | { answer: "drop" };
+
+export interface GateText extends OutboundText {
+  /** What GitHub has at `target`; none when there is nothing that can be written on. */
+  to?: { kind: "issue" | "pull request"; title: string };
+  /** The comment it answers, as GitHub has it. */
+  answers?: { author: string; body: string };
+  /** What is wrong with `target` or `replyTo`. */
+  problem?: string;
+  /** The draft file, which the owner may edit. */
+  file: string;
+  /** Kept here while the Job is on Hold. */
+  decision?: Decision;
+}
+
+export interface TextGate extends GateBase {
+  kind: "outbound-text";
+  /** The attempt that asked, which marks its comments. */
+  attempt: number;
+  texts: GateText[];
+  /** The summary of a Worker that ended "blocked". */
+  blocked?: string;
+}
+
+export interface QuestionGate extends GateBase {
+  kind: "business-question";
+  attempt: number;
+  question: Question;
+}
+
+/** A point where the Job waits for the owner. The Gate program only reads it. */
+export type Gate = FailureGate | TextGate | QuestionGate;
+
+/** The name under which the n-th text of a Gate is marked on GitHub. */
+export const textStage = (gate: TextGate, index: number) =>
+  `${gate.stage}.text-${gate.id.slice(0, 8)}-${index + 1}`;
+
+/** What a Stage asked for, until its Gate is open. */
+export interface Pending {
+  stage: StageName;
+  attempt: number;
+  texts?: OutboundText[];
+  question?: Question;
+  blocked?: string;
+}
+
+/** A comment that the Job waits to have sent. */
+export interface Outgoing {
+  target: number;
+  text: string;
+  stage: string;
+  attempt: number;
+  /** No Gate approved it: the Repo config allows it, and it is sent neutralised. */
+  allowed?: true;
+}
+
+/** What a fresh Worker redrafts from. */
+export interface Redraft {
+  texts: (OutboundText & { decision: Decision })[];
+  /** The Worker that asked for them was blocked: the Stage is not done once they are. */
+  blocked?: string;
 }
 
 /** A write to GitHub that nothing waits for: it is tried until it gets through or cannot. */
@@ -71,8 +143,16 @@ export interface JobState {
   summary?: string;
   /** While there is one, the Job waits for the owner and takes no Stage. */
   gate?: Gate;
-  /** On Hold, until the entry label is put on the issue again. */
-  hold?: { stage: StageName; labelledAt: number };
+  /** On Hold, until the entry label is put on the issue again. `gate` is then open again. */
+  hold?: { stage: StageName; labelledAt: number; gate?: TextGate | QuestionGate };
+  pending?: Pending;
+  /** Comments to send before the next Stage. */
+  outgoing?: Outgoing[];
+  /** A Worker ended "blocked" and asked for texts: its Gate opens once they are dealt with. */
+  blocked?: string;
+  redraft?: Redraft;
+  /** The owner's answers to business questions, for every later Worker. */
+  decisions?: { question: string; answer: string }[];
   note?: Note;
   tried?: string[];
   unsent?: Unsent[];

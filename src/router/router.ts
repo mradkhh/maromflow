@@ -5,6 +5,7 @@
  */
 
 import { readAnswer } from "../gate/answer.ts";
+import { removeDrafts } from "../gate/drafts.ts";
 import { createGitHubClient, readPrivateKey } from "../outbox/github.ts";
 import { createOutbox } from "../outbox/index.ts";
 import { readPolicy } from "../settings/policy.ts";
@@ -12,14 +13,15 @@ import type { RepoConfig } from "../settings/repo-config.ts";
 import { type Agent, claudeAgent } from "../worker/agent.ts";
 import { orcaRunning } from "../worker/orca.ts";
 import { hostMatches } from "../worker/sandbox.ts";
+import { applyAnswer } from "./answered.ts";
 import { baseBranches } from "./base.ts";
 import type { Issue } from "./brief.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { askedWait, explain, isRateLimit, isTokenError } from "./errors.ts";
-import { closeGate, keepTerminal, noteOf, resume } from "./gate.ts";
+import { closeGate, keepTerminal, resume } from "./gate.ts";
 import { advanceJob, dropFolders } from "./job.ts";
 import { lockRouter } from "./lock.ts";
-import { branchName } from "./stages.ts";
+import { branchName, publicText } from "./stages.ts";
 import { type JobState, jobNumbers, readJob, saveJob } from "./state.ts";
 import { sendUnsent } from "./unsent.ts";
 
@@ -114,52 +116,29 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       repoDir: policy.checkout,
     });
 
-  /**
-   * Does what the answer of the Job's Gate asks, when it has one. `listed`: its open issue has the
-   * entry label, without which a "retry" leads nowhere until it does.
-   */
+  /** Does what the answer of the Job's Gate asks, when it has one. `listed`: see `Taking`. */
   async function takeAnswer(job: JobState, listed: boolean, config: RepoConfig): Promise<void> {
     const { gate } = job;
-    const answer = gate && readAnswer(configDir, job.issue, gate.id);
+    const answer = gate && readAnswer(configDir, job.issue, gate);
     if (!gate || !answer) return;
     // Asked before anything changes: without it the answer is taken at a later poll.
-    const hold = answer.answer === "hold" && {
-      stage: gate.stage,
-      labelledAt: await labelledAt(job.issue, config.entryLabel),
-    };
-    const record = {
-      retry:
-        answer.answer === "retry" && answer.note !== undefined ? "retry, with a note" : "retry",
-      hold: "hold. Put the label back to go on",
-      stop: "stop. The Job is stopped",
-    }[answer.answer];
-    let unlabelled = "";
-    if (answer.answer === "retry" && !listed) {
-      unlabelled =
-        ` Nothing runs for now: the issue is not open with the \`${config.entryLabel}\` label.` +
-        " Put it back to go on.";
-      log(`#${job.issue}:${unlabelled}`);
-    }
-    job.unsent = [
-      ...(job.unsent ?? []),
-      {
-        stage: `${gate.stage}.answer-${gate.id.slice(0, 8)}`,
-        attempt: Math.max(job.attempt, 1),
-        text: `**maromflow** Gate: the owner answered ${record}.${unlabelled}`,
-      },
-      ...(answer.answer === "retry" ? [] : [{ unlabel: config.entryLabel }]),
-    ];
-    if (hold) job.hold = hold;
-    else if (answer.answer === "stop") {
-      job.status = "stopped";
-      delete job.report;
-    } else {
-      resume(job, gate.stage, noteOf(gate, answer));
-    }
-    delete job.gate;
+    const at = answer.answer === "hold" ? await labelledAt(job.issue, config.entryLabel) : 0;
+    const idle = applyAnswer({
+      configDir,
+      job,
+      gate,
+      answer,
+      labelledAt: at,
+      entryLabel: config.entryLabel,
+      listed,
+      forIssue: (text) => publicText(text, { configDir, policy }),
+    });
+    if (idle) log(`#${job.issue}: ${idle}`);
     // Saved before the answer is removed, so that a stop in between loses nothing.
     saveJob(configDir, job);
     await closeGate(orcaBin, configDir, policy.checkout, job.issue, gate);
+    // The drafts stay only while the Job may open this Gate again.
+    if (gate.kind === "outbound-text" && !job.hold) await removeDrafts(gate);
     if (job.status === "stopped") await dropFolders({ configDir, log }, job);
     log(`#${job.issue}: the Gate was answered: ${answer.answer}`);
   }
@@ -170,10 +149,13 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     // Only a label put on anew counts: one whose removal has not gone through resumes nothing.
     if ((await labelledAt(job.issue, config.entryLabel)) <= job.hold.labelledAt) return;
     job.unsent = job.unsent?.filter((write) => !("unlabel" in write)) ?? [];
-    resume(job, job.hold.stage);
+    if (job.hold.gate) job.gate = job.hold.gate;
+    else resume(job, job.hold.stage);
     delete job.hold;
     saveJob(configDir, job);
     log(`#${job.issue}: the label is back; the Job goes on`);
+    // A Gate that the Hold put away is shown again at once.
+    await showGate(job);
   }
 
   const send = (job: JobState) =>
@@ -336,16 +318,16 @@ export async function runRouter(options: RouterOptions): Promise<void> {
   async function rest(wait: number): Promise<void> {
     const until = clock.now() + wait;
     const gates = [...localJobs().values()].flatMap((job) =>
-      job !== "unreadable" && job.gate ? [{ issue: job.issue, id: job.gate.id }] : [],
+      job !== "unreadable" && job.gate ? [{ issue: job.issue, gate: job.gate }] : [],
     );
     while (!signal.aborted && clock.now() < until) {
       const left = until - clock.now();
       await clock.sleep(gates.length > 0 ? Math.min(ANSWER_CHECK_MS, left) : left, signal);
-      const gate = gates.find(
-        ({ issue, id }) => !answered.has(id) && readAnswer(configDir, issue, id),
+      const found = gates.find(
+        ({ issue, gate }) => !answered.has(gate.id) && readAnswer(configDir, issue, gate),
       );
-      if (gate) {
-        answered.add(gate.id);
+      if (found) {
+        answered.add(found.gate.id);
         return;
       }
     }

@@ -7,7 +7,14 @@ import { plain, terminalTitle } from "../gate/text.ts";
 import { orcaTerminals } from "../worker/orca.ts";
 import { quote } from "../worker/quote.ts";
 import { readWorkerFile } from "../worker/worker-file.ts";
-import { type Gate, type JobState, jobDir, type Note, type StageName } from "./state.ts";
+import {
+  type FailureGate,
+  type Gate,
+  type JobState,
+  jobDir,
+  type Note,
+  type StageName,
+} from "./state.ts";
 
 /** The most of a command's output that a Gate keeps; the program shows less. */
 const ERROR_CHARS = 2000;
@@ -30,8 +37,8 @@ export interface Stopped {
   checkout: string;
 }
 
-/** Has the Job wait for the owner. Its terminal is opened by `keepTerminal`. */
-export function openGate(configDir: string, job: JobState, stopped: Stopped): Gate {
+/** Has the Job wait for the owner because it cannot go on. Its terminal is opened by `keepTerminal`. */
+export function openGate(configDir: string, job: JobState, stopped: Stopped): FailureGate {
   const { title, why, workflow, worktree, checkout } = stopped;
   let { detail, output: file } = stopped;
   if (file !== undefined) {
@@ -42,7 +49,7 @@ export function openGate(configDir: string, job: JobState, stopped: Stopped): Ga
     file = join(jobDir(configDir, job.issue), "last-error.log");
     writeFileSync(file, `${detail}\n`, { mode: 0o600 });
   }
-  const gate: Gate = {
+  const gate: FailureGate = {
     id: randomUUID(),
     kind: "repeated-failure",
     stage: job.stage,
@@ -74,7 +81,7 @@ export async function keepTerminal(
 ): Promise<boolean> {
   const { gate } = job;
   // An answered Gate is waiting to be taken, and needs no terminal.
-  if (!gate || readAnswer(configDir, job.issue, gate.id)) return false;
+  if (!gate || readAnswer(configDir, job.issue, gate)) return false;
   const orca = orcaTerminals(orcaBin);
   if (gate.terminal !== undefined && !(await orca.isClosed(gate.terminal))) return false;
   const worktree = placeOf(gate, checkout);
@@ -84,7 +91,7 @@ export async function keepTerminal(
   const words = [process.execPath, cli, "gate", "--config-dir", configDir];
   words.push("--job", String(job.issue), "--id", gate.id);
   // A Gate alerts once: a terminal that is opened again is silent.
-  if (gate.terminal === undefined) words.push("--alert");
+  if (gate.terminal === undefined && !gate.silent) words.push("--alert");
   const command = `exec ${words.map(quote).join(" ")}`;
   gate.terminal = await orca.create(worktree, title, command).catch(async (error) => {
     // The terminal may be open although the answer did not come.
@@ -125,6 +132,11 @@ export function resume(job: JobState, stage: StageName, note?: Note): void {
     const { takeOut, tookOut } = job.note ?? {};
     job.note = { ...(takeOut && { takeOut }), ...(tookOut && { tookOut }), ...note };
   }
+  if ((job.outgoing?.length || job.pending) && !note) {
+    // Only what was to be sent or asked is left to do: the Job stays where it is.
+    job.attempt = job.runs?.[job.stage] ?? 0;
+    return;
+  }
   if (job.report) {
     // The Stage is done and only its report is missing. A note still needs a Worker.
     if (!note || job.report.next === "build" || job.report.next === "fix") return;
@@ -141,7 +153,7 @@ export function resume(job: JobState, stage: StageName, note?: Note): void {
 }
 
 /** The note a "retry" answer brings, with what the Gate asked. */
-export function noteOf(gate: Gate, answer: Answer): Note | undefined {
+export function noteOf(gate: FailureGate, answer: Answer): Note | undefined {
   if (answer.answer !== "retry" || answer.note === undefined) return undefined;
   const takeOut = gate.workflow;
   return { text: answer.note, why: gate.why, ...(takeOut?.length && { takeOut }) };
