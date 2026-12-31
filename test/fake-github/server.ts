@@ -555,6 +555,9 @@ export async function startFakeGitHub(
       response.end(String(error));
     });
   });
+  // Never close an idle connection: a busy machine may do so just as the client uses it again,
+  // and the Router then waits as for any outage, which no test has asked for.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
