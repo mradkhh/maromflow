@@ -9,7 +9,7 @@ interface Reply {
     terminal?: { handle?: string; exitCause?: unknown };
     terminals?: { handle: string; title?: string }[];
     app?: { running?: boolean };
-    runtime?: { reachable?: boolean };
+    runtime?: { reachable?: boolean; capabilities?: string[] };
   };
   error?: { code?: string; message?: string };
 }
@@ -34,6 +34,12 @@ export async function orcaRunning(bin: string): Promise<boolean> {
   const reply = await orca(bin, ["status"]).catch(() => undefined);
   const result = reply?.ok ? reply.result : undefined;
   return result?.app?.running === true && result.runtime?.reachable === true;
+}
+
+/** Whether this Orca reads the Program Status Protocol (OSC 7501). */
+export async function orcaReadsProgramStatus(bin: string): Promise<boolean> {
+  const reply = await orca(bin, ["status"]).catch(() => undefined);
+  return reply?.result?.runtime?.capabilities?.includes("terminal.program-status.v1") === true;
 }
 
 /**
