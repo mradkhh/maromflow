@@ -40,6 +40,7 @@ export type FakeIssue = {
   labels: string[];
   parent: number | undefined;
   blockedBy: number[];
+  locked?: boolean;
   created_at: string;
   events: { event: string; created_at: string; label: { name: string } }[];
 };
