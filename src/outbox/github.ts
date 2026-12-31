@@ -82,7 +82,9 @@ export function createGitHubClient(
   async function send(method: string, url: string, bearer: string, body?: object, etag?: string) {
     const response = await fetch(url, {
       method,
-      redirect: "error",
+      // Never followed, as the token would go along. A 3xx is an answer like any other refusal: a
+      // transferred issue gives one.
+      redirect: "manual",
       signal: AbortSignal.timeout(30_000),
       headers: {
         accept: "application/vnd.github+json",

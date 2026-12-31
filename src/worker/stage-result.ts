@@ -1,0 +1,125 @@
+/** The shape of a Stage result, checked strictly: a Worker wrote it. */
+import { clean } from "../gate/clean.ts";
+
+/** A text a Worker asks to have written on an issue or pull request of the target repo. */
+export interface OutboundText {
+  target: number;
+  text: string;
+  reason: string;
+  /** The id of the comment it answers. */
+  replyTo?: number;
+}
+
+/** A decision that only a human can make. */
+export interface Question {
+  question: string;
+  options: string[];
+  /** The number of the option the Worker would take, from 1. */
+  recommended: number;
+  why: string;
+}
+
+export interface StageResult {
+  status: "done" | "blocked";
+  summary: string;
+  texts?: OutboundText[];
+  /** Only with "blocked". */
+  question?: Question;
+}
+
+const MAX_SUMMARY_CHARS = 8000;
+const MAX_TEXTS = 10;
+const MAX_TEXT_CHARS = 16_000;
+const MAX_LINE_CHARS = 2000;
+const MAX_QUESTION_CHARS = 4000;
+const OPTIONS = { min: 2, max: 6 };
+
+class Problem extends Error {}
+
+function object(value: unknown, path: string, names: string[]): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Problem(`${path} must be an object`);
+  }
+  if (Object.keys(value).some((name) => !names.includes(name))) {
+    throw new Problem(`${path} may hold only ${names.join(", ")}`);
+  }
+  return value as Record<string, unknown>;
+}
+
+/** A string that still says something once what nobody sees is out of it. */
+function words(value: unknown, path: string, max: number): string {
+  const text = typeof value === "string" && value.length <= max ? clean(value) : "";
+  if (!text.trim()) throw new Problem(`${path} must be a text of at most ${max} characters`);
+  return text;
+}
+
+function number(value: unknown, path: string, max = Number.MAX_SAFE_INTEGER): number {
+  if (Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= max) {
+    return value as number;
+  }
+  throw new Problem(`${path} must be a whole number from 1${max < 100 ? ` to ${max}` : ""}`);
+}
+
+function list(value: unknown, path: string, min: number, max: number): unknown[] {
+  if (Array.isArray(value) && value.length >= min && value.length <= max) return value;
+  throw new Problem(`${path} must be a list of ${min} to ${max}`);
+}
+
+function outbound(value: unknown, path: string): OutboundText {
+  const found = object(value, path, ["target", "text", "reason", "replyTo"]);
+  return {
+    target: number(found.target, `${path}.target`),
+    text: words(found.text, `${path}.text`, MAX_TEXT_CHARS),
+    reason: words(found.reason, `${path}.reason`, MAX_LINE_CHARS),
+    ...(found.replyTo !== undefined && { replyTo: number(found.replyTo, `${path}.replyTo`) }),
+  };
+}
+
+function question(value: unknown): Question {
+  const found = object(value, "question", ["question", "options", "recommended", "why"]);
+  const options = list(found.options, "question.options", OPTIONS.min, OPTIONS.max).map(
+    (option, index) => words(option, `question.options[${index}]`, MAX_LINE_CHARS),
+  );
+  return {
+    question: words(found.question, "question.question", MAX_QUESTION_CHARS),
+    options,
+    recommended: number(found.recommended, "question.recommended", options.length),
+    why: words(found.why, "question.why", MAX_LINE_CHARS),
+  };
+}
+
+function parse(value: unknown): StageResult {
+  const found = object(value, "it", ["status", "summary", "texts", "question"]);
+  const { status, summary } = found;
+  if (status !== "done" && status !== "blocked") {
+    throw new Problem('status must be "done" or "blocked"');
+  }
+  if (typeof summary !== "string" || !summary || summary.length > MAX_SUMMARY_CHARS) {
+    throw new Problem(`summary must be a text of at most ${MAX_SUMMARY_CHARS} characters`);
+  }
+  if (found.question !== undefined && status !== "blocked") {
+    throw new Problem('a question goes only with "blocked"');
+  }
+  if (found.question !== undefined && found.texts !== undefined) {
+    throw new Problem("it cannot hold both texts and a question");
+  }
+  return {
+    status,
+    summary,
+    ...(found.texts !== undefined && {
+      texts: list(found.texts, "texts", 1, MAX_TEXTS).map((text, index) =>
+        outbound(text, `texts[${index}]`),
+      ),
+    }),
+    ...(found.question !== undefined && { question: question(found.question) }),
+  };
+}
+
+export function parseStageResult(value: unknown): { result: StageResult } | { problem: string } {
+  try {
+    return { result: parse(value) };
+  } catch (error) {
+    if (error instanceof Problem) return { problem: error.message };
+    throw error;
+  }
+}

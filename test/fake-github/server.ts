@@ -40,6 +40,7 @@ export type FakeIssue = {
   labels: string[];
   parent: number | undefined;
   blockedBy: number[];
+  locked?: boolean;
   created_at: string;
   events: { event: string; created_at: string; label: { name: string } }[];
 };
@@ -290,6 +291,25 @@ export async function startFakeGitHub(
     }
     const events = rest.match(/^\/issues\/(\d+)\/events$/);
     if (events) return page(issues.get(Number(events[1]))?.events ?? [], at);
+
+    const one = rest.match(/^\/issues\/(\d+)$/);
+    if (one && method === "GET") {
+      const number = Number(one[1]);
+      const found = issues.get(number);
+      if (found) return { status: 200, body: shapeIssue(found) };
+      const pull = pulls.find((candidate) => candidate.number === number);
+      if (!pull) return missing;
+      return { status: 200, body: { number, title: pull.title, pull_request: {} } };
+    }
+    const single = rest.match(/^\/issues\/comments\/(\d+)$/);
+    if (single && method === "GET") {
+      for (const [number, list] of comments) {
+        const found = list.find((comment) => comment.id === Number(single[1]));
+        const issue_url = `${url}/api/repos/${repository}/issues/${number}`;
+        if (found) return { status: 200, body: { ...found, issue_url } };
+      }
+      return missing;
+    }
 
     const issue = rest.match(/^\/issues\/(\d+)\/comments$/);
     if (issue) {
