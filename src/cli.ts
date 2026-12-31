@@ -6,6 +6,7 @@ const USAGE = `Usage: maromflow <command>
 
 Commands:
   run-worker     Run one Worker in the sandbox (--help for its options)
+  outbox-check   Check the GitHub App against a throwaway repo (--help for more)
 
 Options:
   -h, --help     Show this help
@@ -22,6 +23,11 @@ async function main(args: string[]): Promise<number> {
     const { runWorkerCommand } = await import("./worker/command.ts");
     return runWorkerCommand(args.slice(1));
   }
+  if (args[0] === "outbox-check") {
+    const { outboxCheck } = await import("./outbox/check.ts");
+    return outboxCheck(args.slice(1));
+  }
+
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
@@ -49,4 +55,9 @@ async function main(args: string[]): Promise<number> {
   return 2;
 }
 
-process.exitCode = await main(process.argv.slice(2));
+try {
+  process.exitCode = await main(process.argv.slice(2));
+} catch (error) {
+  process.stderr.write(`maromflow: ${error instanceof Error ? error.message : error}\n`);
+  process.exitCode = 1;
+}
