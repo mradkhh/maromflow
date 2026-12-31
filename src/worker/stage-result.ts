@@ -19,12 +19,21 @@ export interface Question {
   why: string;
 }
 
+/** One thing a Review wants changed. */
+export interface Finding {
+  problem: string;
+  file?: string;
+  line?: number;
+}
+
 export interface StageResult {
   status: "done" | "blocked";
   summary: string;
   texts?: OutboundText[];
   /** Only with "blocked". */
   question?: Question;
+  /** Only of a Review that is "done": none when nothing is open. */
+  findings?: Finding[];
 }
 
 const MAX_SUMMARY_CHARS = 8000;
@@ -33,6 +42,8 @@ const MAX_TEXT_CHARS = 16_000;
 const MAX_LINE_CHARS = 2000;
 const MAX_QUESTION_CHARS = 4000;
 const OPTIONS = { min: 2, max: 6 };
+const MAX_FINDINGS = 20;
+const MAX_PATH_CHARS = 500;
 
 class Problem extends Error {}
 
@@ -88,8 +99,23 @@ function question(value: unknown): Question {
   };
 }
 
-function parse(value: unknown): StageResult {
-  const found = object(value, "it", ["status", "summary", "texts", "question"]);
+function finding(value: unknown, path: string): Finding {
+  const found = object(value, path, ["problem", "file", "line"]);
+  const file =
+    found.file === undefined ? undefined : words(found.file, `${path}.file`, MAX_PATH_CHARS);
+  if (file?.includes("\n")) throw new Problem(`${path}.file must be one line`);
+  if (found.line !== undefined && file === undefined) {
+    throw new Problem(`${path}.line goes only with "file"`);
+  }
+  return {
+    problem: words(found.problem, `${path}.problem`, MAX_LINE_CHARS),
+    ...(file !== undefined && { file }),
+    ...(found.line !== undefined && { line: number(found.line, `${path}.line`) }),
+  };
+}
+
+function parse(value: unknown, review: boolean): StageResult {
+  const found = object(value, "it", ["status", "summary", "texts", "question", "findings"]);
   const { status, summary } = found;
   if (status !== "done" && status !== "blocked") {
     throw new Problem('status must be "done" or "blocked"');
@@ -103,9 +129,19 @@ function parse(value: unknown): StageResult {
   if (found.question !== undefined && found.texts !== undefined) {
     throw new Problem("it cannot hold both texts and a question");
   }
+  const reviewed = review && status === "done";
+  if (!reviewed && found.findings !== undefined) {
+    throw new Problem('findings go only with a Review that is "done"');
+  }
   return {
     status,
     summary,
+    // Required of a Review, so that one that forgot them does not pass for a clean one.
+    ...(reviewed && {
+      findings: list(found.findings, "findings", 0, MAX_FINDINGS).map((one, index) =>
+        finding(one, `findings[${index}]`),
+      ),
+    }),
     ...(found.texts !== undefined && {
       texts: list(found.texts, "texts", 1, MAX_TEXTS).map((text, index) =>
         outbound(text, `texts[${index}]`),
@@ -115,9 +151,12 @@ function parse(value: unknown): StageResult {
   };
 }
 
-export function parseStageResult(value: unknown): { result: StageResult } | { problem: string } {
+export function parseStageResult(
+  value: unknown,
+  review = false,
+): { result: StageResult } | { problem: string } {
   try {
-    return { result: parse(value) };
+    return { result: parse(value, review) };
   } catch (error) {
     if (error instanceof Problem) return { problem: error.message };
     throw error;

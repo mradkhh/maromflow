@@ -41,11 +41,15 @@ export function readWorkerFile(path: string, maxBytes: number): string | null {
   }
 }
 
-export function readStageResult(path: string): { result: StageResult } | { problem: string } {
+/** `review`: the result of a Review, which must hold its findings. */
+export function readStageResult(
+  path: string,
+  review = false,
+): { result: StageResult } | { problem: string } {
   try {
     const text = readWorkerFile(path, MAX_RESULT_BYTES);
     if (text === null) return { problem: "there is no file" };
-    return parseStageResult(JSON.parse(text));
+    return parseStageResult(JSON.parse(text), review);
   } catch (error) {
     // A parse error quotes the file, so it is replaced.
     return { problem: error instanceof SyntaxError ? "it is not JSON" : (error as Error).message };
