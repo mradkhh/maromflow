@@ -95,6 +95,7 @@ export async function readComments(
         upTo: found.id,
         url: found.html_url,
         owners: who === "owner",
+        fromOwner: who === "owner",
         messages: [{ author: found.user?.login ?? "", role: who, body: text }],
       });
     }
@@ -128,10 +129,12 @@ export async function readComments(
         kind: "thread",
         upTo: Math.max(...fresh.map((one) => one.id)),
         thread: thread.id,
-        path: clean(thread.path).slice(0, 500),
+        // A file name can hold a line break, which would start a line of its own in the brief.
+        path: clean(thread.path).replace(/[\n`]/g, " ").slice(0, 500),
         ...(thread.line !== undefined && { line: thread.line }),
         owners:
           isOwner(thread.root.author, policy.owner) && fresh.every((one) => one.role === "owner"),
+        fromOwner: fresh.some((one) => one.role === "owner"),
         messages: messages.slice(-MAX_MESSAGES).map(({ id: _, ...message }) => message),
       });
     }

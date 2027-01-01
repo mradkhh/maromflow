@@ -24,6 +24,8 @@ export interface Item {
   url?: string;
   /** Its answer needs no Gate: the owner's thread or comment, and only the owner's words are new. */
   owners: boolean;
+  /** Something of what is new in it is the owner's: the count of the Watch loop starts anew. */
+  fromOwner: boolean;
   messages: Message[];
 }
 

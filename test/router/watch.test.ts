@@ -297,6 +297,19 @@ fi`;
     expect(workerCount(w)).toBeGreaterThanOrEqual(6);
   });
 
+  test("runs the fix Worker on the stronger model once the Watch loop has failed", async () => {
+    const { w, router } = await started({
+      policy: { limits: LIMITS, escalation: { model: "strong", after: 1 } },
+    });
+    const models = () =>
+      w.terminals().map(({ launch }) => launch.argv[launch.argv.indexOf("--model") + 1]);
+    for (let tick = 0; tick < 20 && !gated(w)(); tick++) {
+      w.github.addCheck(head(w), { name: "test", conclusion: "failure" });
+      await router.tick();
+    }
+    expect(models().slice(2)).toEqual(["test-model", "strong"]);
+  });
+
   test("opens a Gate for a cancelled check, and for nothing while others run", async () => {
     const { w, router, pull } = await started();
     w.github.addCheck(head(w), { name: "test", conclusion: "cancelled" });

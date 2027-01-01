@@ -1100,7 +1100,8 @@ async function publish(context: StageContext, job: JobState): Promise<Ended> {
     handled: {},
     tried: [],
   };
-  const risk = await checkRisk(context, job, job.watch);
+  // A pull request that is closed already is the Router's to see at the next look.
+  const risk = pull.state === "open" ? await checkRisk(context, job, job.watch) : "";
   return { kind: "done", report: `Draft pull request: ${pull.url}${risk}` };
 }
 

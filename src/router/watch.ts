@@ -306,11 +306,7 @@ async function startRound(
     ...(conflict === undefined ? [] : [`conflict:${conflict}`]),
   ];
   // What the owner says anew starts the count afresh.
-  const fresh = items.some(
-    (item) =>
-      !watch.tried.includes(named(item)) &&
-      item.messages.some((message) => message.role === "owner"),
-  );
+  const fresh = items.some((item) => item.fromOwner && !watch.tried.includes(named(item)));
   if (fresh) {
     delete watch.failures;
     watch.tried = [];
@@ -333,6 +329,7 @@ async function startRound(
   watch.round = { items, checks: logs, ...(conflict !== undefined && { conflict }) };
   delete watch.answers;
   delete watch.landing;
+  delete watch.green;
   delete job.rejectedAt;
   delete job.failed;
   delete job.findings;
