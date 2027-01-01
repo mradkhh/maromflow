@@ -88,6 +88,10 @@ async function stop(configDir: string, issue: number): Promise<number> {
     }
     await sleep(200);
   }
+  if (unreadable) {
+    say(`The Worker of #${issue} is ended. Its state cannot be read, so it is not on Hold.`);
+    return 1;
+  }
   const after = readJob(configDir, issue);
   if (after?.status !== "open") {
     say(`The Job of #${issue} ended before it could be stopped.`);

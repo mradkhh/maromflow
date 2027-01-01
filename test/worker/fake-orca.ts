@@ -42,12 +42,16 @@ if (sub === "create" && group === "terminal" && existsSync(join(dir, "close-on-c
   writeFileSync(join(dir, "closed"), "");
   process.exit(1);
 }
-/** What a test has the human do while Orca is asked something: a script, run once. */
+/**
+ * What a test has the human do while Orca is asked something: a script, run until it succeeds once.
+ */
 const meanwhile = (name: string) => {
   const script = join(dir, name);
   if (!existsSync(script)) return;
-  execFileSync("bash", [script], { stdio: "pipe" });
-  rmSync(script);
+  try {
+    execFileSync("bash", [script], { stdio: "pipe" });
+    rmSync(script);
+  } catch {}
 };
 
 /** The shells that Orca itself opened, and what a test adds as the human's. */

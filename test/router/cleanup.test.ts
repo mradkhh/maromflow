@@ -13,8 +13,8 @@ import {
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import { commitFile, hostGit } from "../fake-github/server.ts";
-import { BRANCH, notified, type Router, started, state, ticks } from "./watching.ts";
-import { removeWorlds, until, type World } from "./world.ts";
+import { BRANCH, LIMITS, notified, type Router, started, state, ticks } from "./watching.ts";
+import { OWNER, removeWorlds, until, type World } from "./world.ts";
 
 const children: ChildProcess[] = [];
 afterAll(async () => {
@@ -262,13 +262,19 @@ describe.concurrent("clean-up after a merge", { timeout: 120_000 }, () => {
     expect(existsSync(worktree)).toBe(true);
   });
 
-  test("checks once more right before the removal", async () => {
+  test.each([
+    ["an ignored file", "echo mine > key.secret", "ignored"],
+    ["another branch", "git switch -qc mine", "not on the branch"],
+  ])("checks once more right before the removal: %s", async (_, command, why) => {
     const { w, router, pull, worktree } = await ready();
     appendFileSync(join(w.checkout, ".git", "info", "exclude"), "*.secret\n");
-    // Written after the first check, by a human who is still at work in the worktree.
-    writeFileSync(join(w.orcaDir, "on-list.sh"), `echo mine > '${join(worktree, "key.secret")}'\n`);
+    // Done by a human who is at work there, after the first check: when the Job has put its own
+    // terminals away, and the clean-up asks for those that are left.
+    const job = join(w.configDir, "jobs", "1", "state.json");
+    const script = `grep -qE '"ending"|"status": "open"' '${job}' && exit 1\ncd '${worktree}' && ${command}\n`;
+    writeFileSync(join(w.orcaDir, "on-list.sh"), script);
     await merged(w, router, pull.number);
-    await expectKept(w, router, "ignored", worktree);
+    await expectKept(w, router, why, worktree);
     expect(removals(w)).toEqual([]);
   });
 
@@ -299,6 +305,32 @@ describe.concurrent("clean-up after a merge", { timeout: 120_000 }, () => {
     expect(state(w).cleanup).toBeUndefined();
     expect(branch(w)).toBe("");
   });
+
+  test.each(["merged", "closed"])(
+    "ends the fix Worker of a pull request that is %s",
+    async (how) => {
+      const fix = `touch "$FAKE_SCRIPTS/running"; sleep 1000`;
+      // A closed pull request is looked for beside the Stage, once each interval.
+      const policy = { limits: { ...LIMITS, pollSeconds: 1 } };
+      const { w, router, pull } = await started({ fix, policy });
+      await ticks(router, notified(w));
+      const worktree: string = state(w).worktree;
+      w.github.addComment(pull.number, OWNER, "Change it.");
+      for (let poll = 0; poll < 5 && !existsSync(join(w.scripts, "running")); poll++) {
+        await router.poll(2 * MINUTES);
+      }
+      await until(() => existsSync(join(w.scripts, "running")));
+      if (how === "merged") w.github.merge(pull.number, { squash: true });
+      else pull.state = "closed";
+      for (let poll = 0; poll < 5 && !settled(w)(); poll++) await router.poll(2 * MINUTES);
+      await until(settled(w));
+      expect(state(w).cleanup).toBeUndefined();
+      // Only a merge lets them go.
+      expect(existsSync(worktree)).toBe(how === "closed");
+      expect(branch(w) === "").toBe(how === "merged");
+      expect(w.terminals()[2]?.closed).toBe(true);
+    },
+  );
 
   test("keeps both of a pull request that was closed without a merge", async () => {
     const { w, router, pull, worktree } = await ready();

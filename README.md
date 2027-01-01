@@ -7,7 +7,9 @@ Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only d
 ## Running the Router
 
 ```bash
-maromflow run [--config-dir <dir>]   # from source: node src/cli.ts run
+maromflow run [--config-dir <dir>]             # from source: node src/cli.ts run
+maromflow status [--config-dir <dir>]          # what each Job is at
+maromflow stop <issue> [--config-dir <dir>]    # end a Job's Worker, and hold the Job
 ```
 
 It watches one repository. An open issue with the entry label becomes a Job: Prepare (a branch and an Orca worktree), Build (one Worker in the sandbox), Verify (the repository's own command), [Review](#review) (a second Worker), Publish (a draft PR with `Closes #N`) and [Watch](#watch), with a Stage report on the issue after each. A few Stages run [at once](#limits-the-ledger-and-claude-local), Jobs in the order their issues were labelled. A [spec](#specs) is one Job with one branch and one PR. Child tickets start nothing; an issue with an open `blocked by` waits, and holds up no other.
@@ -73,7 +75,7 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
 
 ### Stages at once
 
-The Router goes on polling while Stages run, so Gates, answers, new labels and pull requests are seen meanwhile. At most `limits.stages` Stages run at once, of them `limits.verifyStages` Verify and `limits.claudeLocalStages` on claude-local. A free place goes to a Job that is under way before a new one, and among those to the one labelled first. A Job at a Gate, on Hold, in Watch with nothing to do, or waiting, takes none. One Job runs one Stage at a time. A removed label holds the Job when its running Stage ends.
+The Router goes on polling while Stages run, so Gates, answers, new labels and pull requests are seen meanwhile. At most `limits.stages` Stages run at once, of them `limits.verifyStages` Verify and `limits.claudeLocalStages` on claude-local. A free place goes to a Job that is under way before a new one, and among those to the one labelled first. A Job at a Gate, on Hold, in Watch with nothing to do, or waiting, takes none. One Job runs one Stage at a time. A removed label [holds](#hold-stop-and-status) the Job when its running Stage ends.
 
 ### Pace stop
 
@@ -229,7 +231,7 @@ A reply goes only to the thread or comment it answers. A thread is answered firs
 
 **Draft.** maromflow marks the PR ready once. If you turn it back into a draft, it goes on fixing but leaves it so, and there is no notice until you mark it ready.
 
-**The end.** A merged or closed PR ends the Job, also while a Worker runs, which is then stopped. The worktree and the branch stay. A Job that an earlier version had finished stays finished; its PR is not watched. Without the entry label on an open issue nothing of the Job runs, as before.
+**The end.** A merged or closed PR ends the Job, also while a Worker runs, which is then stopped. After a merge maromflow [cleans up](#after-a-merge); a closed PR leaves the worktree and the branch. A Job that an earlier version had finished stays finished; its PR is not watched.
 
 Watch needs the App's read permission for [Checks, Commit statuses and Actions](docs/github-app.md); without them maromflow gets no token and does nothing. An unchanged answer of GitHub costs no rate limit; the calls that are not of that kind are made only for a PR that has review comments, to read the threads, or has a comment of yours that is not answered, to see who edited it.
 
@@ -264,7 +266,7 @@ The issue gets a report that the Job waits and why, and then which of the three 
 
 **Phone push.** Pair your phone with Orca, and turn on the "terminal bell" notification in Orca's settings: it is off by default, and an Orca window sends no push for a Gate without it. The Gate rings the bell and also marks its pane as waiting (OSC 7501). No push arrives while you are in Orca mobile. Each Gate alerts once: a terminal that is opened again is silent.
 
-A stopped or finished Job is not run again. Its state is in `jobs/<issue>/` of the config folder.
+A stopped or finished Job is not run again. Its state is in `jobs/<issue>/` of the config folder. `stop` at a Gate ends the Job for good; the command `maromflow stop` only [holds](#hold-stop-and-status) it.
 
 ### Outbound texts
 
@@ -313,6 +315,36 @@ Blocked by: 1
 | `hold`, `stop`  | As above. Your edits are kept over a Hold.                                                                                  |
 
 In the file you may change, add or remove tickets. "Blocked by" names the numbers of the headings. A plan with a circle, an unknown number or an empty part is not taken, and the Gate says why. Titles and bodies are created exactly as shown, so their mentions notify.
+
+## Hold, stop and status
+
+**Hold.** A Job on Hold runs nothing, and goes on where it was once the entry label is put on the issue again. Failure counts stay as they were.
+
+- **Remove the label** on GitHub: the running Stage finishes, then the Job is on Hold. A Gate that is open stays answerable.
+- **`maromflow stop <issue>`** does not wait: the Router ends the Job's Worker or command within about two seconds, also while Orca is closed or a GitHub limit is waited out, removes the label and holds the Job. Other Jobs run on, and a write to GitHub that is under way is finished first. The attempt is `killed` in the Ledger and counts as no failure; the Worker's files are kept as for any interrupted Worker. A Gate that was open is put away and comes back with the Job. The command waits a little and says what happened. Without a Router the request waits, and the next `maromflow run` carries it out before it starts any Stage. Exit code 0: the Job is on Hold, or will be; 1: there is no open Job to stop; 2: wrong call.
+- **`hold` at a Gate**: as [above](#gates).
+
+The label counts only when it is put on anew. After a `stop`, wait until the label is off the issue, which takes until GitHub and Orca answer again if either did not.
+
+**Status.** `maromflow status` reads local files only, so it needs no Router, Orca or GitHub, and changes nothing. It shows whether the Router runs, a [Pace stop](#pace-stop), and for each open Job its Stage, attempt, since when, what it waits for and its PR, in 40 columns for a phone. A Job that is over is shown only when its clean-up kept something.
+
+**A closed issue** drops the Job: its Worker is ended at once, its Gate and notice are closed, and the worktree and the branch stay. A transferred or deleted issue counts as closed; an outage or a refused request does not. A merge closes the issue too, so the PR is asked first. A dropped Job is over: opening the issue or labelling it again does not start it anew.
+
+### After a merge
+
+The Job's clones and cache are deleted, then its worktree, through Orca, and its local branch. The branch on GitHub is not touched: turn on "Automatically delete head branches" in the repository's settings if you want it gone.
+
+Nothing is removed unless it is certain that nothing is lost. **The worktree and the branch are both kept**, and the log and `maromflow status` say why, when:
+
+- the branch has a commit that is not in the head that was merged;
+- the worktree is not on the branch, or a merge, rebase, cherry-pick or bisect is under way in it;
+- it has changed, staged, untracked or ignored files, other than maromflow's own drafts, or files that git is told to overlook;
+- a stash was made on the branch;
+- a terminal in it runs something, or another process works in it. A terminal with a shell at its prompt is closed with the worktree, as Orca makes one for every worktree;
+- Orca refuses, or a check cannot be made, three times in a row;
+- maromflow has no record that it made the worktree, as for a Job from an earlier version.
+
+maromflow does not come back to a worktree it kept: remove it yourself.
 
 ## Development
 

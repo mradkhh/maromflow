@@ -281,17 +281,77 @@ describe.concurrent("maromflow stop", { timeout: 120_000 }, () => {
   });
 
   test("stops a Job that waits for a slot", async () => {
+    const question = { question: "Which?", options: ["A", "B"], recommended: 1, why: "First." };
     const w = await world({ policy: { limits: { stages: 1 } } });
-    w.script(waits("1"));
-    w.ticket(1);
+    w.script(result({ status: "blocked", summary: "Which?", question }));
     w.ticket(2);
     const router = w.start();
-    await polls(router, running(w));
-    await polls(router, () => existsSync(join(w.configDir, "jobs", "1", "state.json")));
-    // #2 has no state yet: it was never started.
-    expect((await w.cli("stop", "2")).code).toBe(1);
-    release(w);
     await router.idle();
+    await w.gate();
+    w.script(waits("1"));
+    w.ticket(1);
+    await router.poll(2 * MINUTES);
+    await polls(router, running(w));
+    // Answered, #2 wants the one slot that #1 has.
+    await w.answer("1");
+    await router.poll(2000);
+    await until(() => jobOf(w, 2).gate === undefined);
+    expect((await w.cli("stop", "2")).out).toContain("#2 is on Hold");
+    expect(left(w)).not.toEqual([]);
+    release(w);
+    await polls(router, () => w.github.pulls.length === 1);
+    expect(w.github.pulls[0]?.head).toBe("maromflow/1-ticket-1");
+    expect(jobOf(w, 2).hold).toBeDefined();
+  });
+
+  test("stops a Job that waits out a usage limit, which then starts no Worker", async () => {
+    const w = await world();
+    w.script("exit 42");
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    await w.cli("stop", "1");
+    await until(() => unlabelled(w).length === 1);
+    for (let tick = 0; tick < 3; tick++) await router.tick(60 * MINUTES);
+    expect(w.terminals()).toHaveLength(1);
+  });
+
+  test("stops a Job that waits to retry", async () => {
+    const w = await world();
+    const matches = (request: string, body: Record<string, unknown>) =>
+      request.endsWith("/comments") && String(body.body).includes("Build: done");
+    w.github.settings.outage = { status: 502, matches };
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    expect(jobOf(w, 1).notBefore).toBeDefined();
+    await w.cli("stop", "1");
+    expect(jobOf(w, 1).notBefore).toBeUndefined();
+    w.github.settings.outage = undefined;
+    await again(w, router, () => w.github.pulls.length === 1);
+    expect(attempts(w).filter((line) => line.includes("build"))).toEqual(["1 build 1 done"]);
+  });
+
+  test("is finished by the next Router after a kill in the middle of it", async () => {
+    const w = await world({ policy: { limits: { attempts: 1 } } });
+    w.script("exit 7");
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    await ticks(router, () => jobOf(w, 1).gate !== undefined);
+    const gate = await w.gate();
+    writeFileSync(join(w.orcaDir, "slow-close"), "");
+    const asked = w.cli("stop", "1");
+    await until(() => existsSync(join(w.orcaDir, "closing")));
+    await router.stop("SIGKILL");
+    expect((await asked).out).toContain("No Router runs");
+
+    const next = w.start();
+    await next.idle();
+    await until(() => gate.closed());
+    expect(existsSync(join(w.configDir, "jobs", "1", "stop-request"))).toBe(false);
+    await ticks(next, () => unlabelled(w).length === 1);
+    await again(w, next, () => w.github.pulls.length === 1);
   });
 });
 
