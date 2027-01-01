@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
-import { parseStageResult, type StageResult } from "./stage-result.ts";
+import { MAX_PLAN_CHARS } from "./split.ts";
+import { parseStageResult, type ResultKind, type StageResult } from "./stage-result.ts";
 
 export type { StageResult } from "./stage-result.ts";
 
@@ -41,15 +42,17 @@ export function readWorkerFile(path: string, maxBytes: number): string | null {
   }
 }
 
-/** `review`: the result of a Review, which must hold its findings. */
+/** `kind`: what the result must hold beside the usual. */
 export function readStageResult(
   path: string,
-  review = false,
+  kind?: ResultKind,
 ): { result: StageResult } | { problem: string } {
   try {
-    const text = readWorkerFile(path, MAX_RESULT_BYTES);
+    // A character of a plan can take six bytes, when it is written as an escape.
+    const plan = kind === "split" ? 6 * MAX_PLAN_CHARS : 0;
+    const text = readWorkerFile(path, MAX_RESULT_BYTES + plan);
     if (text === null) return { problem: "there is no file" };
-    return parseStageResult(JSON.parse(text), review);
+    return parseStageResult(JSON.parse(text), kind);
   } catch (error) {
     // A parse error quotes the file, so it is replaced.
     return { problem: error instanceof SyntaxError ? "it is not JSON" : (error as Error).message };

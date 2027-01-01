@@ -37,13 +37,18 @@ export interface Stopped {
   /** Of `detail`, the start says the most. */
   fromStart?: true | undefined;
   workflow?: string[] | undefined;
+  noNote?: true | undefined;
   worktree?: string | undefined;
   checkout: string;
 }
 
+/** Names the ticket on a Gate that comes from its Build. */
+export const ticketOf = ({ spec }: JobState, stage: StageName) =>
+  stage === "build" && spec?.current ? { ticket: spec.current } : {};
+
 /** Has the Job wait for the owner because it cannot go on. Its terminal is opened by `keepTerminal`. */
 export function openGate(configDir: string, job: JobState, stopped: Stopped): FailureGate {
-  const { title, why, workflow, worktree, checkout } = stopped;
+  const { title, why, workflow, worktree, checkout, noNote } = stopped;
   let { detail, output: file } = stopped;
   if (file !== undefined) {
     try {
@@ -68,6 +73,8 @@ export function openGate(configDir: string, job: JobState, stopped: Stopped): Fa
       }),
     ...(workflow !== undefined && { workflow, checkout }),
     ...(worktree !== undefined && { worktree }),
+    ...(noNote && { noNote }),
+    ...ticketOf(job, job.stage),
   };
   job.gate = gate;
   return gate;
@@ -148,13 +155,22 @@ export function resume(job: JobState, stage: StageName, note?: Note): void {
   }
   if (job.report) {
     // The Stage is done and only its report is missing. A note still needs a Worker.
-    if (!note || job.report.next === "build" || job.report.next === "fix") return;
+    const { next } = job.report;
+    if (!note || next === "split" || next === "build" || next === "fix") {
+      // The Worker that follows is not the one of the ticket whose report is missing.
+      delete job.note?.ticket;
+      return;
+    }
     delete job.report;
     job.stage = "fix";
   } else if (job.note && !job.note.had) {
     // A note that no Worker has finished with yet goes to the next one. A Review that left
     // nothing open, being blocked or having failed, runs again with it.
-    const same = stage === "prepare" || stage === "build" || (stage === "review" && !job.findings);
+    const same =
+      stage === "prepare" ||
+      stage === "split" ||
+      stage === "build" ||
+      (stage === "review" && !job.findings);
     job.stage = same ? stage : "fix";
   } else {
     // The owner may have repaired what the check ran on, so it runs before any Worker.
@@ -167,5 +183,11 @@ export function resume(job: JobState, stage: StageName, note?: Note): void {
 export function noteOf(gate: FailureGate, answer: Answer): Note | undefined {
   if (answer.answer !== "retry" || answer.note === undefined) return undefined;
   const takeOut = gate.workflow;
-  return { text: answer.note, why: gate.why, ...(takeOut?.length && { takeOut }) };
+  const ticket = gate.ticket?.number;
+  return {
+    text: answer.note,
+    why: gate.why,
+    ...(takeOut?.length && { takeOut }),
+    ...(ticket !== undefined && { ticket }),
+  };
 }

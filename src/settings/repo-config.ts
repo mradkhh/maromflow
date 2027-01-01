@@ -7,6 +7,8 @@ export const REPO_CONFIG_FILE = ".maromflow.json";
 export interface RepoConfig {
   baseBranch: string;
   entryLabel: string;
+  /** A labelled issue with this label and no sub-issues is a spec to split into tickets. */
+  specLabel?: string;
   allowedHosts: string[];
   /** Installs the packages of a fresh clone. */
   install?: string;
@@ -21,7 +23,7 @@ export interface RepoConfig {
 }
 
 /** The Stages that have a Worker. */
-export const WORKER_STAGES = ["build", "fix", "review"] as const;
+export const WORKER_STAGES = ["split", "build", "fix", "review"] as const;
 export type WorkerStage = (typeof WORKER_STAGES)[number];
 
 /** "job-issue-comment": a comment on the Job's own issue. */
@@ -56,6 +58,7 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
   const root = f.root([
     "baseBranch",
     "entryLabel",
+    "specLabel",
     "allowedHosts",
     "install",
     "verify",
@@ -103,7 +106,13 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
     if ((kinds as unknown[]).indexOf(kind) !== index) f.fail(field, "is there twice");
     return kind as TextKind;
   });
+  const specLabel = root.specLabel === undefined ? undefined : f.text(root.specLabel, "specLabel");
+  // Every ticket would be split.
+  if (specLabel?.toLowerCase() === String(root.entryLabel).toLowerCase()) {
+    f.fail("specLabel", "cannot be the entry label");
+  }
   return {
+    ...(specLabel !== undefined && { specLabel }),
     skills,
     textsWithoutGate,
     baseBranch: f.text(root.baseBranch, "baseBranch"),

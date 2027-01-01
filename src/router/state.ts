@@ -1,8 +1,9 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Finding, OutboundText, Question } from "../worker/stage-result.ts";
+import type { SplitTicket } from "../worker/split.ts";
+import type { Finding, OutboundText, Question, StageResult } from "../worker/stage-result.ts";
 
-const STAGE_NAMES = ["prepare", "build", "verify", "review", "fix", "publish"] as const;
+const STAGE_NAMES = ["prepare", "split", "build", "verify", "review", "fix", "publish"] as const;
 
 export type StageName = (typeof STAGE_NAMES)[number];
 
@@ -19,6 +20,13 @@ interface GateBase {
   terminal?: string;
   /** It has alerted already. */
   silent?: true;
+  /** The ticket whose Build this Gate is from, in a Job that is a spec. */
+  ticket?: TicketName;
+}
+
+export interface TicketName {
+  number: number;
+  title: string;
 }
 
 export interface FailureGate extends GateBase {
@@ -32,6 +40,8 @@ export interface FailureGate extends GateBase {
   workflow?: string[];
   /** The checkout, where the owner can push such a branch. */
   checkout?: string;
+  /** No Worker follows an answer here, so a note is not offered. */
+  noNote?: true;
 }
 
 /** What the owner said about one outbound text. An approval holds the exact text it was for. */
@@ -70,8 +80,16 @@ export interface QuestionGate extends GateBase {
   question: Question;
 }
 
+export interface SplitGate extends GateBase {
+  kind: "ticket-split";
+  attempt: number;
+  tickets: SplitTicket[];
+  /** The draft file with the whole plan, which the owner may edit. */
+  file: string;
+}
+
 /** A point where the Job waits for the owner. The Gate program only reads it. */
-export type Gate = FailureGate | TextGate | QuestionGate;
+export type Gate = FailureGate | TextGate | QuestionGate | SplitGate;
 
 /** The name under which the n-th text of a Gate is marked on GitHub. */
 export const textStage = (gate: TextGate, index: number) =>
@@ -84,8 +102,26 @@ export interface Pending {
   /** `refused`: why GitHub did not take a text that was to be sent. */
   texts?: (OutboundText & { refused?: string })[];
   question?: Question;
+  split?: SplitTicket[];
   blocked?: string;
   redrafted?: true;
+}
+
+/** What the Router keeps of a Job that is a spec. */
+export interface Spec {
+  /** The tickets as the Job knows them, open or built, in the order they are built. */
+  tickets: number[];
+  /** Those whose Build is done. */
+  built: number[];
+  /** Those a Worker left commits of on the branch without having built them. */
+  partial?: number[];
+  /** The ticket of the latest Build. */
+  current?: TicketName;
+  /**
+   * A Build Worker that is done, saved before the branch takes its commits. While it is there and
+   * the branch holds `head`, that Worker is not run again.
+   */
+  landing?: { ticket: number; start: string; head: string; result: StageResult };
 }
 
 /** A comment that the Job waits to have sent. */
@@ -119,6 +155,8 @@ export interface Note {
   /** CI workflow files whose changes are to leave the branch before the next Worker. */
   takeOut?: string[];
   tookOut?: string[];
+  /** Given at this ticket's Build: no other Build or Fix gets it. */
+  ticket?: number;
   /** A Worker that had it has ended "done". The note stays until a Review has given its verdict. */
   had?: true;
 }
@@ -156,10 +194,28 @@ export interface JobState {
   notBefore?: number;
   /** The summaries of Build and of each Fix, for the pull request. */
   summary?: string;
+  /** Set once the Job is known to be a spec with tickets. */
+  spec?: Spec;
+  /** The tickets a Gate approved, until GitHub has them all. `id` marks them on GitHub. */
+  creating?: {
+    id: string;
+    attempt: number;
+    tickets: SplitTicket[];
+    /** The issues made for the first of them, saved as GitHub answered. */
+    made?: { id: number; number: number }[];
+    /** The next one was sent to GitHub, and no answer was saved. */
+    trying?: boolean;
+    /** How often it was looked for and not seen since. */
+    looks?: number;
+    /** The owner was asked about it: one may be on GitHub that is not in `made`. */
+    unsure?: true;
+  };
+  /** The owner sent a split back: for the next split Worker. */
+  redo?: { reason: string; draft: string };
   /** While there is one, the Job waits for the owner and takes no Stage. */
   gate?: Gate;
   /** On Hold, until the entry label is put on the issue again. `gate` is then open again. */
-  hold?: { stage: StageName; labelledAt: number; gate?: TextGate | QuestionGate };
+  hold?: { stage: StageName; labelledAt: number; gate?: TextGate | QuestionGate | SplitGate };
   pending?: Pending;
   /** Comments to send before the next Stage. */
   outgoing?: Outgoing[];

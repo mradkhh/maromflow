@@ -26,3 +26,18 @@ export class OutboxRefusal extends Error {
     this.files = files;
   }
 }
+
+/**
+ * An issue was sent to GitHub, no answer came, and GitHub does not show it. Sending it again could
+ * make it twice.
+ */
+export class UnseenTicket extends Error {
+  /** Its place in the approved list, from 0. */
+  readonly index: number;
+
+  constructor(index: number) {
+    super(`ticket ${index + 1} was sent to GitHub and is not seen there`);
+    this.name = "UnseenTicket";
+    this.index = index;
+  }
+}

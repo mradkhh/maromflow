@@ -22,7 +22,7 @@ import { closeGate, keepTerminal, resume } from "./gate.ts";
 import { advanceJob, dropFolders } from "./job.ts";
 import { lockRouter } from "./lock.ts";
 import { branchName, publicText } from "./stages.ts";
-import { type JobState, jobNumbers, readJob, saveJob } from "./state.ts";
+import { type Gate, type JobState, jobNumbers, readJob, saveJob } from "./state.ts";
 import { sendUnsent } from "./unsent.ts";
 
 /** How often the answer of an open Gate is looked for. Only the disk is read. */
@@ -51,6 +51,13 @@ type ListedIssue = Issue & {
 };
 
 type IssueEvent = { event: string; created_at: string; label?: { name: string } };
+
+const draftsOf = (gate: Gate) =>
+  gate.kind === "outbound-text"
+    ? gate.texts.map((text) => text.file)
+    : gate.kind === "ticket-split"
+      ? [gate.file]
+      : [];
 
 /** Runs until `signal` aborts. Throws only before the first poll, for wrong settings. */
 export async function runRouter(options: RouterOptions): Promise<void> {
@@ -138,7 +145,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     saveJob(configDir, job);
     await closeGate(orcaBin, configDir, policy.checkout, job.issue, gate);
     // The drafts stay only while the Job may open this Gate again.
-    if (gate.kind === "outbound-text" && !job.hold) await removeDrafts(gate);
+    if (!job.hold) await removeDrafts(draftsOf(gate));
     if (job.status === "stopped") await dropFolders({ configDir, log }, job);
     log(`#${job.issue}: the Gate was answered: ${answer.answer}`);
   }
@@ -233,8 +240,6 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       }
       if (issue.parent_issue_url) {
         note(subject, `#${issue.number} is a child ticket; its label starts nothing`);
-      } else if (issue.sub_issues_summary?.total) {
-        note(subject, `#${issue.number} is a spec; specs are not built yet, skipped`);
       } else if (issue.issue_dependencies_summary?.blocked_by) {
         note(subject, `#${issue.number} waits: it is blocked by an open issue`);
       } else {

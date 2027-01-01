@@ -151,7 +151,7 @@ export async function world(options: WorldOptions = {}) {
   const routers: ChildProcess[] = [];
 
   /** Starts a Router. `idle` resolves each time it has done all it can and sleeps. */
-  function start() {
+  function start(env: Record<string, string> = {}) {
     const scriptLauncher = options.sandbox ? undefined : here("fake-launch.ts");
     const urls = { apiUrl: github.apiUrl, gitUrl: github.url };
     const args = { configDir, ...urls, orcaBin, agent, scriptLauncher };
@@ -162,6 +162,7 @@ export async function world(options: WorldOptions = {}) {
         GIT_CONFIG_GLOBAL: "/dev/null",
         GIT_CONFIG_NOSYSTEM: "1",
         FAKE_SCRIPTS: scripts,
+        ...env,
       },
     });
     routers.push(child);

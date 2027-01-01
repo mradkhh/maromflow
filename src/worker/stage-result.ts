@@ -1,5 +1,6 @@
 /** The shape of a Stage result, checked strictly: a Worker wrote it. */
 import { clean } from "../gate/clean.ts";
+import { checkSplit, PlanProblem, type SplitTicket } from "./split.ts";
 
 /** A text a Worker asks to have written on an issue or pull request of the target repo. */
 export interface OutboundText {
@@ -34,7 +35,12 @@ export interface StageResult {
   question?: Question;
   /** Only of a Review that is "done": none when nothing is open. */
   findings?: Finding[];
+  /** Only of a split Worker that is "done". */
+  split?: SplitTicket[];
 }
+
+/** What a result must hold beside the usual: a Review its findings, a split Worker its split. */
+export type ResultKind = "findings" | "split";
 
 const MAX_SUMMARY_CHARS = 8000;
 const MAX_TEXTS = 10;
@@ -114,8 +120,9 @@ function finding(value: unknown, path: string): Finding {
   };
 }
 
-function parse(value: unknown, review: boolean): StageResult {
-  const found = object(value, "it", ["status", "summary", "texts", "question", "findings"]);
+function parse(value: unknown, kind: ResultKind | undefined): StageResult {
+  const names = ["status", "summary", "texts", "question", "findings", "split"];
+  const found = object(value, "it", names);
   const { status, summary } = found;
   if (status !== "done" && status !== "blocked") {
     throw new Problem('status must be "done" or "blocked"');
@@ -129,9 +136,17 @@ function parse(value: unknown, review: boolean): StageResult {
   if (found.question !== undefined && found.texts !== undefined) {
     throw new Problem("it cannot hold both texts and a question");
   }
-  const reviewed = review && status === "done";
+  const reviewed = kind === "findings" && status === "done";
   if (!reviewed && found.findings !== undefined) {
     throw new Problem('findings go only with a Review that is "done"');
+  }
+  const split = kind === "split" && status === "done";
+  if (!split && found.split !== undefined) {
+    throw new Problem('a split goes only with a split Worker that is "done"');
+  }
+  // One Gate asks about the split; a second one for texts of the same Worker is not built.
+  if (kind === "split" && found.texts !== undefined) {
+    throw new Problem('a split Worker cannot hold "texts"');
   }
   return {
     status,
@@ -148,17 +163,18 @@ function parse(value: unknown, review: boolean): StageResult {
       ),
     }),
     ...(found.question !== undefined && { question: question(found.question) }),
+    ...(split && { split: checkSplit(found.split) }),
   };
 }
 
 export function parseStageResult(
   value: unknown,
-  review = false,
+  kind?: ResultKind,
 ): { result: StageResult } | { problem: string } {
   try {
-    return { result: parse(value, review) };
+    return { result: parse(value, kind) };
   } catch (error) {
-    if (error instanceof Problem) return { problem: error.message };
+    if (error instanceof Problem || error instanceof PlanProblem) return { problem: error.message };
     throw error;
   }
 }

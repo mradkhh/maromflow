@@ -1,5 +1,5 @@
 export type Marker = {
-  kind: "pr" | "report" | "comment";
+  kind: "pr" | "report" | "comment" | "ticket";
   job: string;
   stage: string;
   attempt: number;
@@ -26,7 +26,7 @@ export function formatMarker({ kind, job, stage, attempt }: Marker): string {
  */
 export function readMarker(body: string | null | undefined): Marker | undefined {
   const first = body?.match(
-    /<!-- maromflow:(pr|report|comment) job=(\S+) stage=(\S+) attempt=(\d+) -->/,
+    /<!-- maromflow:(pr|report|comment|ticket) job=(\S+) stage=(\S+) attempt=(\d+) -->/,
   );
   if (!first) return undefined;
   const [, kind, job, stage, attempt] = first as unknown as [

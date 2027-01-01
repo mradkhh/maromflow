@@ -2,8 +2,10 @@
 import { randomUUID } from "node:crypto";
 import { writeDrafts } from "../gate/drafts.ts";
 import { GitHubError } from "../outbox/github.ts";
+import { splitText } from "../worker/split.ts";
 import type { OutboundText } from "../worker/stage-result.ts";
 import { explain, isTransient } from "./errors.ts";
+import { ticketOf } from "./gate.ts";
 import { type StageContext, worktreeOf } from "./stages.ts";
 import type { GateText, JobState, Pending } from "./state.ts";
 
@@ -12,8 +14,8 @@ import type { GateText, JobState, Pending } from "./state.ts";
  * needs no Gate is queued, and the rest is kept until its Gate opens.
  */
 export function ask(context: StageContext, job: JobState, pending: Pending): void {
-  const { texts, question, stage, attempt, blocked, redrafted } = pending;
-  if (question) {
+  const { texts, question, split, stage, attempt, blocked, redrafted } = pending;
+  if (question || split) {
     job.pending = pending;
     return;
   }
@@ -99,12 +101,23 @@ export async function openPendingGate(context: StageContext, job: JobState): Pro
   const { pending } = job;
   const { issue, policy } = context;
   if (!pending) return;
-  const { stage, attempt, question, texts = [], blocked, redrafted } = pending;
+  const { stage, attempt, question, split, texts = [], blocked, redrafted } = pending;
   const id = randomUUID();
   const worktree = await worktreeOf(policy.checkout, job.branch);
-  const base = { id, stage, attempt, title: issue.title, ...(worktree && { worktree }) };
+  const base = {
+    id,
+    stage,
+    attempt,
+    title: issue.title,
+    ...(worktree && { worktree }),
+    ...ticketOf(job, stage),
+  };
   if (question) {
     job.gate = { ...base, kind: "business-question", question };
+  } else if (split) {
+    if (!worktree) throw new Error(`the worktree of ${job.branch} is gone`);
+    const [file] = await writeDrafts(worktree, id, [splitText(split)]);
+    job.gate = { ...base, kind: "ticket-split", tickets: split, file: file as string };
   } else {
     if (!worktree) throw new Error(`the worktree of ${job.branch} is gone`);
     const described = [];

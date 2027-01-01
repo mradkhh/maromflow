@@ -6,8 +6,16 @@ import type {
   Gate,
   JobState,
   QuestionGate,
+  SplitGate,
   TextGate,
 } from "../router/state.ts";
+import {
+  MAX_PLAN_CHARS,
+  PlanProblem,
+  parseSplit,
+  type SplitTicket,
+  splitText,
+} from "../worker/split.ts";
 import {
   type Answer,
   MAX_NOTE_CHARS,
@@ -23,9 +31,12 @@ import {
   exact,
   FAILURE_HINT,
   failureText,
+  NO_NOTE_HINT,
   ownWords,
   QUESTION_HINT,
   questionText,
+  SPLIT_HINT,
+  splitScreen,
   TEXT_HINT,
   textItem,
   wrap,
@@ -51,6 +62,7 @@ function failure(job: JobState, gate: FailureGate): Dialog {
     take(line) {
       const answer = parseAnswer(line);
       if (answer?.answer !== "retry") return { say: wrap(FAILURE_HINT) };
+      if (gate.noNote && answer.note !== undefined) return { say: wrap(NO_NOTE_HINT) };
       if ((answer.note?.length ?? 0) > MAX_NOTE_CHARS) {
         return { say: wrap(`The note is over ${MAX_NOTE_CHARS} characters. Shorten it.`) };
       }
@@ -177,7 +189,78 @@ function texts(configDir: string, job: JobState, gate: TextGate): Dialog {
   };
 }
 
+type Plan = { tickets: SplitTicket[] } | { problem: string; missing?: true };
+
+function split(gate: SplitGate): Dialog {
+  /** The plan that is on the screen, in its text form: only this one can be approved. */
+  let shown: string | undefined;
+
+  const read = (): Plan => {
+    const draft = readDraft(gate.file, MAX_PLAN_CHARS, 4 * MAX_PLAN_CHARS);
+    if ("problem" in draft) return draft;
+    try {
+      return { tickets: parseSplit(draft.text) };
+    } catch (error) {
+      if (error instanceof PlanProblem) return { problem: error.message };
+      throw error;
+    }
+  };
+
+  const show = (plan: Plan, said?: string): Turn => {
+    shown = "tickets" in plan ? splitText(plan.tickets) : undefined;
+    const screen = splitScreen(gate, plan);
+    return { say: `${said ? `${said}\n` : ""}${screen}`, settle: true };
+  };
+
+  return {
+    open: () => show(read()),
+    take(line) {
+      const [word, rest] = splitLine(line);
+      if (word === "redo") {
+        if (!rest) return { say: wrap("Say why: redo <why>.") };
+        if (rest.length > MAX_NOTE_CHARS) {
+          return { say: wrap(`The reason is over ${MAX_NOTE_CHARS} characters. Shorten it.`) };
+        }
+        const plan = read();
+        if ("problem" in plan) {
+          const why =
+            `Not sent: the draft cannot be used. ${plan.problem} ` +
+            "Fix the file, or delete it and answer edit, then redo.";
+          return { say: wrap(why) };
+        }
+        return { answer: { answer: "redo", reason: rest, draft: splitText(plan.tickets) } };
+      }
+      if (rest) return { say: wrap(SPLIT_HINT) };
+      if (word === "edit" || word === "e") {
+        const plan = read();
+        if ("problem" in plan && plan.missing) {
+          try {
+            restoreDraft(gate.file, shown ?? splitText(gate.tickets));
+          } catch {
+            return { say: wrap(plan.problem) };
+          }
+        }
+        const path = relative(gate.worktree ?? "", gate.file);
+        return {
+          say:
+            `${wrap("Edit this file in the worktree, save it, then answer approve:")}\n` +
+            // One line, so that it can be copied.
+            path,
+        };
+      }
+      if (word !== "approve" && word !== "a") return { say: wrap(SPLIT_HINT) };
+      const plan = read();
+      if ("problem" in plan) return show(plan);
+      if (splitText(plan.tickets) !== shown) {
+        return show(plan, wrap("The draft changed. This is the plan now:"));
+      }
+      return { answer: { answer: "split", tickets: plan.tickets } };
+    },
+  };
+}
+
 export function dialogOf(configDir: string, job: JobState, gate: Gate): Dialog {
   if (gate.kind === "outbound-text") return texts(configDir, job, gate);
+  if (gate.kind === "ticket-split") return split(gate);
   return gate.kind === "business-question" ? question(gate) : failure(job, gate);
 }

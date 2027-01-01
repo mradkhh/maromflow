@@ -132,18 +132,18 @@ describe.concurrent("the Router", { timeout: 60_000 }, () => {
     ]);
   });
 
-  test("starts nothing for a child ticket or a spec, and waits for a blocker", async () => {
+  test("starts nothing for a child ticket, and waits for a blocker", async () => {
     const w = await world();
     w.github.addIssue({ number: 9, title: "Blocker" });
+    w.github.addIssue({ number: 3, title: "Spec" });
     w.ticket(2, { parent: 3 });
-    w.ticket(3);
     w.ticket(4, { blockedBy: [9] });
     const router = w.start();
     await router.idle();
     await router.tick();
     expect(w.github.writes).toEqual([]);
     expect(w.terminals()).toEqual([]);
-    for (const line of ["#2 is a child ticket", "#3 is a spec", "#4 waits"]) {
+    for (const line of ["#2 is a child ticket", "#4 waits"]) {
       expect(router.log().split(line)).toHaveLength(2);
     }
 

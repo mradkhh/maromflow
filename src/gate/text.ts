@@ -3,6 +3,7 @@
  * the output of commands are untrusted: they are shown without control sequences, and every line of
  * theirs starts with a mark that no line of the program's own has.
  */
+import { relative } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type {
   FailureGate,
@@ -10,8 +11,10 @@ import type {
   GateText,
   JobState,
   QuestionGate,
+  SplitGate,
   StageName,
 } from "../router/state.ts";
+import { type SplitTicket, splitText } from "../worker/split.ts";
 
 /** Below the width of a phone, so that the terminal wraps no line by itself. */
 const WIDTH = 40;
@@ -19,6 +22,7 @@ const MARK = "| ";
 
 const STAGE_TITLES = {
   prepare: "Prepare",
+  split: "Split",
   build: "Build",
   verify: "Verify",
   review: "Review",
@@ -30,6 +34,7 @@ const KINDS = {
   "repeated-failure": { name: "repeated failure", push: "stopped" },
   "outbound-text": { name: "outbound text", push: "has text to send" },
   "business-question": { name: "business question", push: "asks a question" },
+  "ticket-split": { name: "ticket split", push: "proposes tickets" },
 } as const;
 
 export const kindName = (gate: Gate) => KINDS[gate.kind].name;
@@ -82,7 +87,8 @@ const quoted = (text: string, max: number, keep?: "start" | "end") =>
 export function header(job: JobState, gate: Gate): string {
   return (
     `\nGATE: ${kindName(gate)}\nJob #${job.issue}\n${quoted(gate.title, 200)}\n` +
-    `Stage: ${STAGE_TITLES[gate.stage]}\n`
+    `Stage: ${STAGE_TITLES[gate.stage]}\n` +
+    (gate.ticket ? `Ticket #${gate.ticket.number}\n${quoted(gate.ticket.title, 200)}\n` : "")
   );
 }
 
@@ -93,6 +99,10 @@ hold          pause, label comes off
 stop          end the Job`;
 
 export const FAILURE_HINT = "Type retry, retry <note>, hold or stop.";
+
+const NO_NOTE_ANSWERS = FAILURE_ANSWERS.replace(/\nretry <note>.*/, "");
+
+export const NO_NOTE_HINT = "A note is not used here. Type retry, hold or stop.";
 
 export function failureText(job: JobState, gate: FailureGate): string {
   const { branch } = job;
@@ -135,7 +145,8 @@ export function failureText(job: JobState, gate: FailureGate): string {
       ].join("\n"),
     );
   }
-  return `\n${[...parts, FAILURE_ANSWERS].join("\n\n")}\n`;
+  const answers = gate.noNote ? NO_NOTE_ANSWERS : FAILURE_ANSWERS;
+  return `\n${[...parts, answers].join("\n\n")}\n`;
 }
 
 export const TEXT_ANSWERS = `Answers:
@@ -185,6 +196,42 @@ export function textItem(
       : wrap(draft.problem),
   ];
   return `\n${[...parts, TEXT_ANSWERS].join("\n\n")}`;
+}
+
+export const SPLIT_ANSWERS = `Answers:
+approve (a)   create them as shown
+edit (e)      change them first
+redo <why>    have them proposed anew
+hold (h)      pause the Job
+stop (s)      end the Job`;
+
+export const SPLIT_HINT = "Type approve, edit, redo <why>, hold or stop.";
+
+/**
+ * The titles first, as a long plan may be cut by the scrollback; then the whole plan, exactly as it
+ * would be created; or why the draft cannot be used.
+ */
+export function splitScreen(
+  { file, worktree }: SplitGate,
+  draft: { tickets: SplitTicket[] } | { problem: string },
+): string {
+  // One line, so that it can be copied.
+  const where = `The full plan is in the file\n${plain(relative(worktree ?? "", file), 1000)}`;
+  if (!("tickets" in draft)) {
+    const why = wrap(`The draft cannot be used: ${draft.problem}\nFix the file.`);
+    return `\n${why}\n${where}\n\n${SPLIT_ANSWERS}`;
+  }
+  const { tickets } = draft;
+  const count = tickets.length === 1 ? "1 ticket" : `${tickets.length} tickets`;
+  const titles = tickets.map(({ title }, index) => exact(`${index + 1}. ${title}`)).join("\n");
+  const end = wrap(
+    `End of the plan: ${count}, as sub-issues of this one. ` +
+      "They will be public, and @names in them will notify.",
+  );
+  return (
+    `\n${count}:\n${titles}\n${where}\n\n` +
+    `The tickets to create:\n${exact(splitText(tickets))}\n${end}\n\n${SPLIT_ANSWERS}`
+  );
 }
 
 /** An answer in the owner's own words, before it goes out. */
