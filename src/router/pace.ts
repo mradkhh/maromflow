@@ -152,6 +152,8 @@ export function createPace(options: {
     writeFileSync(next, `${JSON.stringify(saved, null, 2)}\n`, { mode: 0o600 });
     renameSync(next, file);
   }
+  // Nothing of an earlier run's Pace stop stays unless it still holds.
+  save();
 
   /** The Pace stop that is on now. Saved, and logged once as it starts and once as it ends. */
   function stop(): Stop | undefined {

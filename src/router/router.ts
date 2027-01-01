@@ -562,10 +562,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         full = true;
         continue;
       }
-      if (full) {
-        parked.clear();
-        next = now + policy.pollMs;
-      }
+      if (full) parked.clear();
       try {
         await poll(full);
         said.delete("error");
@@ -573,6 +570,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         holdAll(error);
         continue;
       }
+      // A poll that an ended Stage asked for does not move the next one.
+      if (full) next = clock.now() + policy.pollMs;
       full = (await rest(next)) === "poll";
     }
   } finally {

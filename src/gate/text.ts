@@ -332,7 +332,7 @@ export function jobTotalText(total: Total): string {
           `Tokens: ${short(tokens.input)} in, ${short(tokens.output)} out`,
           `Cache: ${short(tokens.cacheRead)} read, ${short(tokens.cacheWrite)} written`,
         ]
-      : ["Tokens: unknown"]),
+      : [total.workers ? "Tokens: unknown" : "Tokens: none"]),
     `Cost: ${cost}`,
     `Time: ${time(total.durationMs)}`,
     `Attempts: ${attempts}, Escalations: ${escalations}`,

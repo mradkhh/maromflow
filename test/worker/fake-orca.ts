@@ -144,7 +144,10 @@ if (sub === "create") {
   process.exitCode = 1;
 } else {
   const { pid, sent } = JSON.parse(readFileSync(state, "utf8"));
-  if (sub === "send") appendFileSync(sent, `${flag("--text")}\n`);
+  if (sub === "send") {
+    // The terminal's own is what its program reads; `sent` is all of them, for a test.
+    for (const file of [sent, join(dir, "sent")]) appendFileSync(file, `${flag("--text")}\n`);
+  }
   if (sub === "close" && process.env.FAKE_ORCA_CLOSE_FAILS) {
     reply({ ok: false, error: { code: "internal" } });
     process.exit(1);

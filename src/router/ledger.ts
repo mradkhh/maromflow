@@ -124,6 +124,8 @@ export interface Total {
   costUsd: number | null | undefined;
   durationMs: number;
   attempts: number;
+  /** Of the attempts, those of a Worker. */
+  workers: number;
   escalations: number;
   /** Something is unknown, so a sum may be too low. */
   incomplete: boolean;
@@ -137,6 +139,7 @@ export function jobTotal(configDir: string, job: number): Total {
     costUsd: undefined,
     durationMs: 0,
     attempts: entries.length,
+    workers: entries.filter((entry) => entry.agent !== undefined).length,
     escalations: entries.filter((entry) => entry.escalated).length,
     incomplete: ledger.damaged,
   };

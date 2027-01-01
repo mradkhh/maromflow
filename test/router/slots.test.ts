@@ -15,11 +15,15 @@ afterAll(async () => {
 });
 
 /** A stand-in for the server of claude-local. The fake agent does not talk to it. */
-async function modelServer(port = 0): Promise<{ url: string; server: Server }> {
+async function modelServer() {
+  const model = { url: "", up: true };
   const server = createServer((_, response) => response.writeHead(404).end());
-  await new Promise<void>((done) => server.listen(port, "127.0.0.1", done));
+  // Down, it keeps its port, which another test could otherwise be given.
+  server.on("connection", (socket) => model.up || socket.destroy());
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   servers.push(server);
-  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, server };
+  model.url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  return model;
 }
 
 /** Shell functions of a Worker's script. `$n` is its issue. */
@@ -93,13 +97,13 @@ describe.concurrent("Stages side by side", { timeout: 120_000 }, () => {
     await polls(router, () => ran(w).length === 2);
     await router.poll();
     await router.poll();
-    // Only two, and nothing of the third Job yet.
-    expect(ran(w)).toEqual(["build 1", "build 2"]);
+    // Only two, and no Worker of the third Job yet. The two start side by side.
+    expect(ran(w).sort()).toEqual(["build 1", "build 2"]);
 
     release(w, "go-1");
     await polls(router, () => ran(w).includes("build 3"));
     // Job 1 went through Verify, Review and Publish first.
-    expect(ran(w)).toEqual(["build 1", "build 2", "review 1", "build 3"]);
+    expect(ran(w).slice(2)).toEqual(["review 1", "build 3"]);
     expect(w.github.pulls.map((pull) => pull.head)).toEqual(["maromflow/1-ticket-1"]);
     release(w, "go-2");
     release(w, "go-3");
@@ -113,19 +117,20 @@ describe.concurrent("Stages side by side", { timeout: 120_000 }, () => {
     w.ticket(1);
     w.ticket(2);
     const router = w.start();
-    await polls(router, () => ran(w).length === 1);
+    // Whichever Job is ready first has its Worker. The other's script Stage runs; its Worker waits.
+    const ready = () => [1, 2].every((issue) => report(w, issue, "Prepare: done"));
+    await polls(router, () => ran(w).length === 1 && ready());
     await router.poll();
     await router.poll();
-    // Job 2 has run its script Stage, and waits with its Worker.
-    expect(report(w, 2, "Prepare: done")).toBe(true);
-    expect(ran(w)).toEqual(["build 1"]);
+    expect(ran(w)).toHaveLength(1);
+    const first = ran(w)[0]?.at(-1);
 
     // No poll is needed: the reading itself lets the next one start.
-    release(w, "say-1");
+    release(w, `say-${first}`);
     await until(() => ran(w).length === 2);
-    expect(ran(w)).toEqual(["build 1", "build 2"]);
+    expect(ran(w).sort()).toEqual(["build 1", "build 2"]);
     expect(pace(w).fiveHour).toMatchObject({ used: 10 });
-    for (const name of ["go-1", "say-2", "go-2"]) release(w, name);
+    for (const name of ["say-1", "say-2", "go-1", "go-2"]) release(w, name);
     await router.idle();
   });
 
@@ -184,6 +189,32 @@ fi
     expect(gate.shown()).toContain("Attempts: 2, Escalations: 0");
     expect(w.reports(1).join()).not.toContain("Job total");
     expect(attempts(w, 1)).toEqual(["prepare 1 done", "build 1 failed"]);
+  });
+
+  test("send nothing while GitHub limits the App, and no running Worker is stopped", async () => {
+    const w = await world();
+    scripts(w, 'status 10 3600; wait_for "go-$n"');
+    const matches = (request: string, body: Record<string, unknown>) =>
+      request.endsWith("/issues/2/comments") && String(body.body).includes("Prepare");
+    w.github.settings.outage = { status: 429, headers: { "retry-after": "600" }, matches };
+    w.ticket(1);
+    const router = w.start();
+    await polls(router, () => ran(w).length === 1);
+    w.ticket(2);
+    await polls(router, () => router.log().includes("trying again later"));
+    // Job 1's Build ends in the middle of the limit: its report waits.
+    expect(w.terminals()[0]?.closed).toBe(false);
+    const sent = w.github.writes.length;
+    release(w, "go-1");
+    await router.idle();
+    expect(report(w, 1, "Build: done")).toBe(false);
+    expect(w.github.writes).toHaveLength(sent);
+
+    w.github.settings.outage = undefined;
+    release(w, "go-2");
+    await router.tick(600_000);
+    await ticks(router, () => w.github.pulls.length === 2);
+    expect(attempts(w, 1)[1]).toBe("build 1 done");
   });
 
   test("of two Jobs are never two Verify Stages", async () => {
@@ -429,24 +460,26 @@ describe.concurrent("claude-local", { timeout: 120_000 }, () => {
     expect(pace(w).stop.reason).toContain("5-hour limit is at 95 %");
     w.ticket(2);
     w.ticket(3);
-    await polls(router, () => ran(w).includes("build 2"));
+    // Whichever of the two is ready first has the one place for claude-local.
+    const later = () => ran(w).slice(2);
+    const ready = () => [2, 3].every((issue) => report(w, issue, "Prepare: done"));
+    await polls(router, () => later().length === 1 && ready());
     await router.poll();
     await router.poll();
-    expect(report(w, 3, "Prepare: done")).toBe(true);
-    expect(ran(w)).toEqual(["build 1", "review 1", "build 2"]);
+    expect(later()).toHaveLength(1);
+    release(w, `go-${later()[0]?.at(-1)}`);
+    await polls(router, () => later().length === 2);
     release(w, "go-2");
-    await polls(router, () => ran(w).includes("build 3"));
     release(w, "go-3");
     await router.idle();
     // Their Reviews, on the subscription, wait.
-    expect(ran(w)).toEqual(["build 1", "review 1", "build 2", "build 3"]);
+    expect(ran(w).sort()).toEqual(["build 1", "build 2", "build 3", "review 1"]);
   });
 
   test("waits while its server does not answer, says so once, and counts nothing", async () => {
-    const { url, server } = await modelServer();
-    const port = Number(new URL(url).port);
-    await new Promise((done) => server.close(done));
-    const claudeLocal = { url };
+    const model = await modelServer();
+    model.up = false;
+    const claudeLocal = { url: model.url };
     const w = await world({ policy: { stages, claudeLocal, limits: { attempts: 1 } } });
     w.ticket(1);
     const router = w.start();
@@ -457,7 +490,7 @@ describe.concurrent("claude-local", { timeout: 120_000 }, () => {
     expect(w.gates()).toEqual([]);
     expect(router.log().split("nothing answers at")).toHaveLength(2);
 
-    await modelServer(port);
+    model.up = true;
     await router.tick();
     await ticks(router, () => w.github.pulls.length === 1);
   });

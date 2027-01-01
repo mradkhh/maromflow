@@ -61,13 +61,13 @@ export function readUsage(configDir: string): Usage {
   let bytes = 0;
 
   function readFile(path: string) {
-    const { size } = lstatSync(path);
-    if (++files > MAX_FILES || bytes + size > MAX_BYTES) {
+    if (++files > MAX_FILES) {
       partial = true;
       return;
     }
-    bytes += size;
-    const text = readWorkerFile(path, size) ?? "";
+    // Throws, and the counts are partial, when it does not fit in what is left.
+    const text = readWorkerFile(path, MAX_BYTES - bytes) ?? "";
+    bytes += Buffer.byteLength(text);
     for (const line of text.split("\n")) {
       // Most lines are tool output, which need not be parsed.
       if (!line.includes('"usage"')) continue;
