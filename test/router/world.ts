@@ -149,12 +149,17 @@ export async function world(options: WorldOptions = {}) {
   review(CLEAN);
 
   const routers: ChildProcess[] = [];
+  /** How far the test has moved the clock, for all its Routers. */
+  let ahead = 0;
 
-  /** Starts a Router. `idle` resolves each time it has done all it can and sleeps. */
+  /**
+   * Starts a Router. `idle` resolves each time it has done all it can and sleeps, with no Stage
+   * running.
+   */
   function start(env: Record<string, string> = {}) {
     const scriptLauncher = options.sandbox ? undefined : here("fake-launch.ts");
     const urls = { apiUrl: github.apiUrl, gitUrl: github.url };
-    const args = { configDir, ...urls, orcaBin, agent, scriptLauncher };
+    const args = { configDir, ...urls, orcaBin, agent, scriptLauncher, ahead };
     const child = spawn(process.execPath, [here("drive.ts"), JSON.stringify(args)], {
       stdio: ["ignore", "ignore", "pipe", "ipc"],
       env: {
@@ -170,11 +175,11 @@ export async function world(options: WorldOptions = {}) {
     child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
       log += chunk;
     });
-    const sleeps: number[] = [];
+    const sleeps: { sleeping: number; busy: boolean }[] = [];
     let waiting: (() => void) | undefined;
     let code: number | null | undefined;
-    child.on("message", ({ sleeping }: { sleeping: number }) => {
-      sleeps.push(sleeping);
+    child.on("message", (message: { sleeping: number; busy: boolean }) => {
+      sleeps.push(message);
       waiting?.();
     });
     const exited = new Promise<number | null>((resolve) =>
@@ -186,24 +191,39 @@ export async function world(options: WorldOptions = {}) {
     );
     let asked = 0;
 
-    /** How long the Router now sleeps. */
-    async function idle(): Promise<number> {
+    async function asleep() {
       while (sleeps.length === 0) {
         if (code !== undefined) throw new Error(`the Router ended (${code}):\n${log}`);
         await new Promise<void>((resolve) => {
           waiting = resolve;
         });
       }
-      asked = sleeps.shift() as number;
+      const next = sleeps.shift() as (typeof sleeps)[number];
+      asked = next.sleeping;
+      return next;
+    }
+
+    /** How long the Router now sleeps. */
+    async function idle(): Promise<number> {
+      while ((await asleep()).busy);
       return asked;
     }
 
     return {
       idle,
+      /** Moves the clock and resolves at the Router's next sleep, also while Stages run. */
+      async poll(ms = asked): Promise<number> {
+        sleeps.length = 0;
+        ahead += ms;
+        child.send({ advance: ms });
+        await asleep();
+        return asked;
+      },
       exited,
       log: () => log,
       /** Moves the clock, by default to the end of the sleep, and waits for the next one. */
       async tick(ms = asked): Promise<number> {
+        ahead += ms;
         child.send({ advance: ms });
         return idle();
       },

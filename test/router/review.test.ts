@@ -832,12 +832,15 @@ describe.concurrent("Override", { timeout: 90_000 }, () => {
     w.github.label(1, "Model:Big");
     w.github.label(1, "model:also-big");
     w.ticket(2);
-    await run(w, () => w.github.pulls.length === 1, 3);
+    await run(w, () => w.github.pulls.length === 1 && gated(w)(), 10);
 
-    const [builder, reviewer] = w.terminals().slice(-2);
+    // The two Jobs run side by side, so their Workers are told apart by the Job's folder.
+    const of = (issue: number) =>
+      w.terminals().filter(({ launch }) => launch.stageDir.includes(`/jobs/${issue}/`));
+    const [builder, reviewer] = of(2);
     expect(builder?.launch.argv.join(" ")).toContain("--model builder");
     expect(reviewer?.launch.argv.join(" ")).toContain("--model reviewer");
-    const own = w.terminals().slice(0, -2);
+    const own = of(1);
     expect(own).toHaveLength(6);
     for (const { launch } of own) {
       expect(launch.argv.join(" ")).toContain("--model big --effort max");

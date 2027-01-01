@@ -101,7 +101,8 @@ if (sub === "create") {
       PATH: process.env.PATH,
       ...Object.fromEntries(set),
       ...launch.env,
-      FAKE_SENT: join(dir, "sent"),
+      // Its own for each terminal: what is typed into one Worker reaches no other.
+      FAKE_SENT: join(dir, `sent-${process.pid}`),
     };
     child = spawn(program, args, { cwd: launch.cwd, env, stdio, detached: true });
   } else {
@@ -117,6 +118,7 @@ if (sub === "create") {
       worktree: flag("--worktree"),
       title: flag("--title"),
       ...pty,
+      sent: join(dir, `sent-${process.pid}`),
     }),
   );
   appendFileSync(join(dir, "created"), `${handle}\n`);
@@ -141,8 +143,8 @@ if (sub === "create") {
   reply({ ok: false, error: { code: "terminal_handle_stale" } });
   process.exitCode = 1;
 } else {
-  const { pid } = JSON.parse(readFileSync(state, "utf8"));
-  if (sub === "send") appendFileSync(join(dir, "sent"), `${flag("--text")}\n`);
+  const { pid, sent } = JSON.parse(readFileSync(state, "utf8"));
+  if (sub === "send") appendFileSync(sent, `${flag("--text")}\n`);
   if (sub === "close" && process.env.FAKE_ORCA_CLOSE_FAILS) {
     reply({ ok: false, error: { code: "internal" } });
     process.exit(1);

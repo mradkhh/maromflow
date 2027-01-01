@@ -47,7 +47,9 @@ describe.concurrent("Watch", { timeout: 120_000 }, () => {
     expect(shown).toContain("| Ticket 1");
     expect(shown).toContain("| Added work.txt.");
     expect(shown).toContain("Comments of others, ignored: 0");
-    expect(shown).toContain("Job total: not recorded yet");
+    // Prepare, Build, Verify, Review and Publish. The fake agent leaves no transcript.
+    expect(shown).toContain("Job total\nTokens: unknown\nCost: unknown\n");
+    expect(shown).toContain("Attempts: 5, Escalations: 0\nIncomplete: some of it is unknown.");
     await until(() => w.notices()[0]?.shown().includes("state=blocked"));
     expect(w.notices()[0]?.command).toContain("'--alert'");
 
@@ -771,7 +773,9 @@ ${REPLY}`;
     const old = head(w);
     w.github.addComment(pull.number, OWNER, "Change it.");
     await router.tick();
-    expect(state(w).limitHits).toBe(1);
+    // No failure, and a Pace stop until it is tried again.
+    expect(state(w)).toMatchObject({ stage: "fix", failures: 0 });
+    expect(router.log()).toContain("Pace stop: a Worker hit a usage limit");
     expect(head(w)).toBe(old);
     await router.tick(30 * 60_000);
     await ticks(router, () => head(w) !== old);

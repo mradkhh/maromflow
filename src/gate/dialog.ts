@@ -1,5 +1,6 @@
 /** What each kind of Gate shows, and what it takes a typed line to mean, beside "hold" and "stop". */
 import { relative } from "node:path";
+import { jobTotal } from "../router/ledger.ts";
 import type {
   Decision,
   FailureGate,
@@ -56,9 +57,9 @@ export interface Dialog {
   take(line: string): Turn;
 }
 
-function failure(job: JobState, gate: FailureGate): Dialog {
+function failure(configDir: string, job: JobState, gate: FailureGate): Dialog {
   return {
-    open: () => ({ say: failureText(job, gate) }),
+    open: () => ({ say: failureText(job, gate, jobTotal(configDir, job.issue)) }),
     take(line) {
       const answer = parseAnswer(line);
       if (answer?.answer !== "retry") return { say: wrap(FAILURE_HINT) };
@@ -262,5 +263,5 @@ function split(gate: SplitGate): Dialog {
 export function dialogOf(configDir: string, job: JobState, gate: Gate): Dialog {
   if (gate.kind === "outbound-text") return texts(configDir, job, gate);
   if (gate.kind === "ticket-split") return split(gate);
-  return gate.kind === "business-question" ? question(gate) : failure(job, gate);
+  return gate.kind === "business-question" ? question(gate) : failure(configDir, job, gate);
 }

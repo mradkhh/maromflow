@@ -7,10 +7,27 @@ export const POLICY_FILE = "policy.json";
 
 export const defaultConfigDir = () => join(homedir(), ".config", "maromflow");
 
-/** A model, with its effort. */
+export type AgentName = "claude" | "claude-local";
+
+/** A model, with its effort and the agent that runs it. */
 export interface Choice {
   model: string;
   effort?: string;
+  /** Left out: `claude`. */
+  agent?: "claude-local";
+}
+
+export interface Limits {
+  /** Stages that run at once, and how many of them may be Verify or claude-local. */
+  stages: number;
+  verifyStages: number;
+  claudeLocalStages: number;
+  /** No new subscription Stage from here on, in % of the 5-hour window. */
+  fiveHourStopPercent: number;
+  /** How far above the Pace line the weekly use may be. */
+  weeklyMarginPoints: number;
+  /** No new subscription Stage from here on, in % of the weekly window. */
+  weeklyStopPercent: number;
 }
 
 export interface Policy {
@@ -39,10 +56,12 @@ export interface Policy {
   pollMs: number;
   /** How many times a Stage may fail before its Job stops. */
   attempts: number;
-  /** How many limit hits a Stage may wait out before its Job stops. */
-  limitRetries: number;
+  limits: Limits;
+  /** The local server of claude-local. */
+  claudeLocal?: { url: string; contextTokens?: number };
   /** How long after a push a commit without any check may still get one. */
   ciWaitMs: number;
+  /** How long a limit hit pauses when no window reads as full. */
   limitWaitMs: number;
 }
 
@@ -66,14 +85,23 @@ export function readPolicy(configDir: string): Policy {
     "escalation",
     "overrides",
     "limits",
+    "claudeLocal",
   ]);
   const app = f.object(root.app, "app", ["id", "installationId", "keyFile"]);
   const stages = f.object(root.stages, "stages", ["split", "build", "fix", "review"]);
   const stage = (value: unknown, path: string, more: string[] = []): Choice => {
-    const given = f.object(value, path, ["model", "effort", ...more]);
+    const given = f.object(value, path, ["model", "effort", "agent", ...more]);
+    const agent = given.agent ?? "claude";
+    if (agent !== "claude" && agent !== "claude-local") {
+      f.fail(`${path}.agent`, 'must be "claude" or "claude-local"');
+    }
+    if (agent === "claude-local" && root.claudeLocal === undefined) {
+      f.fail(`${path}.agent`, 'needs "claudeLocal" to say where the local server is');
+    }
     return {
       model: f.text(given.model, `${path}.model`),
       ...(given.effort !== undefined && { effort: f.text(given.effort, `${path}.effort`) }),
+      ...(agent === "claude-local" && { agent }),
     };
   };
   const build = stage(stages.build, "stages.build");
@@ -100,7 +128,12 @@ export function readPolicy(configDir: string): Policy {
     "scriptSeconds",
     "pollSeconds",
     "attempts",
-    "limitRetries",
+    "stages",
+    "verifyStages",
+    "claudeLocalStages",
+    "fiveHourStopPercent",
+    "weeklyMarginPoints",
+    "weeklyStopPercent",
     "limitWaitMinutes",
     "ciWaitMinutes",
   ]);
@@ -136,6 +169,30 @@ export function readPolicy(configDir: string): Policy {
   const pollSeconds = f.count(limits.pollSeconds, "limits.pollSeconds", 120);
   if (pollSeconds > 2_000_000) f.fail("limits.pollSeconds", "is too large");
 
+  const count = (name: string, fallback: number, min = 1) =>
+    f.count(limits[name], `limits.${name}`, fallback, min);
+  const percent = (name: string, fallback: number, min = 1) => {
+    const given = count(name, fallback, min);
+    return given <= 100 ? given : f.fail(`limits.${name}`, "is a percentage, at most 100");
+  };
+
+  let claudeLocal: Policy["claudeLocal"];
+  if (root.claudeLocal !== undefined) {
+    const given = f.object(root.claudeLocal, "claudeLocal", ["url", "contextTokens"]);
+    const url = f.text(given.url, "claudeLocal.url");
+    // The sandbox opens this one port of this machine to the Worker, and no other host.
+    if (!/^http:\/\/(127\.0\.0\.1|localhost):[1-9]\d{0,4}\/?$/.test(url)) {
+      f.fail("claudeLocal.url", 'must be "http://127.0.0.1:<port>" or "http://localhost:<port>"');
+    }
+    if (Number(new URL(url).port || 80) > 65535) f.fail("claudeLocal.url", "has no such port");
+    claudeLocal = {
+      url: url.replace(/\/$/, ""),
+      ...(given.contextTokens !== undefined && {
+        contextTokens: f.count(given.contextTokens, "claudeLocal.contextTokens", 0),
+      }),
+    };
+  }
+
   return {
     repository,
     checkout,
@@ -156,7 +213,15 @@ export function readPolicy(configDir: string): Policy {
     scriptTimeLimitMs: scriptSeconds * 1000,
     pollMs: pollSeconds * 1000,
     attempts: f.count(limits.attempts, "limits.attempts", 3),
-    limitRetries: f.count(limits.limitRetries, "limits.limitRetries", 5, 0),
+    limits: {
+      stages: count("stages", 2),
+      verifyStages: count("verifyStages", 1),
+      claudeLocalStages: count("claudeLocalStages", 1),
+      fiveHourStopPercent: percent("fiveHourStopPercent", 80),
+      weeklyMarginPoints: percent("weeklyMarginPoints", 10, 0),
+      weeklyStopPercent: percent("weeklyStopPercent", 90),
+    },
+    ...(claudeLocal && { claudeLocal }),
     ciWaitMs: f.count(limits.ciWaitMinutes, "limits.ciWaitMinutes", 10, 0) * 60_000,
     limitWaitMs: f.count(limits.limitWaitMinutes, "limits.limitWaitMinutes", 30) * 60_000,
   };

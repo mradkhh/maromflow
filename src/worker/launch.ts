@@ -24,8 +24,10 @@ export interface Launch {
   cwd: string;
   /** Ports of this machine, each reached over a Unix socket in `srtTmp`. */
   ports?: number[];
-  /** The login of a Worker's agent. A script has none. */
-  login?: { tokenFile: string; credentialEnv: string; api: Agent["api"] };
+  /** The model API of a Worker's agent. A script has none. */
+  api?: Agent["api"];
+  /** The login of a Worker's agent, when it has one. */
+  login?: { tokenFile: string; credentialEnv: string };
   /** Hosts whose requests pass as the Worker sends them. */
   allowedHosts: string[];
   /** The environment inside the sandbox, besides what `srt` adds. */
@@ -52,18 +54,19 @@ function requestFilter(launch: Launch, token: string | undefined): FilterRequest
       return { action: "allow" };
     }
     const { pathname } = new URL(request.url);
-    const { login } = launch;
-    const api = login?.api.host.includes(":") ? login.api.host : `${login?.api.host}:443`;
+    const { api } = launch;
     if (
-      login &&
-      info?.scheme === "https" &&
-      hostMatches(api, host, port) &&
-      login.api.requests.includes(`${request.method} ${pathname}`)
+      api &&
+      info?.scheme === (api.plain ? "http" : "https") &&
+      hostMatches(api.host.includes(":") ? api.host : `${api.host}:443`, host, port) &&
+      api.requests.includes(`${request.method} ${pathname}`)
     ) {
       return {
         action: "allow",
         removeHeaders: LOGIN_HEADERS,
-        setHeaders: [["authorization", `Bearer ${token}`]],
+        ...(token !== undefined && {
+          setHeaders: [["authorization", `Bearer ${token}`] as [string, string]],
+        }),
       };
     }
     appendFileSync(launch.refusedFile, `${request.method} ${host}:${port}${pathname}\n`);
@@ -119,7 +122,7 @@ const command = [
   "/usr/bin/env",
   // So that an allowed local port of a Worker is reached through the proxy. A script keeps them:
   // it reaches its own servers and the named ports of this machine directly.
-  ...(launch.login ? ["-u", "NO_PROXY", "-u", "no_proxy"] : []),
+  ...(launch.api ? ["-u", "NO_PROXY", "-u", "no_proxy"] : []),
   ...Object.entries(env).map(([name, value]) => `${name}=${value}`),
   ...launch.argv,
 ];

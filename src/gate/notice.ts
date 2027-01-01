@@ -1,5 +1,6 @@
 /** `maromflow notice`: shows the Exit notice of a Job. It takes no answer. */
 import { parseArgs } from "node:util";
+import { jobTotal } from "../router/ledger.ts";
 import { readJob } from "../router/state.ts";
 import { BELL, CLEAR_SCREEN, noticeSignals, noticeText, noticeTitle } from "./text.ts";
 
@@ -34,7 +35,8 @@ export async function noticeCommand(args: string[]): Promise<number> {
     return 0;
   }
   process.stdout.write(`${CLEAR_SCREEN}\x1b]0;${noticeTitle(job.issue)}\x07`);
-  process.stdout.write(noticeText(job.issue, job.watch, job.summary));
+  const total = jobTotal(configDir, job.issue);
+  process.stdout.write(noticeText(job.issue, job.watch, job.summary, total));
   let alert: NodeJS.Timeout | undefined;
   if (values.alert) {
     const [working, blocked] = noticeSignals(job.issue, job.watch.title);

@@ -1,5 +1,6 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AgentName } from "../settings/policy.ts";
 import type { SplitTicket } from "../worker/split.ts";
 import type { Finding, OutboundText, Question, StageResult } from "../worker/stage-result.ts";
 import type { Item, WatchState } from "./watch-state.ts";
@@ -176,6 +177,16 @@ export interface Note {
   had?: true;
 }
 
+/** An attempt that has no Ledger entry yet. */
+export interface RunningAttempt {
+  id: string;
+  stage: StageName;
+  attempt: number;
+  startedAt: number;
+  /** Once its Worker is about to start. */
+  worker?: { agent: AgentName; model: string; escalated?: true; stageDir: string };
+}
+
 /** What the Router keeps of one Job, in the Job's folder under the config folder. */
 export interface JobState {
   issue: number;
@@ -202,7 +213,8 @@ export interface JobState {
   failed?: { step: "install" | "verify"; command: string; how: string; output: string };
   /** The commit that passed Verify. */
   verified?: string;
-  limitHits: number;
+  /** Saved before a Stage starts, until its Ledger entry is written. */
+  running?: RunningAttempt;
   /** Outages that this Job's work met, since it last got through. */
   outages?: number;
   /** No attempt before this time, in milliseconds since 1970. */

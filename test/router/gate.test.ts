@@ -709,11 +709,11 @@ fi`);
 
   test("runs an answered Job before one that waits for a later attempt", async () => {
     const w = await world();
-    // Ticket 1 asks, then hits a limit. Ticket 2 asks, then does its work.
+    // Ticket 1 asks, then fails. Ticket 2 asks, then does its work.
     w.script(`if [ ! -f "$BRIEF/owner.md" ]; then
 ${result("blocked", "Which colour?")}
 elif grep -q 'Ticket 1' "$BRIEF/issue.md"; then
-exit 42
+exit 7
 else
 ${WORK}
 fi`);
@@ -730,7 +730,7 @@ fi`);
     one?.type("retry blue");
     await until(() => !one?.alive());
     await router.tick(2000);
-    expect(state(w, 1).notBefore).toBeDefined();
+    expect(state(w, 1).failures).toBe(1);
 
     two?.type("retry blue");
     await until(() => !two?.alive());

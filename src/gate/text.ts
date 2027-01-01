@@ -5,6 +5,7 @@
  */
 import { relative } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import type { Total } from "../router/ledger.ts";
 import type {
   FailureGate,
   Gate,
@@ -106,7 +107,7 @@ const NO_NOTE_ANSWERS = FAILURE_ANSWERS.replace(/\nretry <note>.*/, "");
 
 export const NO_NOTE_HINT = "A note is not used here. Type retry, hold or stop.";
 
-export function failureText(job: JobState, gate: FailureGate): string {
+export function failureText(job: JobState, gate: FailureGate, total: Total): string {
   const { branch } = job;
   const parts = [
     // Room for the longest summary of a Worker, whose question is often at its end.
@@ -149,6 +150,7 @@ export function failureText(job: JobState, gate: FailureGate): string {
       ].join("\n"),
     );
   }
+  parts.push(jobTotalText(total));
   const answers = gate.noNote ? NO_NOTE_ANSWERS : FAILURE_ANSWERS;
   return `\n${[...parts, answers].join("\n\n")}\n`;
 }
@@ -298,9 +300,54 @@ function signals(title: string, message: string): [string, string] {
   return [report("state=working"), report(blocked)];
 }
 
+const short = (count: number) =>
+  count < 1000
+    ? String(count)
+    : count < 100_000
+      ? `${Number((count / 1000).toFixed(1))}k`
+      : count < 1_000_000
+        ? `${Math.round(count / 1000)}k`
+        : `${Number((count / 1_000_000).toFixed(1))}M`;
+
+function time(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 1) return "under a minute";
+  const hours = Math.floor(minutes / 60);
+  return hours > 0 ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
+}
+
+/** What the Ledger has of a Job. For the local terminals only: none of it goes to GitHub. */
+export function jobTotalText(total: Total): string {
+  const { tokens, costUsd, attempts, escalations } = total;
+  const cost =
+    costUsd === undefined
+      ? "none recorded"
+      : costUsd === null
+        ? "unknown"
+        : `about $${costUsd.toFixed(2)} (estimate)`;
+  return [
+    "Job total",
+    ...(tokens
+      ? [
+          `Tokens: ${short(tokens.input)} in, ${short(tokens.output)} out`,
+          `Cache: ${short(tokens.cacheRead)} read, ${short(tokens.cacheWrite)} written`,
+        ]
+      : ["Tokens: unknown"]),
+    `Cost: ${cost}`,
+    `Time: ${time(total.durationMs)}`,
+    `Attempts: ${attempts}, Escalations: ${escalations}`,
+    ...(total.incomplete ? ["Incomplete: some of it is unknown."] : []),
+  ].join("\n");
+}
+
 export const noticeTitle = (issue: number) => `maromflow exit #${issue}`;
 
-export function noticeText(issue: number, watch: WatchState, summary: string | undefined): string {
+export function noticeText(
+  issue: number,
+  watch: WatchState,
+  summary: string | undefined,
+  total: Total,
+): string {
   const { risk, ignored = 0 } = watch;
   const risky = risk
     ? [
@@ -328,8 +375,7 @@ export function noticeText(issue: number, watch: WatchState, summary: string | u
           ),
         ]
       : []),
-    // The Ledger is to give this.
-    "Job total: not recorded yet",
+    jobTotalText(total),
     wrap("Nothing to answer. Review and merge it. Closing this changes nothing."),
   ].join("\n\n")}\n`;
 }

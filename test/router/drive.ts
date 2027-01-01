@@ -5,12 +5,14 @@ import { stopOnSignals } from "../../src/router/command.ts";
 import { runRouter } from "../../src/router/router.ts";
 import { claudeAgent } from "../../src/worker/agent.ts";
 
-const { agent, ...options } = JSON.parse(process.argv[2] as string);
+const { agent, ahead, ...options } = JSON.parse(process.argv[2] as string);
 
-let now = systemClock.now();
+// `ahead`: how far an earlier Router of the test moved the clock, which never goes back.
+let now = systemClock.now() + ahead;
 let until = 0;
 let wake: (() => void) | undefined;
-const sleeping = () => process.send?.({ sleeping: until - now });
+let busy = false;
+const sleeping = () => process.send?.({ sleeping: until - now, busy });
 process.on("message", ({ advance }: { advance: number }) => {
   now += advance;
   if (now >= until) wake?.();
@@ -21,12 +23,14 @@ try {
   await runRouter({
     ...options,
     agent: claudeAgent(agent),
+    localProgram: agent,
     workerPollMs: 50,
     signal: stopOnSignals(),
     clock: {
       now: () => now,
-      sleep: (ms, signal) =>
+      sleep: (ms, signal, running = false) =>
         new Promise<void>((resolve) => {
+          busy = running;
           until = now + ms;
           const abort = () => wake?.();
           wake = () => {

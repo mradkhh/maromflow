@@ -30,7 +30,6 @@ function again(job: JobState, stage: StageName): void {
   job.stage = stage;
   job.attempt = job.runs?.[stage] ?? 0;
   job.failures = 0;
-  job.limitHits = 0;
   delete job.notBefore;
 }
 

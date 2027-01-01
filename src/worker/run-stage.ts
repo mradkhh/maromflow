@@ -36,6 +36,7 @@ import { rewriteMessages } from "./rewrite.ts";
 import { hostMatches, sandboxSettings } from "./sandbox.ts";
 import { runScript } from "./script.ts";
 import { MAX_TICKETS } from "./split.ts";
+import { MAX_STATUS_BYTES, STATUS_FILE } from "./usage.ts";
 import { readStageResult, readWorkerFile, type StageResult } from "./worker-file.ts";
 
 export interface StageOptions {
@@ -87,6 +88,10 @@ export interface StageOptions {
   pollMs?: number;
   /** Ends the Worker and fails the Stage. */
   signal?: AbortSignal;
+  /** Called once, as the Worker is about to start, with the folder of the Stage. */
+  onStart?: (stageDir: string) => void;
+  /** Called with what the Worker's status line was last given, each time that changes. */
+  onStatus?: (text: string) => void;
   /** For the files kept of a Stage that did not end well. Default: 512 MiB in 5 minutes. */
   archiveLimit?: ArchiveLimit;
 }
@@ -208,12 +213,18 @@ export async function runStage(options: StageOptions): Promise<StageOutcome> {
       throw new Error(`a file of the brief cannot be named "${name}"`);
     }
   }
-  const [apiName = "", apiPort = "443"] = agent.api.host.split(":");
   const allowedHosts = options.allowedHosts ?? [];
-  if (allowedHosts.some((pattern) => hostMatches(pattern, apiName, Number(apiPort)))) {
-    throw new Error(`${agent.api.host} is the agent's API and cannot be an allowed host`);
+  for (const host of [agent.api.host, ...(agent.deniedHosts ?? [])]) {
+    const [name = "", port = "443"] = host.split(":");
+    if (allowedHosts.some((pattern) => hostMatches(pattern, name, Number(port)))) {
+      throw new Error(`${host} is a model's API and cannot be an allowed host`);
+    }
   }
-  const tokenFile = checkTokenFile(options.tokenFile);
+  // Of an agent without a login the token file is not read, only hidden.
+  const tokenFile =
+    agent.credentialEnv === undefined
+      ? resolve(options.tokenFile)
+      : checkTokenFile(options.tokenFile);
   const repo = await openRepo(options.worktree, options.branch, options.baseBranch);
 
   const { jobDir, stageDir } = makeStageDir(options.jobDir, repo);
@@ -298,6 +309,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   const resultFile = join(out, "result.json");
   const eventsFile = join(out, "events");
   writeFileSync(eventsFile, "");
+  const statusFile = join(out, STATUS_FILE);
   writeFileSync(join(brief, "contract.md"), CONTRACT(resultFile, options));
   for (const file of options.brief) {
     writeFileSync(join(brief, file.name), file.content, { flag: "wx" });
@@ -314,6 +326,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
     configDir,
     controlDir,
     eventsFile,
+    statusFile,
     model: options.model,
     effort: options.effort,
     message:
@@ -333,6 +346,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
       writable: [clone, configDir, home, tmp, out],
       readOnly: [brief, controlDir],
       hosts: [agent.api.host, ...(options.allowedHosts ?? [])],
+      ...(agent.deniedHosts && { denied: agent.deniedHosts }),
     });
     settings.filesystem.denyWrite.push(
       ...PROTECTED_GIT_PATHS.map((name) => join(clone, ".git", name)),
@@ -342,7 +356,10 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
       settings,
       srtTmp,
       cwd: clone,
-      login: { tokenFile, credentialEnv: agent.credentialEnv, api: agent.api },
+      api: agent.api,
+      ...(agent.credentialEnv !== undefined && {
+        login: { tokenFile, credentialEnv: agent.credentialEnv },
+      }),
       allowedHosts: options.allowedHosts ?? [],
       env: { HOME: home, TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp, ...started.env },
       argv: started.argv,
@@ -352,12 +369,14 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
     };
     const launchFile = join(stageDir, "launch.json");
     writeFileSync(launchFile, JSON.stringify(launch, null, 2));
+    options.onStart?.(stageDir);
     end = await watchWorker(options, {
       stageDir,
       launchFile,
       deadline: launch.deadline,
       eventsFile,
       resultFile,
+      statusFile,
       title: `maromflow ${basename(jobDir)} ${basename(stageDir)}`,
       tabWorktree: options.tabWorktree ?? `path:${repo.worktree}`,
     });
@@ -462,6 +481,7 @@ interface Watch {
   deadline: number;
   eventsFile: string;
   resultFile: string;
+  statusFile: string;
   title: string;
   tabWorktree: string;
 }
@@ -483,11 +503,23 @@ async function watchWorker(options: StageOptions, watch: Watch): Promise<End> {
 
   let turnsSeen = 0;
   let reminded = false;
+  let status: string | null = null;
+  const readStatus = () => {
+    let found: string | null = null;
+    // A status line that cannot be read is no failure of the Stage.
+    try {
+      found = readWorkerFile(watch.statusFile, MAX_STATUS_BYTES);
+    } catch {}
+    if (found === null || found === status) return;
+    status = found;
+    options.onStatus?.(found);
+  };
   try {
     for (;;) {
       if (options.signal?.aborted) return interrupted();
       // Asked first, so that events written just before the end are not missed.
       const closed = await orca.isClosed(handle);
+      readStatus();
       let events: string[];
       try {
         events = (readWorkerFile(watch.eventsFile, 64 * 1024) ?? "").split("\n");
@@ -522,6 +554,7 @@ async function watchWorker(options: StageOptions, watch: Watch): Promise<End> {
       await sleep(options.pollMs ?? 1000);
     }
   } finally {
+    readStatus();
     // A terminal that cannot be closed is no reason to lose the Stage: its processes are killed.
     await orca.close(handle).catch(() => {});
   }
