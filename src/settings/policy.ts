@@ -184,7 +184,7 @@ export function readPolicy(configDir: string): Policy {
     if (!/^http:\/\/(127\.0\.0\.1|localhost):[1-9]\d{0,4}\/?$/.test(url)) {
       f.fail("claudeLocal.url", 'must be "http://127.0.0.1:<port>" or "http://localhost:<port>"');
     }
-    if (Number(new URL(url).port || 80) > 65535) f.fail("claudeLocal.url", "has no such port");
+    if (Number(url.match(/:(\d+)\/?$/)?.[1]) > 65535) f.fail("claudeLocal.url", "has no such port");
     claudeLocal = {
       url: url.replace(/\/$/, ""),
       ...(given.contextTokens !== undefined && {
