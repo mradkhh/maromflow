@@ -13,12 +13,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # `pnpm check`, with the tests split in two so that it does not take long.
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
         node: [24, 26]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,10 +46,22 @@ jobs:
           # A file under /var that this user can read and not everybody.
           sudo install -d /var/lib/maromflow-test
           echo secret | sudo install -m 640 -g "$(id -gn)" /dev/stdin /var/lib/maromflow-test/private
-      - run: pnpm check
+      - run: pnpm lint && pnpm typecheck && pnpm test --shard=${{ matrix.shard }}/2 && pnpm build
         env:
           # The tests start Node many times: what it has compiled once is kept for the next start.
           NODE_COMPILE_CACHE: /tmp/node-compile-cache
           MAROMFLOW_REQUIRE_SANDBOX: "1"
           MAROMFLOW_TEST_OUTSIDE: /opt/maromflow-test
           MAROMFLOW_TEST_PRIVATE: /var/lib/maromflow-test/private
+
+  # The result per version of Node, under one name. Red when any part of the tests failed.
+  check:
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    strategy:
+      matrix:
+        node: [24, 26]
+    steps:
+      - run: test "${{ needs.test.result }}" = success
