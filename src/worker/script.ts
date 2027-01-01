@@ -109,7 +109,7 @@ async function endLeftovers(stages: string): Promise<void> {
 
 export async function runScript(script: Script): Promise<ScriptEnd> {
   const { dir, clone, home, repo, signal } = script;
-  // Only one script runs at a time.
+  // A Job runs one Stage at a time, so nothing else of this Job's runs now.
   await endLeftovers(join(script.jobDir, "stages"));
   if (signal?.aborted) return { ended: "interrupted" };
 

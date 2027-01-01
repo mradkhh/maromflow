@@ -1,10 +1,11 @@
 // Several Stages at once: slots, Pace stops, limit hits and claude-local, and what the Ledger says
 // of them. Workers of the fake agent wait for files, so that a test decides what runs when.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import type { Entry } from "../../src/router/ledger.ts";
+import { processesWith } from "../worker/fixture.ts";
 import { gated, ticks } from "./watching.ts";
 import { CLEAN, CONFIG, removeWorlds, until, type World, world } from "./world.ts";
 
@@ -87,7 +88,7 @@ const report = (w: World, issue: number, text: string) =>
   w.reports(issue).some((body) => body.includes(text));
 
 describe.concurrent("Stages side by side", { timeout: 120_000 }, () => {
-  test("run two at once, and a free slot goes to the Job under way before a new one", async () => {
+  test("run two at once, and no more than that", async () => {
     const w = await world();
     scripts(w, 'status 10 3600; wait_for "go-$n"');
     w.ticket(1);
@@ -109,6 +110,136 @@ describe.concurrent("Stages side by side", { timeout: 120_000 }, () => {
     release(w, "go-3");
     await router.idle();
     await ticks(router, () => w.github.pulls.length === 3);
+  });
+
+  test("give a free slot to the Job under way before a new one", async () => {
+    const w = await world({ policy: { limits: { stages: 1 } } });
+    scripts(w, "status 10 3600");
+    w.ticket(1);
+    w.ticket(2);
+    const router = w.start();
+    await router.idle();
+    await ticks(router, () => w.github.pulls.length === 2);
+    // Job 2's first Stage came only after Job 1's last.
+    const writes = w.github.writes;
+    expect(writes.indexOf("comment #2")).toBeGreaterThan(writes.indexOf("pull #100"));
+  });
+
+  test("give it among the Jobs under way to the one labelled first", async () => {
+    const w = await world({ policy: { limits: { stages: 1 } } });
+    scripts(
+      w,
+      `status 10 3600
+if [ ! -f "$BRIEF/owner.md" ]; then echo '{"status":"blocked","summary":"Which?"}' > "$RESULT"; exit 0; fi`,
+    );
+    // Labelled in the other order than numbered.
+    w.ticket(2);
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    await w.gate(2);
+    await router.stop();
+    // Both are under way and answered before the next Router looks.
+    for (const gate of w.gates()) {
+      gate.type("retry blue");
+      await until(() => !gate.alive());
+    }
+    const next = w.start();
+    await next.idle();
+    await ticks(next, () => w.github.pulls.length === 2);
+    expect(w.github.pulls.map((pull) => pull.head)).toEqual([
+      "maromflow/2-ticket-2",
+      "maromflow/1-ticket-1",
+    ]);
+  });
+
+  test("do not give the slot of a Stage that ends during a poll to a new Job", async () => {
+    const w = await world({ policy: { limits: { stages: 1, ciWaitMinutes: 0 } } });
+    scripts(w, 'status 10 3600; [ "$n" = 1 ] || wait_for "go-$n"', '[ "$n" != 2 ] || wait_for r2');
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    // Job 1 is watched now: a full poll reads its pull request after it has read the Jobs.
+    w.ticket(2);
+    await polls(router, () => ran(w).includes("build 2"));
+    w.ticket(3);
+    let answer = () => {};
+    let reached = false;
+    w.github.settings.hold = (request) => {
+      if (reached || request !== `GET /api/repos/${w.github.repository}/pulls/100`) return;
+      reached = true;
+      return new Promise<void>((done) => {
+        answer = done;
+      });
+    };
+    router.advance(120_000);
+    await until(() => reached);
+    // Job 2's Build ends while the poll waits for GitHub: its slot is Job 2's, not Job 3's.
+    release(w, "go-2");
+    await until(() => report(w, 2, "Build: done"));
+    answer();
+    await until(() => ran(w).includes("review 2"));
+    await router.poll();
+    await router.poll();
+    // Job 2 verified, and its Review has the one slot.
+    expect(report(w, 3, "Prepare: done")).toBe(false);
+    release(w, "r2");
+    release(w, "go-3");
+    await router.idle();
+  });
+
+  test("look at pull requests when the poll is due, however often Stages end", async () => {
+    const w = await world({ policy: { limits: { ciWaitMinutes: 0 } } });
+    scripts(w, 'status 10 3600; [ "$n" = 1 ] || wait_for "go-$n"');
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    w.ticket(2);
+    w.ticket(3);
+    await polls(router, () => ran(w).length === 4);
+    // Asleep, so that the next poll is the one that an ended Stage asks for.
+    await router.poll();
+
+    const list = `GET /api/repos/${w.github.repository}/issues?`;
+    let answer = () => {};
+    let reached = false;
+    w.github.settings.hold = (request) => {
+      if (reached || !request.startsWith(list)) return;
+      reached = true;
+      return new Promise<void>((done) => {
+        answer = done;
+      });
+    };
+    // A Stage ends, and the poll that this asks for is held while the next one becomes due.
+    release(w, "go-2");
+    await until(() => reached);
+    router.advance(200_000);
+    release(w, "go-3");
+    await until(() => report(w, 2, "Build: done") && report(w, 3, "Build: done"));
+    const from = w.github.requests.length;
+    answer();
+    const since = () => w.github.requests.slice(from).map((request) => request.path);
+    const pull = () => since().findIndex((path) => path.endsWith("/pulls/100"));
+    await until(() => pull() >= 0);
+    // The very next poll is the full one.
+    const lists = since()
+      .slice(0, pull())
+      .filter((path) => path.includes("/issues?state=open"));
+    expect(lists).toHaveLength(1);
+    await router.idle();
+  });
+
+  test("go on when the Ledger cannot be written, and say so once", async () => {
+    const w = await world();
+    scripts(w, "transcript; status 10 3600");
+    mkdirSync(join(w.configDir, "ledger.jsonl"));
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    expect(w.github.pulls).toHaveLength(1);
+    expect(ran(w)).toEqual(["build 1", "review 1"]);
+    expect(router.log().split("the Ledger cannot be written")).toHaveLength(2);
+    expect(w.gates()).toEqual([]);
   });
 
   test("start one subscription Worker alone until a status line tells of the limits", async () => {
@@ -222,7 +353,8 @@ fi
     const verify = `d='${w.scripts}'; mkdir "$d/lock" || touch "$d/overlap"; echo x >> "$d/verifying"
       while [ ! -f "$d/verified" ]; do sleep 0.05; done; rmdir "$d/lock"`;
     w.onGitHub("main", { ".maromflow.json": JSON.stringify({ ...CONFIG, verify }) });
-    scripts(w, "status 10 3600");
+    // Both Jobs are in their Builds before either verifies.
+    scripts(w, 'status 10 3600; wait_for "go-$n"');
     w.ticket(1);
     w.ticket(2);
     const router = w.start();
@@ -230,12 +362,19 @@ fi
       const file = join(w.scripts, "verifying");
       return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").length : 0;
     };
-    await polls(router, () => verifying() === 1 && ran(w).includes("build 2"));
-    for (let poll = 0; poll < 4; poll++) await router.poll();
+    await polls(router, () => ran(w).length === 2);
+    release(w, "go-1");
+    await polls(router, () => verifying() === 1);
+    // A third Job gets the slot that Job 2 leaves, as Job 2's Verify may not have it.
+    w.ticket(3);
+    release(w, "go-2");
+    await polls(router, () => report(w, 3, "Prepare: done"));
+    expect(report(w, 2, "Build: done")).toBe(true);
     expect(verifying()).toBe(1);
     release(w, "verified");
+    release(w, "go-3");
     await router.idle();
-    await ticks(router, () => w.github.pulls.length === 2);
+    await ticks(router, () => w.github.pulls.length === 3);
     expect(existsSync(join(w.scripts, "overlap"))).toBe(false);
   });
 
@@ -325,6 +464,70 @@ describe.concurrent("a Pace stop", { timeout: 120_000 }, () => {
   });
 });
 
+describe.concurrent("a usage limit that no window explains", { timeout: 120_000 }, () => {
+  const limits = { limitRetries: 2, limitWaitMinutes: 30 };
+  const HALF_HOUR = 30 * 60_000;
+
+  test("opens a Gate after so many hits in a row, which an answer counts anew", async () => {
+    const w = await world({ policy: { limits: { ...limits, attempts: 1 } } });
+    scripts(w, "exit 42");
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    expect(w.gates()).toEqual([]);
+    await router.tick(HALF_HOUR);
+    const gate = await w.gate();
+    expect(gate.shown().replaceAll("\n| ", " ")).toContain("hit a usage limit 2 times in a row");
+    expect(ran(w)).toHaveLength(2);
+    // No failure: neither the count of them nor the Ledger says so.
+    expect(attempts(w, 1).slice(1)).toEqual(["build 1 limit", "build 2 limit"]);
+
+    await w.answer("retry");
+    await router.tick(2000);
+    await router.tick(HALF_HOUR);
+    // One more hit, and no Gate yet.
+    expect(ran(w)).toHaveLength(3);
+    expect(w.gates()).toHaveLength(1);
+    await router.tick(HALF_HOUR);
+    await w.gate(2);
+  });
+
+  test("is counted in a row only: a finished Stage starts the count anew", async () => {
+    const w = await world({ policy: { limits } });
+    const once = '[ -f "$FAKE_SCRIPTS/$kind" ] || { touch "$FAKE_SCRIPTS/$kind"; exit 42; }';
+    scripts(w, once, once);
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    await ticks(router, () => ran(w).length >= 3);
+    await router.tick(HALF_HOUR);
+    await ticks(router, () => w.github.pulls.length === 1);
+    expect(ran(w)).toEqual(["build 1", "build 1", "review 1", "review 1"]);
+    expect(w.gates()).toEqual([]);
+  });
+
+  test("is not one with a window that is nearly full", async () => {
+    const w = await world({ policy: { limits: { limitRetries: 1 } } });
+    // The week's window reads full, and resets in one day, then in three.
+    const week = (days: number) =>
+      `echo "{\\"rate_limits\\":{\\"seven_day\\":{\\"used_percentage\\":95,\\"resets_at\\":$(($(date +%s)+${days * 86_400}))}}}" | sh -c "$STATUSLINE"`;
+    scripts(
+      w,
+      `hits=$(grep -c . "$FAKE_SCRIPTS/ran")
+if [ "$hits" = 1 ]; then ${week(1)}; exit 42; fi
+if [ "$hits" = 2 ]; then ${week(3)}; exit 42; fi`,
+    );
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    await router.tick(25 * 60 * 60_000);
+    await ticks(router, () => ran(w).length === 2);
+    await router.tick(3 * 24 * 60 * 60_000);
+    await ticks(router, () => w.github.pulls.length === 1);
+    expect(w.gates()).toEqual([]);
+  });
+});
+
 describe.concurrent("the Ledger", { timeout: 120_000 }, () => {
   test("has one entry per attempt, and the Exit notice its total", async () => {
     const w = await world({ policy: { limits: { ciWaitMinutes: 0 } } });
@@ -390,8 +593,14 @@ describe.concurrent("the Ledger", { timeout: 120_000 }, () => {
     const router = w.start();
     await polls(router, () => ran(w).length === 1);
     await router.stop("SIGKILL");
-    release(w, "go-1");
+    const old = w.terminals()[0]?.launch.stageDir as string;
+    // The Worker lives on without its Router.
+    expect(processesWith(old)).not.toEqual([]);
     const next = w.start();
+    await polls(next, () => ran(w).length === 2);
+    // The next Router has ended it, so that the two never run side by side.
+    expect(processesWith(old)).toEqual([]);
+    release(w, "go-1");
     await ticks(next, () => w.github.pulls.length === 1);
     expect(attempts(w, 1).slice(0, 3)).toEqual([
       "prepare 1 done",
@@ -406,6 +615,23 @@ describe.concurrent("the Ledger", { timeout: 120_000 }, () => {
     expect(ledger(w).filter((entry) => entry.stage === "build")).toHaveLength(2);
   });
 });
+
+test("the Ledger gets no second entry for an attempt that has one", async () => {
+  const w = await world();
+  scripts(w, 'status 10 3600; wait_for "go-$n"');
+  w.ticket(1);
+  const router = w.start();
+  await polls(router, () => ran(w).length === 1);
+  await router.stop("SIGKILL");
+  // As after a Router that stopped between the entry and the save of the Job.
+  const file = join(w.configDir, "jobs", "1", "state.json");
+  const { running } = JSON.parse(readFileSync(file, "utf8"));
+  const written = { id: running.id, job: 1, stage: "build", attempt: 1, outcome: "done" };
+  appendFileSync(join(w.configDir, "ledger.jsonl"), `${JSON.stringify(written)}\n`);
+  release(w, "go-1");
+  await ticks(w.start(), () => w.github.pulls.length === 1);
+  expect(ledger(w).filter((entry) => entry.id === running.id)).toHaveLength(1);
+}, 120_000);
 
 describe.concurrent("claude-local", { timeout: 120_000 }, () => {
   const stages = {
@@ -493,6 +719,20 @@ describe.concurrent("claude-local", { timeout: 120_000 }, () => {
     model.up = true;
     await router.tick();
     await ticks(router, () => w.github.pulls.length === 1);
+  });
+
+  test("that writes of a limit itself has failed, and pauses nothing", async () => {
+    const { url } = await modelServer();
+    const claudeLocal = { url };
+    const w = await world({ policy: { stages, claudeLocal, limits: { attempts: 1 } } });
+    scripts(w, 'echo limit >> "$OUT/events"; exit 0');
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    await ticks(router, gated(w));
+    expect(attempts(w, 1)).toEqual(["prepare 1 done", "build 1 failed"]);
+    expect(router.log()).not.toContain("Pace stop");
+    expect(pace(w)).not.toHaveProperty("limitUntil");
   });
 
   test("that says it is rate limited has failed, like any error", async () => {

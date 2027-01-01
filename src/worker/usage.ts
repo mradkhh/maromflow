@@ -2,7 +2,7 @@
  * What a Worker used, from the transcripts in its config folder. The Worker wrote them, so only
  * regular files of a bounded size are read, and of them only finite counts.
  */
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, opendirSync } from "node:fs";
 import { join } from "node:path";
 import { readWorkerFile } from "./worker-file.ts";
 
@@ -95,22 +95,28 @@ export function readUsage(configDir: string): Usage {
   }
 
   function walk(folder: string, depth: number) {
-    // `withFileTypes` follows no link: a link is neither a file nor a folder here.
-    for (const entry of readdirSync(folder, { withFileTypes: true })) {
-      if (++seen > MAX_ENTRIES) {
-        partial = true;
-        return;
-      }
-      const path = join(folder, entry.name);
-      try {
-        if (entry.isDirectory() && depth < MAX_DEPTH) walk(path, depth + 1);
-        else if (entry.name.endsWith(".jsonl")) {
-          if (entry.isFile()) readFile(path);
-          else partial = true;
+    // Entry by entry, so that the bound holds before a huge folder is listed.
+    const open = opendirSync(folder);
+    try {
+      // An entry follows no link: a link is neither a file nor a folder here.
+      for (let entry = open.readSync(); entry; entry = open.readSync()) {
+        if (++seen > MAX_ENTRIES) {
+          partial = true;
+          return;
         }
-      } catch {
-        partial = true;
+        const path = join(folder, entry.name);
+        try {
+          if (entry.isDirectory() && depth < MAX_DEPTH) walk(path, depth + 1);
+          else if (entry.name.endsWith(".jsonl")) {
+            if (entry.isFile()) readFile(path);
+            else partial = true;
+          }
+        } catch {
+          partial = true;
+        }
       }
+    } finally {
+      open.closeSync();
     }
   }
 

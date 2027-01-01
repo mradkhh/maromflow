@@ -220,6 +220,11 @@ export async function world(options: WorldOptions = {}) {
         return asked;
       },
       exited,
+      /** Moves the clock and waits for nothing: for a Router that is busy. */
+      advance(ms: number): void {
+        ahead += ms;
+        child.send({ advance: ms });
+      },
       log: () => log,
       /** Moves the clock, by default to the end of the sleep, and waits for the next one. */
       async tick(ms = asked): Promise<number> {

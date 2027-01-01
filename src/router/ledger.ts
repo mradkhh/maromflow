@@ -40,8 +40,9 @@ export function readLedger(configDir: string): { entries: Entry[]; damaged: bool
   try {
     text = readFileSync(join(configDir, LEDGER_FILE), "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { entries: [], damaged: false };
-    throw error;
+    // A Gate or an Exit notice is shown all the same, with a total that says it is incomplete.
+    const damaged = (error as NodeJS.ErrnoException).code !== "ENOENT";
+    return { entries: [], damaged };
   }
   const entries: Entry[] = [];
   let damaged = false;

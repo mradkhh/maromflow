@@ -6,6 +6,8 @@
  * While a Stage runs, its Job's state belongs to that Stage: a poll does not load it.
  */
 
+import { existsSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import { readAnswer } from "../gate/answer.ts";
 import { removeDrafts } from "../gate/drafts.ts";
 import { createGitHubClient, readPrivateKey } from "../outbox/github.ts";
@@ -14,6 +16,7 @@ import { type AgentName, readPolicy } from "../settings/policy.ts";
 import type { RepoConfig } from "../settings/repo-config.ts";
 import { type Agent, claudeAgent, claudeLocalAgent } from "../worker/agent.ts";
 import { orcaRunning } from "../worker/orca.ts";
+import { killStagesIn } from "../worker/process-tree.ts";
 import { hostMatches } from "../worker/sandbox.ts";
 import { applyAnswer } from "./answered.ts";
 import { baseBranches } from "./base.ts";
@@ -29,7 +32,15 @@ import { closeNotice } from "./notice.ts";
 import { createPace } from "./pace.ts";
 import { serial } from "./serial.ts";
 import { branchName, choose, isWorkerStage, publicText, type StageContext } from "./stages.ts";
-import { type Gate, type JobState, jobNumbers, readJob, type StageName, saveJob } from "./state.ts";
+import {
+  type Gate,
+  type JobState,
+  jobDir,
+  jobNumbers,
+  readJob,
+  type StageName,
+  saveJob,
+} from "./state.ts";
 import { sendUnsent } from "./unsent.ts";
 import { isIdle, look } from "./watch.ts";
 
@@ -381,10 +392,15 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     onStatus: () => {},
   });
 
+  /** Said once, not for every attempt. */
+  const ledgerFailed = (error: unknown) =>
+    note("ledger", `the Ledger cannot be written: ${explain(error)}`);
+
   const turn = (more: Partial<Turn>): Turn => ({
     run: false,
     held,
     limitHit: () => pace.limitHit(),
+    ledgerFailed,
     serverDown: async () => false,
     ...more,
   });
@@ -480,6 +496,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     if (running.size >= policy.limits.stages) return;
     for (const issue of await byLabel(config, ready, (issue) => issue)) {
       if (signal.aborted || running.size >= policy.limits.stages) return;
+      // A Stage that ended since the survey: its Job is due first, which the next poll sees.
+      if (wake.signal.aborted) return;
       const job: JobState = {
         issue: issue.number,
         branch: branchName(issue),
@@ -506,9 +524,10 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       job.gate ? [{ issue: job.issue, gate: job.gate }] : [],
     );
     while (!signal.aborted) {
-      if (wake.signal.aborted) return "stage";
       const left = next - clock.now();
+      // Before the Stages, so that ones that end often cannot put the poll off.
       if (left <= 0) break;
+      if (wake.signal.aborted) return "stage";
       const ms = gates.length > 0 ? Math.min(ANSWER_CHECK_MS, left) : left;
       await clock.sleep(ms, AbortSignal.any([signal, wake.signal]), running.size > 0);
       const found = gates.find(
@@ -522,13 +541,24 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     return "poll";
   }
 
-  /** Attempts that a Router that stopped dead left without their Ledger entry. */
-  function recordLost(): void {
+  /**
+   * Ends what a Router that stopped dead left running of a Stage, so that it does not run beside
+   * the next one, and writes the Ledger entry it did not get to write.
+   */
+  async function recordLost(): Promise<void> {
     for (const job of readable(localJobs())) {
       const { running: lost } = job;
       if (!lost) continue;
+      const stages = join(jobDir(configDir, job.issue), "stages");
+      if (existsSync(stages) && !(await killStagesIn(realpathSync(stages)))) {
+        log(`#${job.issue}: processes of an earlier Stage did not end`);
+      }
       if (!readLedger(configDir).entries.some((entry) => entry.id === lost.id)) {
-        record(configDir, job.issue, lost, "killed", undefined, clock.now());
+        try {
+          record(configDir, job.issue, lost, "killed", undefined, clock.now());
+        } catch (error) {
+          ledgerFailed(error);
+        }
       }
       delete job.running;
       saveJob(configDir, job);
@@ -545,7 +575,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       now: () => clock.now(),
       log,
     });
-    recordLost();
+    await recordLost();
     log(`watching ${policy.repository} every ${policy.pollMs / 1000} s`);
     let next = 0;
     let full = true;

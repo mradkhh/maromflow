@@ -213,6 +213,8 @@ export interface JobState {
   failed?: { step: "install" | "verify"; command: string; how: string; output: string };
   /** The commit that passed Verify. */
   verified?: string;
+  /** Limit hits in a row with no window nearly full, which alone may open a Gate. */
+  limitHits?: number;
   /** Saved before a Stage starts, until its Ledger entry is written. */
   running?: RunningAttempt;
   /** Outages that this Job's work met, since it last got through. */

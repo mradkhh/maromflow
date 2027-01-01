@@ -29,7 +29,10 @@ export interface Turn {
   run: boolean;
   /** GitHub has asked to be left alone: nothing is sent now. */
   held: () => boolean;
-  limitHit: () => void;
+  /** Pauses the subscription. True when a limit window reads nearly full. */
+  limitHit: () => boolean;
+  /** The Ledger cannot be written; the Job goes on without its entry. */
+  ledgerFailed: (error: unknown) => void;
   /** Whether the Stage's model is on a server of this machine that does not answer. */
   serverDown: () => Promise<boolean>;
 }
@@ -90,7 +93,12 @@ export async function advanceJob(
     const { running } = job;
     if (!running) return;
     const now = clock.now();
-    record(configDir, job.issue, running, outcome, now - running.startedAt, now);
+    // What the Stage did is worth more than its entry: it must not run again for want of one.
+    try {
+      record(configDir, job.issue, running, outcome, now - running.startedAt, now);
+    } catch (error) {
+      turn.ledgerFailed(error);
+    }
     delete job.running;
     save();
   };
@@ -276,6 +284,7 @@ export async function advanceJob(
       }
     }
     finish(outcomeOf(ended));
+    if (ended.kind !== "limit" && ended.kind !== "interrupted") delete job.limitHits;
 
     if (ended.kind !== "interrupted") {
       const outcome =
@@ -363,7 +372,15 @@ export async function advanceJob(
       }
       case "limit":
         // No failure: the Stage starts again once the Pace stop that this makes is over.
-        turn.limitHit();
+        if (!turn.limitHit()) job.limitHits = (job.limitHits ?? 0) + 1;
+        // Only hits that no window explains may go on for ever, so only they end at a Gate.
+        if ((job.limitHits ?? 0) >= policy.limitRetries) {
+          const why =
+            `The Worker hit a usage limit ${job.limitHits} times in a row, while no limit window ` +
+            "read as nearly full. Check your subscription, then answer `retry`.";
+          await stop({ why, noNote: true });
+          break;
+        }
         log(`#${job.issue}: the Worker hit a usage limit; the Stage starts again later`);
         save();
         return "wait";

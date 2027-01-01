@@ -245,10 +245,10 @@ export async function runStage(options: StageOptions): Promise<StageOutcome> {
 
 /**
  * Deletes the clone. Only commits are taken from one; after a Stage that did not end well, its
- * other files are kept in an archive first.
+ * other files are kept in an archive first. Not after a usage limit: the Stage just runs again.
  */
 async function clearClone(outcome: StageOutcome, clone: string, limit: ArchiveLimit) {
-  if (outcome.status !== "done" && existsSync(clone)) {
+  if (outcome.status === "failed" && existsSync(clone)) {
     const archive = join(outcome.stageDir, "clone.tar");
     try {
       await archiveClone(clone, archive, limit);
@@ -377,6 +377,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
       eventsFile,
       resultFile,
       statusFile,
+      limits: agent.limits,
       title: `maromflow ${basename(jobDir)} ${basename(stageDir)}`,
       tabWorktree: options.tabWorktree ?? `path:${repo.worktree}`,
     });
@@ -482,6 +483,8 @@ interface Watch {
   eventsFile: string;
   resultFile: string;
   statusFile: string;
+  /** Whether a `limit` event is a limit hit; else it is a turn that ended in an error. */
+  limits: boolean;
   title: string;
   tabWorktree: string;
 }
@@ -526,8 +529,9 @@ async function watchWorker(options: StageOptions, watch: Watch): Promise<End> {
       } catch (error) {
         return failed("no-result", `the events file: ${message(error)}`);
       }
-      if (events.includes("limit")) return { status: "limit-hit" };
-      const turns = events.filter((line) => line === "turn-end" || line === "turn-error").length;
+      if (watch.limits && events.includes("limit")) return { status: "limit-hit" };
+      const ends = ["turn-end", "turn-error", ...(watch.limits ? [] : ["limit"])];
+      const turns = events.filter((line) => ends.includes(line)).length;
       if (turns > turnsSeen) {
         turnsSeen = turns;
         const read = readStageResult(watch.resultFile, resultKind(options));

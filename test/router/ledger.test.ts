@@ -154,6 +154,13 @@ describe("the transcripts of a Worker", () => {
     });
   });
 
+  test("are looked for among a bounded number of entries", () => {
+    const many = Object.fromEntries(
+      Array.from({ length: 5001 }, (_, index) => [`p/${index}.txt`, ""]),
+    );
+    expect(readUsage(join(stage(many), "config")).partial).toBe(true);
+  });
+
   test("are regular files reached through no link", () => {
     const outside = folder();
     writeFileSync(join(outside, "s.jsonl"), line("theirs", used(999, 999)));

@@ -47,6 +47,11 @@ export interface Agent {
     /** Plain HTTP: a server on this machine. */
     plain?: true;
   };
+  /**
+   * The agent runs on a subscription with limit windows. Without them nothing a Worker says is
+   * taken as a limit hit: it would pause every subscription Stage.
+   */
+  limits: boolean;
   /** Hosts that no Worker of this agent may reach, whatever else is allowed. */
   deniedHosts?: string[];
   prepare(stage: AgentStage): AgentLaunch;
@@ -145,6 +150,7 @@ function claudeCode(
 export function claudeAgent(options: Program = {}): Agent {
   return {
     name: "claude",
+    limits: true,
     credentialEnv: "CLAUDE_CODE_OAUTH_TOKEN",
     api: { host: CLAUDE_API, requests: MESSAGES },
     prepare: (stage) => claudeCode(options, stage, { env: {}, limits: true }),
@@ -158,6 +164,7 @@ export function claudeLocalAgent(
   const { url, contextTokens } = options;
   return {
     name: "claude-local",
+    limits: false,
     api: { host: new URL(url).host, requests: MESSAGES, plain: true },
     deniedHosts: [CLAUDE_API],
     prepare(stage) {

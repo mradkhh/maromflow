@@ -1,6 +1,16 @@
 // The Pace rules as a function of a reading and the time, and what is taken from a status line.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { limitEnd, paceStop, parseStatus, statusCost, WINDOW_MS } from "../../src/router/pace.ts";
+import {
+  createPace,
+  limitEnd,
+  paceStop,
+  parseStatus,
+  statusCost,
+  WINDOW_MS,
+} from "../../src/router/pace.ts";
 
 const HOUR = 60 * 60_000;
 const DAY = 24 * HOUR;
@@ -121,10 +131,35 @@ describe("a status line", () => {
   });
 });
 
+test("a Worker that is behind lifts no Pace stop", () => {
+  const dir = mkdtempSync(join(tmpdir(), "maromflow-pace-"));
+  const log = () => {};
+  const options = { configDir: dir, limits: LIMITS, limitWaitMs: 1000, now: () => NOW, log };
+  const pace = createPace(options);
+  const read = (used: number, left: number) =>
+    pace.read(
+      JSON.stringify({
+        rate_limits: { five_hour: { used_percentage: used, resets_at: (NOW + left) / 1000 } },
+      }),
+    );
+  read(85, HOUR);
+  // The same window, with a reset that is a few seconds off.
+  read(40, HOUR + 5000);
+  expect(pace.stop()?.reason).toContain("85 %");
+  // An earlier window is an old one.
+  read(10, HOUR / 2);
+  expect(pace.stop()?.reason).toContain("85 %");
+  // A later window is a new one, whatever it reads.
+  read(5, 4 * HOUR);
+  expect(pace.stop()).toBeUndefined();
+  rmSync(dir, { recursive: true });
+});
+
 test("a limit hit waits for the reset of the window that is nearly full, else as long as set", () => {
   const wait = 30 * 60_000;
   expect(limitEnd({}, NOW, wait)).toBe(NOW + wait);
   expect(limitEnd({ fiveHour: fiveHour(50) }, NOW, wait)).toBe(NOW + wait);
   expect(limitEnd({ fiveHour: fiveHour(97) }, NOW, wait)).toBe(NOW + HOUR);
-  expect(limitEnd({ fiveHour: fiveHour(97), week: week(99, 5) }, NOW, wait)).toBe(NOW + 2 * DAY);
+  // Both full: the first to reset.
+  expect(limitEnd({ fiveHour: fiveHour(97), week: week(99, 5) }, NOW, wait)).toBe(NOW + HOUR);
 });

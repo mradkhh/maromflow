@@ -57,6 +57,8 @@ export interface Policy {
   /** How many times a Stage may fail before its Job stops. */
   attempts: number;
   limits: Limits;
+  /** At this many limit hits of one Job in a row, with no window nearly full, a Gate opens. */
+  limitRetries: number;
   /** The local server of claude-local. */
   claudeLocal?: { url: string; contextTokens?: number };
   /** How long after a push a commit without any check may still get one. */
@@ -134,6 +136,7 @@ export function readPolicy(configDir: string): Policy {
     "fiveHourStopPercent",
     "weeklyMarginPoints",
     "weeklyStopPercent",
+    "limitRetries",
     "limitWaitMinutes",
     "ciWaitMinutes",
   ]);
@@ -221,6 +224,7 @@ export function readPolicy(configDir: string): Policy {
       weeklyMarginPoints: percent("weeklyMarginPoints", 10, 0),
       weeklyStopPercent: percent("weeklyStopPercent", 90),
     },
+    limitRetries: count("limitRetries", 5),
     ...(claudeLocal && { claudeLocal }),
     ciWaitMs: f.count(limits.ciWaitMinutes, "limits.ciWaitMinutes", 10, 0) * 60_000,
     limitWaitMs: f.count(limits.limitWaitMinutes, "limits.limitWaitMinutes", 30) * 60_000,

@@ -95,12 +95,32 @@ export function paceStop(
 /** From here a window counts as the one that a limit hit was about. */
 const NEARLY_FULL = 90;
 
-/** When a Stage may start again after a Worker hit a limit. */
-export function limitEnd({ fiveHour, week }: Reading, now: number, waitMs: number): number {
-  const full = [fiveHour, week].flatMap((window) =>
+/** The resets of the windows that read nearly full. */
+const fullResets = ({ fiveHour, week }: Reading, now: number) =>
+  [fiveHour, week].flatMap((window) =>
     window && window.resetsAt > now && window.used >= NEARLY_FULL ? [window.resetsAt] : [],
   );
-  return full.length > 0 ? Math.max(...full) : now + waitMs;
+
+/** When a Stage may start again after a Worker hit a limit. */
+export function limitEnd(reading: Reading, now: number, waitMs: number): number {
+  const full = fullResets(reading, now);
+  // The first to reset: if the other is still full, its own rule or the next hit says so.
+  return full.length > 0 ? Math.min(...full) : now + waitMs;
+}
+
+/** Two resets this close are of one window. */
+const SAME_WINDOW_MS = 60_000;
+
+/**
+ * What is kept of one window as a new reading arrives. Use only grows within a window, so of two
+ * readings of one the higher is the newer, and a Worker that is behind cannot lift a Pace stop.
+ */
+function newer(before: Window | undefined, found: Window | undefined): Window | undefined {
+  if (!before || !found) return found ?? before;
+  if (Math.abs(found.resetsAt - before.resetsAt) <= SAME_WINDOW_MS) {
+    return { used: Math.max(before.used, found.used), resetsAt: found.resetsAt };
+  }
+  return found.resetsAt > before.resetsAt ? found : before;
 }
 
 interface Saved extends Reading {
@@ -191,16 +211,23 @@ export function createPace(options: {
       if (!reading.fiveHour && !reading.week) return false;
       const first = saved.fiveHour === undefined && saved.week === undefined;
       const before = JSON.stringify(saved);
-      Object.assign(saved, reading);
+      const fiveHour = newer(saved.fiveHour, reading.fiveHour);
+      const week = newer(saved.week, reading.week);
+      Object.assign(saved, { ...(fiveHour && { fiveHour }), ...(week && { week }) });
       if (JSON.stringify(saved) !== before) save();
       return first;
     },
-    /** A Worker stopped on a limit: no new subscription Stage of any Job until it is over. */
-    limitHit(): void {
+    /**
+     * A Worker stopped on a limit: no new subscription Stage of any Job until it is over. True
+     * when a window reads nearly full, which explains the hit.
+     */
+    limitHit(): boolean {
+      const full = fullResets(saved, now()).length > 0;
       const until = limitEnd(saved, now(), limitWaitMs);
       saved.limitUntil = Math.max(until, saved.limitUntil ?? 0);
       save();
       stop();
+      return full;
     },
   };
 }

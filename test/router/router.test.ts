@@ -124,8 +124,9 @@ describe.concurrent("the Router", { timeout: 60_000 }, () => {
     expect(await fast.start().idle()).toBe(7000);
   });
 
-  test("starts Jobs one at a time, in the order of their labels, over several pages", async () => {
-    const w = await world();
+  test("starts Jobs in the order of their labels, over several pages", async () => {
+    // With one Stage at a time, the order of the pull requests is the order of the starts.
+    const w = await world({ policy: { limits: { stages: 1 } } });
     w.github.settings.pageSize = 1;
     w.github.addIssue({ number: 1, title: "Ticket 1" });
     w.ticket(3);
@@ -257,7 +258,7 @@ ${result("blocked", "Which colour?")}`);
     expect(w.github.pulls).toEqual([]);
   });
 
-  test("waits out a usage limit, however often it comes, and counts no failure", async () => {
+  test("waits out a usage limit, and counts no failure", async () => {
     const limits = { attempts: 1, limitWaitMinutes: 30 };
     const w = await world({ policy: { limits } });
     w.script("exit 42");
