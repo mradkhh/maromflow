@@ -28,6 +28,8 @@ const BLOCKED_AFTER_MS = 2000;
 
 /** How the program says which answer it took. */
 function taken(answer: Exclude<Answer, { answer: "texts" }>): string {
+  if (answer.answer === "split") return "approve";
+  if (answer.answer === "redo") return "redo";
   if (answer.answer === "option") return `option ${answer.option}`;
   if (answer.answer === "free") return "your own words";
   return `${answer.answer}${"note" in answer ? ", with your note" : ""}`;

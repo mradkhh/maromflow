@@ -21,6 +21,8 @@ export interface Policy {
   app: { appId: string; installationId: string; keyFile: string };
   tokenFile: string;
   build: Choice;
+  /** The Worker that proposes the tickets of a spec that has none. */
+  split: Choice;
   /** The Worker that fixes a failed Verify or the findings of a Review. */
   fix: Choice;
   review: Choice;
@@ -64,7 +66,7 @@ export function readPolicy(configDir: string): Policy {
     "limits",
   ]);
   const app = f.object(root.app, "app", ["id", "installationId", "keyFile"]);
-  const stages = f.object(root.stages, "stages", ["build", "fix", "review"]);
+  const stages = f.object(root.stages, "stages", ["split", "build", "fix", "review"]);
   const stage = (value: unknown, path: string, more: string[] = []): Choice => {
     const given = f.object(value, path, ["model", "effort", ...more]);
     return {
@@ -142,6 +144,7 @@ export function readPolicy(configDir: string): Policy {
     },
     tokenFile,
     build,
+    split: stages.split === undefined ? build : stage(stages.split, "stages.split"),
     fix: stages.fix === undefined ? build : stage(stages.fix, "stages.fix"),
     review: stages.review === undefined ? build : stage(stages.review, "stages.review"),
     ...(escalation && { escalation }),

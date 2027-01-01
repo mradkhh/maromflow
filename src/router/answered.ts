@@ -142,6 +142,7 @@ export function applyAnswer(taking: Taking): string | undefined {
     say("stop. The Job is stopped");
     job.status = "stopped";
     delete job.report;
+    delete job.creating;
     delete job.outgoing;
   } else if (answer.answer === "retry" && gate.kind === "repeated-failure") {
     say(answer.note === undefined ? "retry" : "retry, with a note");
@@ -149,6 +150,16 @@ export function applyAnswer(taking: Taking): string | undefined {
   } else if (answer.answer === "texts" && gate.kind === "outbound-text") {
     say("the outbound texts");
     takeTexts(configDir, job, gate);
+  } else if (answer.answer === "split" && gate.kind === "ticket-split") {
+    say("the ticket split: approve");
+    job.creating = { id: gate.id, attempt: gate.attempt, tickets: answer.tickets };
+    again(job, gate.stage);
+    // The report of the Stage that creates them has the number of the attempt that proposed them.
+    job.attempt = gate.attempt;
+  } else if (answer.answer === "redo" && gate.kind === "ticket-split") {
+    say("the ticket split: redo");
+    job.redo = { reason: answer.reason, draft: answer.draft };
+    again(job, gate.stage);
   } else if (
     (answer.answer === "option" || answer.answer === "free") &&
     gate.kind === "business-question"

@@ -35,6 +35,7 @@ import { quote } from "./quote.ts";
 import { rewriteMessages } from "./rewrite.ts";
 import { hostMatches, sandboxSettings } from "./sandbox.ts";
 import { runScript } from "./script.ts";
+import { MAX_TICKETS } from "./split.ts";
 import { readStageResult, readWorkerFile, type StageResult } from "./worker-file.ts";
 
 export interface StageOptions {
@@ -69,10 +70,16 @@ export interface StageOptions {
    */
   install?: { command: string; cache: string; timeLimitMs: number; launcher?: string };
   /**
-   * A Review: the Worker changes nothing. No commit of it reaches the branch, and a Stage whose
-   * Worker made one has failed. With "findings" the result must hold them.
+   * A Review or a split: the Worker changes nothing. No commit of it reaches the branch, and a
+   * Stage whose Worker made one has failed. With "findings" or "split" the result must hold them.
    */
-  review?: "findings" | "texts";
+  review?: "findings" | "texts" | "split";
+  /**
+   * Called just before the branch takes the commits of a Stage that is done: with the result, the
+   * commit the Worker was given and the one the branch will be at. So that the caller can tell,
+   * after it was stopped, whether the commits arrived.
+   */
+  landing?: (result: StageResult, start: string, head: string) => void;
   agent?: Agent;
   orcaBin?: string;
   pollMs?: number;
@@ -136,27 +143,41 @@ const COMMIT_RULE = `- Commit your work on that branch. Only its commits leave t
 const REVIEW_RULE = `- Do not commit and do not change the branch. A Review that commits has failed, and nothing of
   it is taken.`;
 
+const SPLIT_RULE = `- Do not commit and do not change the branch. You propose tickets; a Stage that commits has
+  failed, and nothing of it is taken.`;
+
+const SPLIT_FIELD = `
+- When you are "done", add "split" to it:
+  "split": [{"title": "<one line>", "body": "<what to build>", "blockedBy": [<numbers>]}]
+  From 1 to ${MAX_TICKETS} tickets, in the order to build them. "blockedBy" holds the numbers, from 1, of
+  the tickets of this list that must be built first; leave it empty when none must. No circles. A
+  title takes 200 characters at most, a body 8000.`;
+
+const TEXTS_RULE = `
+- To have a comment written on an issue or pull request of this repository, add "texts" to it:
+  "texts": [{"target": <its number>, "text": "<the comment>", "reason": "<why>", "replyTo": <id>}]
+  At most 10. "replyTo" is the id of the comment the text answers, and may be left out. The owner of
+  the repository reads each text before it is sent, unless the repository allows it without that.`;
+
 const FINDINGS_RULE = `
 - When you are "done", add "findings" to it, also when there is none:
   "findings": [{"problem": "<what is wrong and why>", "file": "<path>", "line": <number>}]
   At most 20, the worst first. "file" and "line" may be left out. An empty list says that the
   branch may be merged as it is. The findings are public.`;
 
+const resultKind = ({ review }: StageOptions) => (review === "texts" ? undefined : review);
+
 const CONTRACT = (result: string, review: StageOptions["review"]) => `# Stage contract
 
 - Read every file of the folder this one is in before you start.
 - Work only in your current folder, a clone of the repository, on the branch you were given.
-${review ? REVIEW_RULE : COMMIT_RULE}
+${review === "split" ? SPLIT_RULE : review ? REVIEW_RULE : COMMIT_RULE}
 - Write nothing to the outside world: no push, no pull request, no comment.
 - Do not ask questions or wait for an answer. If you cannot go on, end with "blocked".
 - As your last step, write this JSON to ${result} and then stop:
   {"status": "done" or "blocked", "summary": "<what you did, or what blocks you>"}${
-    review === "findings" ? FINDINGS_RULE : ""
-  }
-- To have a comment written on an issue or pull request of this repository, add "texts" to it:
-  "texts": [{"target": <its number>, "text": "<the comment>", "reason": "<why>", "replyTo": <id>}]
-  At most 10. "replyTo" is the id of the comment the text answers, and may be left out. The owner of
-  the repository reads each text before it is sent, unless the repository allows it without that.
+    review === "findings" ? FINDINGS_RULE : review === "split" ? SPLIT_FIELD : ""
+  }${review === "split" ? "" : TEXTS_RULE}
 - For a decision that only a human can make, end with "blocked" and add "question" to it:
   "question": {"question": "<text>", "options": ["<2 to 6 options>"], "recommended": <number of the
   option you would take, from 1>, "why": "<why that one>"}
@@ -347,7 +368,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   // The Worker is gone, so what is read from here on can no longer change.
   let result: StageResult | undefined;
   if (end.status === "done") {
-    const read = readStageResult(resultFile, options.review === "findings");
+    const read = readStageResult(resultFile, resultKind(options));
     if ("problem" in read) end = failed("no-result", read.problem);
     else result = read.result;
   }
@@ -370,7 +391,8 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
     return { ...(end as Exclude<End, { status: "done" }>), ...kept, stageDir };
   }
   if (options.review && tip !== null) {
-    const why = "the Review committed, which it may not";
+    const what = options.review === "split" ? "split" : "Review";
+    const why = `the ${what} committed, which it may not`;
     return { ...failed("committed", why), ...kept, stageDir };
   }
 
@@ -381,6 +403,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
       // So that what is kept when the branch cannot take it is what was to be taken.
       if (take !== tip) await git(repo.worktree, ["update-ref", ref, take]);
     }
+    options.landing?.(result, start, take ?? start);
     const commits = take === null ? [] : await advanceBranch(repo, take);
     if (tip !== null) await git(repo.worktree, ["update-ref", "-d", ref]);
     return { status: "done", result, commits, start, stageDir };
@@ -467,7 +490,7 @@ async function watchWorker(options: StageOptions, watch: Watch): Promise<End> {
       const turns = events.filter((line) => line === "turn-end" || line === "turn-error").length;
       if (turns > turnsSeen) {
         turnsSeen = turns;
-        const read = readStageResult(watch.resultFile, options.review === "findings");
+        const read = readStageResult(watch.resultFile, resultKind(options));
         if ("result" in read) return { status: "done" };
         if (reminded) return failed("no-result", read.problem);
         reminded = true;

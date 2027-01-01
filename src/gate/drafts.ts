@@ -86,10 +86,10 @@ export function restoreDraft(file: string, text: string): void {
 export type Draft = { text: string } | { problem: string; missing?: true };
 
 /** The draft as it would be sent, or why it cannot be. */
-export function readDraft(file: string, max: number): Draft {
+export function readDraft(file: string, max: number, maxBytes = MAX_DRAFT_BYTES): Draft {
   let raw: string | null;
   try {
-    raw = readWorkerFile(file, MAX_DRAFT_BYTES);
+    raw = readWorkerFile(file, maxBytes);
   } catch (error) {
     return { problem: `The draft cannot be read: ${(error as Error).message}` };
   }
@@ -101,8 +101,8 @@ export function readDraft(file: string, max: number): Draft {
   return { text };
 }
 
-export async function removeDrafts(gate: TextGate): Promise<void> {
-  const folders = new Set(gate.texts.map(({ file }) => dirname(file)));
+export async function removeDrafts(files: string[]): Promise<void> {
+  const folders = new Set(files.map((file) => dirname(file)));
   for (const folder of folders) {
     const worktree = dirname(folder);
     // A folder that is no longer as it was made is left alone.

@@ -41,6 +41,12 @@ export type FakeIssue = {
   parent: number | undefined;
   blockedBy: number[];
   locked?: boolean;
+  /** Set for an issue of another repository, which this fake only knows as a link's other end. */
+  repository?: string;
+  /** Who made it; the owner of the tests when none is given. */
+  user?: User;
+  /** Its place among the sub-issues of its parent: the order in which they were linked. */
+  position?: number;
   created_at: string;
   events: { event: string; created_at: string; label: { name: string } }[];
 };
@@ -101,6 +107,8 @@ export async function startFakeGitHub(
   const issues = new Map<number, FakeIssue>();
   /** A later time for each label, as GitHub's clock would give. */
   let labelled = 0;
+  /** Counts the links, for the order of sub-issues. */
+  let positions = 0;
   /** What actually changed, in order. */
   const writes: string[] = [];
   const requests: FakeRequest[] = [];
@@ -274,12 +282,57 @@ export async function startFakeGitHub(
       const found = [...issues.values()]
         .filter(
           (entry) =>
+            !entry.repository &&
+            (!at.searchParams.has("creator") ||
+              entry.user?.login === at.searchParams.get("creator")) &&
             (state === "all" || entry.state === state) &&
             (!wanted || entry.labels.some((label) => label.toLowerCase() === wanted)),
         )
         // GitHub's order: the newest first.
         .sort((a, b) => b.number - a.number);
       return page(found.map(shapeIssue), at);
+    }
+    if (rest === "/issues" && method === "POST") {
+      if (tooLong(body.body)) return tooLongAnswer;
+      const number = Math.max(0, ...issues.keys(), 100 + pulls.length) + 1;
+      const made = addIssue({
+        number,
+        title: body.title as string,
+        body: body.body as string,
+        user: bot,
+      });
+      writes.push(`issue #${number}`);
+      return { status: 201, body: shapeIssue(made) };
+    }
+    const byId = (id: unknown) => [...issues.values()].find((entry) => idOf(entry.number) === id);
+    const refused = (message: string): Answer => ({ status: 422, body: { message } });
+    const subs = rest.match(/^\/issues\/(\d+)\/sub_issues$/);
+    if (subs) {
+      const parent = Number(subs[1]);
+      if (!issues.has(parent)) return missing;
+      if (method === "GET") return page(childrenOf(parent).map(shapeIssue), at);
+      const child = byId(body.sub_issue_id);
+      if (!child) return missing;
+      if (child.parent !== undefined) return refused("Sub-issue may only have one parent");
+      child.parent = parent;
+      child.position = ++positions;
+      writes.push(`sub #${parent} #${child.number}`);
+      return { status: 201, body: shapeIssue(issues.get(parent) as FakeIssue) };
+    }
+    const blocked = rest.match(/^\/issues\/(\d+)\/dependencies\/blocked_by$/);
+    if (blocked) {
+      const issue = issues.get(Number(blocked[1]));
+      if (!issue) return missing;
+      if (method === "GET") {
+        const found = issue.blockedBy.flatMap((number) => issues.get(number) ?? []);
+        return page(found.map(shapeIssue), at);
+      }
+      const blocker = byId(body.issue_id);
+      if (!blocker) return missing;
+      if (issue.blockedBy.includes(blocker.number)) return refused("Dependency already exists");
+      issue.blockedBy.push(blocker.number);
+      writes.push(`blocks #${issue.number} by #${blocker.number}`);
+      return { status: 201, body: shapeIssue(issue) };
     }
     const unlabel = rest.match(/^\/issues\/(\d+)\/labels\/([^/]+)$/);
     if (unlabel && method === "DELETE") {
@@ -367,12 +420,39 @@ export async function startFakeGitHub(
     return missing;
   }
 
+  /** The database id, which is never the number. */
+  const idOf = (number: number) => 7_000_000 + number * 13;
+
+  const childrenOf = (parent: number) =>
+    [...issues.values()]
+      .filter((other) => other.parent === parent)
+      .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+
+  function addIssue(issue: Partial<FakeIssue> & { number: number; title: string }): FakeIssue {
+    const made: FakeIssue = {
+      body: "",
+      state: "open",
+      labels: [],
+      parent: undefined,
+      blockedBy: [],
+      user: { login: "octo-owner", type: "User" },
+      created_at: "2026-01-01T00:00:00Z",
+      events: [],
+      ...(issue.parent !== undefined && { position: ++positions }),
+      ...issue,
+    };
+    issues.set(made.number, made);
+    return made;
+  }
+
   function shapeIssue(issue: FakeIssue) {
-    const { parent, blockedBy, events, labels, ...rest } = issue;
-    const children = [...issues.values()].filter((other) => other.parent === issue.number);
+    const { parent, blockedBy, events, labels, repository: other, position, ...rest } = issue;
+    const children = childrenOf(issue.number);
     const open = blockedBy.filter((number) => issues.get(number)?.state !== "closed");
     return {
       ...rest,
+      id: idOf(issue.number),
+      repository_url: `${url}/api/repos/${other ?? repository}`,
       labels: labels.map((name) => ({ name })),
       ...(parent && {
         parent_issue_url: `${url}/api/repos/${repository}/issues/${parent}`,
@@ -584,20 +664,8 @@ export async function startFakeGitHub(
     addComment,
     addPull,
     comments: (issue: number) => comments.get(issue) ?? [],
-    addIssue(issue: Partial<FakeIssue> & { number: number; title: string }): FakeIssue {
-      const made: FakeIssue = {
-        body: "",
-        state: "open",
-        labels: [],
-        parent: undefined,
-        blockedBy: [],
-        created_at: "2026-01-01T00:00:00Z",
-        events: [],
-        ...issue,
-      };
-      issues.set(made.number, made);
-      return made;
-    },
+    addIssue,
+    idOf,
     label,
     issue: (number: number) => issues.get(number) as FakeIssue,
     addThread(pull: number, user: User, resolved = false): FakeThread {

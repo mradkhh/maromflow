@@ -154,7 +154,11 @@ export function resume(job: JobState, stage: StageName, note?: Note): void {
   } else if (job.note && !job.note.had) {
     // A note that no Worker has finished with yet goes to the next one. A Review that left
     // nothing open, being blocked or having failed, runs again with it.
-    const same = stage === "prepare" || stage === "build" || (stage === "review" && !job.findings);
+    const same =
+      stage === "prepare" ||
+      stage === "split" ||
+      stage === "build" ||
+      (stage === "review" && !job.findings);
     job.stage = same ? stage : "fix";
   } else {
     // The owner may have repaired what the check ran on, so it runs before any Worker.

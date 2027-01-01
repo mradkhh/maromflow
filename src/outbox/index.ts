@@ -2,6 +2,7 @@
  * The Outbox: the only path by which a Job writes outside the machine, and the only holder of the
  * GitHub App key and tokens. It runs on the host, never inside a Worker's sandbox.
  */
+import type { SplitTicket } from "../worker/split.ts";
 import { OutboxRefusal } from "./errors.ts";
 import { gitAsk } from "./git.ts";
 import { createGitHubClient, GitHubError, readPrivateKey } from "./github.ts";
@@ -46,7 +47,9 @@ export type Attempt = { stage: string; attempt: number };
  * What a Gate approved. It names the exact write, so it cannot be spent on another target or text.
  */
 export type GateAnswer =
-  { send: "comment"; issue: number; text: string } | { send: "resolve-thread"; thread: string };
+  | { send: "comment"; issue: number; text: string }
+  | { send: "resolve-thread"; thread: string }
+  | { send: "tickets"; tickets: SplitTicket[] };
 
 export type Sent = { sent: boolean; url: string };
 export type PullRequest = Sent & { number: number; state: "open" | "closed" };
@@ -71,6 +74,13 @@ type ApiPull = {
   body: string | null;
   base: { ref: string };
   user: { login: string } | null;
+};
+type ApiIssue = {
+  id: number;
+  number: number;
+  body: string | null;
+  user: { login: string } | null;
+  pull_request?: object;
 };
 type ApiComment = { html_url: string; body?: string; user: { login: string } | null };
 
@@ -352,6 +362,69 @@ export function createOutbox(settings: OutboxSettings) {
         const { stage, attempt, text } = report;
         const safe = neutralise(text, settings.repository);
         return inTurn(() => postOnce(issue, { kind: "report", job: id, stage, attempt }, safe));
+      },
+
+      /**
+       * Creates the tickets of an approved split as sub-issues of the Job's issue, with their
+       * blockers, and returns their numbers. What is on GitHub already is not made again, so it
+       * can be run again after it stopped anywhere. Titles and bodies are sent as approved.
+       */
+      createTickets(
+        request: Attempt & { tickets: SplitTicket[] },
+        answer?: GateAnswer,
+      ): Promise<number[]> {
+        const { stage, attempt, tickets } = request;
+        if (
+          answer?.send !== "tickets" ||
+          JSON.stringify(answer.tickets) !== JSON.stringify(tickets)
+        ) {
+          throw new OutboxRefusal("needs-gate", "tickets need a Gate that approved them");
+        }
+        return inTurn(async () => {
+          const bot = await github.botLogin();
+          const query = new URLSearchParams({ state: "all", creator: bot, per_page: "100" });
+          const own = await github.list<ApiIssue>(`${repoPath}/issues?${query}`);
+          const markers = tickets.map((_, index) =>
+            formatMarker({ kind: "ticket", job: id, stage: `${stage}.${index + 1}`, attempt }),
+          );
+          /** Only what this App made counts: anyone can paste a marker. */
+          const existing = (mark: string) =>
+            own.find((found) => {
+              const marker =
+                !found.pull_request && found.user?.login === bot
+                  ? readMarker(found.body)
+                  : undefined;
+              return marker !== undefined && formatMarker(marker) === mark;
+            });
+          const subPath = `${repoPath}/issues/${issue}/sub_issues`;
+          const linked = await github.list<ApiIssue>(`${subPath}?per_page=100`);
+          const made: ApiIssue[] = [];
+          for (const [index, { title, body }] of tickets.entries()) {
+            const mark = markers[index] as string;
+            const one =
+              existing(mark) ??
+              (await github.request<ApiIssue>("POST", `${repoPath}/issues`, {
+                title,
+                body: `${mark}\n\n${body}`,
+              }));
+            // By its database id, which is not its number.
+            if (!linked.some((child) => child.id === one.id)) {
+              await github.request("POST", subPath, { sub_issue_id: one.id });
+            }
+            made.push(one);
+          }
+          for (const [index, { blockedBy }] of tickets.entries()) {
+            if (blockedBy.length === 0) continue;
+            const path = `${repoPath}/issues/${made[index]?.number}/dependencies/blocked_by`;
+            const have = await github.list<ApiIssue>(`${path}?per_page=100`);
+            for (const other of blockedBy) {
+              const blocker = made[other - 1] as ApiIssue;
+              if (have.some((found) => found.id === blocker.id)) continue;
+              await github.request("POST", path, { issue_id: blocker.id });
+            }
+          }
+          return made.map((one) => one.number);
+        });
       },
 
       /** Takes a label off the Job's issue. One that is not there counts as taken off. */

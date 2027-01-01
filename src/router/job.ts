@@ -12,6 +12,7 @@ import { noteTried, openGate, type Stopped } from "./gate.ts";
 import { sendOutgoing } from "./outgoing.ts";
 import { type Ended, publicText, STAGES, type StageContext, worktreeOf } from "./stages.ts";
 import { type Gate, type JobState, jobDir, saveJob } from "./state.ts";
+import { numbered } from "./tickets.ts";
 // One Job's work may meet an outage this often while polling still works, before the Job stops at a
 // Gate. With the growing waits that is some eight hours.
 import { MAX_OUTAGE_WAIT_MS, MAX_OUTAGES } from "./unsent.ts";
@@ -79,6 +80,24 @@ export async function advanceJob(
         const why = "The Stage report cannot be sent to GitHub.";
         noteTried(job, `${STAGES[job.stage].title} ${job.attempt}: ${why}`);
         await stop({ why, detail: explain(error) });
+      }
+      save();
+      continue;
+    }
+    if (job.creating) {
+      try {
+        await createTickets(context, job, job.creating);
+        job.outages = 0;
+      } catch (error) {
+        passOn(error);
+        if (isTransient(error) && backOff(error)) return "wait";
+        // Nothing is undone, and "retry" goes on from what GitHub has.
+        const why = "maromflow could not create the tickets on GitHub.";
+        noteTried(job, `${STAGES[job.stage].title} ${job.attempt}: ${why}`);
+        await stop({
+          why: `${why}\n\nAnswer \`retry\` to go on: what is there is not created again.`,
+          detail: explain(error),
+        });
       }
       save();
       continue;
@@ -201,6 +220,7 @@ export async function advanceJob(
         ask(context, job, {
           ...asking(),
           ...(ended.question && { question: ended.question }),
+          ...(ended.split && { split: ended.split }),
           ...(ended.texts && { texts: ended.texts }),
           ...(ended.blocked !== undefined && { blocked: ended.blocked }),
           ...(ended.redrafted && { redrafted: ended.redrafted }),
@@ -264,6 +284,25 @@ export async function advanceJob(
     save();
   }
   return "wait";
+}
+
+/** The tickets the owner approved, on GitHub; then the Job goes on to build them. */
+async function createTickets(
+  context: StageContext,
+  job: JobState,
+  { id, attempt, tickets }: NonNullable<JobState["creating"]>,
+): Promise<void> {
+  const stage = `split.${id.slice(0, 8)}`;
+  const made = await context.outbox.createTickets(
+    { stage, attempt, tickets },
+    { send: "tickets", tickets },
+  );
+  job.spec = { tickets: made, built: [] };
+  const text = `**maromflow** Split: done\n\nCreated the tickets ${numbered(made)}.`;
+  job.report = { text: publicText(text, context), next: "build" };
+  delete job.creating;
+  // It was for the split, or for the creation; the tickets say what is to be built now.
+  delete job.note;
 }
 
 /** A Stage is done only once its report is on GitHub, so nothing moves on before this. */

@@ -10,8 +10,10 @@ import type {
   GateText,
   JobState,
   QuestionGate,
+  SplitGate,
   StageName,
 } from "../router/state.ts";
+import { type SplitTicket, splitText } from "../worker/split.ts";
 
 /** Below the width of a phone, so that the terminal wraps no line by itself. */
 const WIDTH = 40;
@@ -19,6 +21,7 @@ const MARK = "| ";
 
 const STAGE_TITLES = {
   prepare: "Prepare",
+  split: "Split",
   build: "Build",
   verify: "Verify",
   review: "Review",
@@ -30,6 +33,7 @@ const KINDS = {
   "repeated-failure": { name: "repeated failure", push: "stopped" },
   "outbound-text": { name: "outbound text", push: "has text to send" },
   "business-question": { name: "business question", push: "asks a question" },
+  "ticket-split": { name: "ticket split", push: "proposes tickets" },
 } as const;
 
 export const kindName = (gate: Gate) => KINDS[gate.kind].name;
@@ -185,6 +189,31 @@ export function textItem(
       : wrap(draft.problem),
   ];
   return `\n${[...parts, TEXT_ANSWERS].join("\n\n")}`;
+}
+
+export const SPLIT_ANSWERS = `Answers:
+approve (a)   create them as shown
+edit (e)      change them first
+redo <why>    have them proposed anew
+hold (h)      pause the Job
+stop (s)      end the Job`;
+
+export const SPLIT_HINT = "Type approve, edit, redo <why>, hold or stop.";
+
+/** The whole plan, exactly as it would be created; or why the draft cannot be used. */
+export function splitScreen(
+  { file }: SplitGate,
+  draft: { tickets: SplitTicket[] } | { problem: string },
+): string {
+  const plan =
+    "tickets" in draft
+      ? `The tickets to create:\n${exact(splitText(draft.tickets))}\n` +
+        wrap(
+          `End of the plan: ${draft.tickets.length} tickets, as sub-issues of this one. ` +
+            "They will be public, and @names in them will notify.",
+        )
+      : wrap(`The draft cannot be used: ${draft.problem}\nFix the file ${plain(file, 1000)}`);
+  return `\n${plan}\n\n${SPLIT_ANSWERS}`;
 }
 
 /** An answer in the owner's own words, before it goes out. */

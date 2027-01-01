@@ -5,6 +5,7 @@
 import { linkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Decision, type Gate, jobDir, type TextGate } from "../router/state.ts";
+import { checkSplit, MAX_PLAN_CHARS, type SplitTicket } from "../worker/split.ts";
 import { readWorkerFile } from "../worker/worker-file.ts";
 
 export type Answer =
@@ -13,12 +14,18 @@ export type Answer =
   | { answer: "stop" }
   /** Every text has its decision. */
   | { answer: "texts" }
+  /** The ticket split as approved. */
+  | { answer: "split"; tickets: SplitTicket[] }
+  /** The ticket split is to be proposed anew. */
+  | { answer: "redo"; reason: string; draft: string }
   | { answer: "option"; option: number }
   | { answer: "free"; text: string };
 
 export const MAX_NOTE_CHARS = 16_000;
 /** Room for the longest note, with every character escaped. */
 const MAX_ANSWER_BYTES = 128 * 1024;
+/** Room for the longest split, with every character escaped. */
+const MAX_SPLIT_BYTES = 8 * MAX_PLAN_CHARS;
 /** Room for every text of a Gate at its greatest length, twice and escaped. */
 const MAX_DECISIONS_BYTES = 16 * 1024 * 1024;
 
@@ -109,7 +116,8 @@ export function saveDecisions(
  */
 export function readAnswer(configDir: string, issue: number, gate: Gate): Answer | undefined {
   try {
-    const found = readOwn(configDir, issue, "gate-answer.json", MAX_ANSWER_BYTES);
+    const max = gate.kind === "ticket-split" ? MAX_SPLIT_BYTES : MAX_ANSWER_BYTES;
+    const found = readOwn(configDir, issue, "gate-answer.json", max);
     if (!found) return undefined;
     const { gate: id, answer, ...rest } = found;
     if (id !== gate.id) return undefined;
@@ -123,6 +131,14 @@ export function readAnswer(configDir: string, issue: number, gate: Gate): Answer
     if (gate.kind === "outbound-text") {
       if (answer !== "texts" || !only()) return undefined;
       return readDecisions(configDir, issue, gate).includes(undefined) ? undefined : { answer };
+    }
+    if (gate.kind === "ticket-split") {
+      const { tickets, reason, draft } = rest;
+      if (answer === "split" && only("tickets")) return { answer, tickets: checkSplit(tickets) };
+      const sound = Object.keys(rest).every((key) => key === "reason" || key === "draft");
+      return answer === "redo" && sound && isText(reason, MAX_NOTE_CHARS) && isText(draft)
+        ? { answer, reason, draft }
+        : undefined;
     }
     const { option, text } = rest;
     if (answer === "option" && only("option")) {
