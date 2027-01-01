@@ -831,17 +831,14 @@ ${REPLY}`;
   });
 
   test("waits out a usage limit of a fix Worker, and counts no failure", async () => {
-    const fix = `if [ ! -f "$FAKE_SCRIPTS/limited" ]; then touch "$FAKE_SCRIPTS/limited"; exit 0; fi\n${FIX}`;
+    // As the fake agent says it: the exit code 42 is a turn that hit the limit.
+    const fix = `if [ ! -f "$FAKE_SCRIPTS/limited" ]; then touch "$FAKE_SCRIPTS/limited"; exit 42; fi\n${FIX}`;
     const { w, router, pull } = await started({ fix });
-    const count = join(w.scripts, "limited");
-    w.script(
-      workers(
-        `if [ ! -f '${count}' ]; then touch '${count}'; echo limit >> "$EVENTS"; sleep 100; fi\n${FIX}`,
-      ),
-    );
     const old = head(w);
     w.github.addComment(pull.number, OWNER, "Change it.");
     await router.tick();
+    expect(state(w).limitHits).toBe(1);
+    expect(head(w)).toBe(old);
     await router.tick(30 * 60_000);
     await ticks(router, () => head(w) !== old);
     expect(state(w).watch.failures).toBeUndefined();
