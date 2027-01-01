@@ -8,8 +8,12 @@ A personal pipeline on top of Orca that takes a ticket to a merge-ready PR. Agen
 One spec with its tickets, or one standalone ticket, moving through the pipeline as one branch and one PR.
 _Avoid_: task, run, pipeline item
 
+**Ticket split**:
+The tickets a Worker proposes for a spec that has none; they are created only as a Gate approved them.
+_Avoid_: plan, breakdown, decomposition
+
 **Stage**:
-One step of a Job's chain (Prepare, Build, Verify, Review, Publish, Watch, Exit), done by a script or by one fresh Worker.
+One step of a Job's chain (Prepare, Split for a spec without tickets, Build, Verify, Review, Publish, Watch, Exit), done by a script or by one fresh Worker.
 _Avoid_: phase, step
 
 **Worker**:

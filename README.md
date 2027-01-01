@@ -2,7 +2,7 @@
 
 Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only decides.
 
-**Status:** in development. It takes a single ticket to a verified and reviewed draft PR, and asks you at a Gate when it cannot go on, needs a business decision or wants to write a comment; the rest is not built. The plan is in the [v1 spec](https://github.com/mradkhh/maromflow/issues/14); the terms are in [GLOSSARY.md](GLOSSARY.md).
+**Status:** in development. It takes a ticket, or a spec with its tickets, to a verified and reviewed draft PR, can split a spec that has no tickets, and asks you at a Gate when it cannot go on, needs a business decision, wants to write a comment or proposes tickets; the rest is not built. The plan is in the [v1 spec](https://github.com/mradkhh/maromflow/issues/14); the terms are in [GLOSSARY.md](GLOSSARY.md).
 
 ## Running the Router
 
@@ -10,7 +10,7 @@ Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only d
 maromflow run [--config-dir <dir>]   # from source: node src/cli.ts run
 ```
 
-It watches one repository. An open issue with the entry label becomes a Job: Prepare (a branch and an Orca worktree), Build (one Worker in the sandbox), Verify (the repository's own command), [Review](#review) (a second Worker) and Publish (a draft PR with `Closes #N`), with a Stage report on the issue after each. Jobs run one at a time, in the order their issues were labelled. Child tickets start nothing; specs are skipped; an issue with an open `blocked by` waits.
+It watches one repository. An open issue with the entry label becomes a Job: Prepare (a branch and an Orca worktree), Build (one Worker in the sandbox), Verify (the repository's own command), [Review](#review) (a second Worker) and Publish (a draft PR with `Closes #N`), with a Stage report on the issue after each. Jobs run one at a time, in the order their issues were labelled. A [spec](#specs) is one Job with one branch and one PR. Child tickets start nothing; an issue with an open `blocked by` waits, and holds up no other.
 
 Whoever may set a label can start a Job. The issue's text goes to the Worker as data, and is only as trustworthy as the people who can write it.
 
@@ -26,6 +26,7 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
   "app": { "id": 123, "installationId": 456, "keyFile": "github-app.pem" },
   "tokenFile": "claude-token",
   "stages": {
+    "split": { "model": "<model>", "effort": "<level>" },
     "build": { "model": "<model>", "effort": "<level>" },
     "fix": { "model": "<model>", "effort": "<level>" },
     "review": { "model": "<model>", "effort": "<level>" }
@@ -45,7 +46,7 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
 }
 ```
 
-`app.keyFile`, `effort`, `stages.fix`, `stages.review`, `escalation`, `overrides` and `limits` may be left out; the values shown for `app.keyFile`, `limits` and `escalation.after` are the defaults. There is no default model: without `stages.fix` or `stages.review`, that Worker is run as `stages.build`. `scriptSeconds` is the time limit of one run of the install or verify command; left out, it is `stageMinutes`.
+`app.keyFile`, `effort`, `stages.split`, `stages.fix`, `stages.review`, `escalation`, `overrides` and `limits` may be left out; the values shown for `app.keyFile`, `limits` and `escalation.after` are the defaults. There is no default model: without `stages.split`, `stages.fix` or `stages.review`, that Worker is run as `stages.build`. `scriptSeconds` is the time limit of one run of the install or verify command; left out, it is `stageMinutes`.
 
 **Escalation** moves a failing fix loop to a stronger model before the Gate. With `escalation`, a loop [ends](#review) like this: `after` failures, then one more fix Worker run as `escalation`, then the Gate. With the default, 2, that is two failures, one attempt on the stronger model, and the Gate. `limits.attempts` then no longer counts in the two fix loops. Only the fix Worker changes: Build and Review are never escalated, and neither is a redraft.
 
@@ -59,7 +60,7 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
 "escalation": { "model": "opus", "effort": "medium", "after": 2 }
 ```
 
-**Override labels.** A label named under `overrides`, put on a Job's issue, has every Worker of that Job (Build, fix and Review) run with its model and effort, in place of the Policy's. Leaving `effort` out means no effort is passed. Escalation does not replace an Override: the loop still ends after the same number of failures, but the last attempt runs on your label's model. The labels are read when each Worker starts, so a change counts from the next Worker on. Two Override labels that disagree stop the Job at a Gate: take one off and answer `retry`. Label names count without regard to case. Whoever may set a label on the issue can set an Override.
+**Override labels.** A label named under `overrides`, put on a Job's issue, has every Worker of that Job (split, Build, fix and Review) run with its model and effort, in place of the Policy's. Leaving `effort` out means no effort is passed. Escalation does not replace an Override: the loop still ends after the same number of failures, but the last attempt runs on your label's model. The labels are read when each Worker starts, so a change counts from the next Worker on. Two Override labels that disagree stop the Job at a Gate: take one off and answer `retry`. Label names count without regard to case. Whoever may set a label on the issue can set an Override.
 
 **Repo config**, `.maromflow.json` in the target repo. It counts only once it is on the base branch. It is looked for on the default branch first; if it names another base branch, the file on that branch counts.
 
@@ -67,6 +68,7 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
 {
   "baseBranch": "main",
   "entryLabel": "ready-for-agent",
+  "specLabel": "needs-split",
   "allowedHosts": ["registry.npmjs.org"],
   "install": "pnpm install --frozen-lockfile --store-dir \"$HOME/pnpm-store\"",
   "verify": "pnpm test",
@@ -82,7 +84,8 @@ Only `baseBranch` and `entryLabel` are required. A change on the base branch cou
 - `verify` must pass before a pull request is opened.
 - `localPorts` lists ports of this machine (1024 to 65535) that `verify` may reach.
 - `textsWithoutGate`, not in the sample, lists the comments that need no [Gate](#outbound-texts). Left out, every comment a Worker asks for waits for you, which is what most repositories want. The one value, `["job-issue-comment"]`, posts a Worker's comments on the Job's own issue without anyone reading them first. A redraft always waits for you.
-- `skills` names [a skill of your repository](#skills) for `build`, `fix` or `review`.
+- `specLabel` names the label of a [spec that is to be split](#a-spec-without-tickets). It cannot be the entry label. Left out, maromflow splits nothing.
+- `skills` names [a skill of your repository](#skills) for `split`, `build`, `fix` or `review`.
 
 ### Skills
 
@@ -108,6 +111,32 @@ Verify runs in a clone of which nothing is taken back. When `install` fails ther
 
 **Unix sockets.** `verify` may make and use Unix sockets of its own, which tools such as `tsx` need. Those of your machine are out of its reach: they are in folders the sandbox hides, or are hidden when the command starts. The exception is one that is made, or made again, outside `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media` and `/srv` while the command runs. **Workers and `install` cannot open any Unix socket**, so such tools fail there. To allow them for `verify`, the sandbox has to drop its system call filter for that command, which also leaves it `io_uring` and `AF_VSOCK` sockets: on a virtual machine, or with the `vsock_loopback` kernel module, a vsock service of this machine or its host would be reachable. `verify` needs bubblewrap 0.8 or later.
 
+## Specs
+
+A labelled issue with sub-issues is a spec. It is one Job, on one branch, with one PR that closes the spec and every ticket it built. Build runs a fresh Worker per ticket, one at a time; each is given the spec, its own ticket, the tickets already on the branch and your comments on them. Then Verify, and a Review of the whole diff against the spec and all its tickets.
+
+A ticket comes after the tickets that block it (GitHub's `blocked by`), and otherwise in the order of the sub-issues. A ticket that is closed when the Job starts is skipped. The report after each ticket names those built and the next one.
+
+A Gate opens, before any Worker is paid for, when maromflow cannot tell what to build:
+
+- tickets block each other in a circle;
+- a ticket is blocked by an open issue that is not a ticket of the spec;
+- an open sub-issue is in another repository;
+- an open ticket has sub-issues of its own;
+- no ticket is open.
+
+The tickets are read again before each Build, the Review and Publish. **When one was added, closed or taken out of the spec, a Gate says which**; `retry` goes on with the tickets as they are then. Work that is built stays on the branch; the PR no longer closes a ticket that left the spec. A built ticket that is closed changes nothing. An edited title or body counts from the next Worker on: a built ticket is not built again, and the Review judges the branch against the new text.
+
+**A failure never repeats a ticket that is built**, also after `retry`, a Hold, a usage limit or a restart. `limits.attempts` and `limits.limitRetries` count anew for each ticket; the two [fix loops](#review) count over the whole Job. A ticket whose Worker commits nothing has failed: if there is nothing left to do for it, close it on GitHub and answer `retry`, twice (the second Gate says that it was closed).
+
+Whether a Job is a spec is decided in Prepare: sub-issues added to a standalone ticket later are not read.
+
+### A spec without tickets
+
+GitHub cannot tell such a spec from a standalone ticket, so you say it: a labelled issue that has the `specLabel` of the Repo config and no sub-issues is split. Without the field or the label, an issue without sub-issues is a standalone ticket.
+
+After Prepare, a split Worker proposes up to 20 tickets with a title, a body and which of them block which. It changes nothing on the branch, and a [Gate](#ticket-split) shows you the plan. Once you approve it, the tickets are created as sub-issues of the spec with their `blocked by` links, without the entry label, and the same Job builds them. What is on GitHub already is not created again, also after a crash or a lost answer. When GitHub refuses, a Gate says so, and `retry` creates what is missing.
+
 ## Review
 
 After a passing Verify, a fresh Worker reviews the Job's whole diff against the issue and the repository's rules. It shares nothing with the Worker that built it: it has its own clone, sandbox and brief. It ends with its findings; while any is open, a fix Worker gets them, Verify runs, and a new Review starts over. A pull request is opened only for the very commit that passed the last Verify and on which the last Review left nothing open.
@@ -127,7 +156,7 @@ The report on the issue holds as many findings as GitHub takes in one comment, a
 
 ## Gates
 
-A Gate is where a Job waits for you: it keeps failing, a Worker wants to write a comment, or a decision is yours. All of them look and behave alike; only their answers differ.
+A Gate is where a Job waits for you: it keeps failing, a Worker wants to write a comment or proposes tickets, or a decision is yours. All of them look and behave alike; only their answers differ.
 
 A Job never gives up by itself. It waits at a Gate when a Stage keeps failing, a Worker says it is blocked, a usage limit is hit too often, GitHub refuses one of its writes or keeps failing for some eight hours, or its worktree cannot be used. A change to CI workflow files opens a Gate at once. A waiting Job takes no Stage: the other Jobs go on.
 
@@ -171,6 +200,32 @@ A comment that the Repo config allows without a Gate says that a Worker wrote it
 ### Business questions
 
 A Worker that needs a decision ends its Stage with a question, 2 to 6 options and the one it recommends. Type an option's number (`2` or `option 2`), or your own words, which are shown back and sent after a `yes`; `hold` and `stop` work as above. **The question and your answer are posted on the Job's issue**, where anyone who can read it sees them. A fresh Worker goes on with your decision, and every later Worker of the Job gets it too.
+
+### Ticket split
+
+The Gate shows the whole plan as text, which is also the draft file:
+
+```
+=== ticket 1 ===
+Title: Add the table
+Blocked by:
+
+What to build…
+
+=== ticket 2 ===
+Title: Use it
+Blocked by: 1
+…
+```
+
+| Answer          | What happens                                                                     |
+| :-------------- | :------------------------------------------------------------------------------- |
+| `approve` (`a`) | The tickets are created as shown. If the draft changed, it is shown again first. |
+| `edit` (`e`)    | The path of the draft file is shown. Edit it in Orca's Files, save, and approve. |
+| `redo <why>`    | A fresh Worker proposes anew, with your reason, which is not posted.             |
+| `hold`, `stop`  | As above. Your edits are kept over a Hold.                                       |
+
+In the file you may change, add or remove tickets. "Blocked by" names the numbers of the headings. A plan with a circle, an unknown number or an empty part is not taken, and the Gate says why. Titles and bodies are created exactly as shown, so their mentions notify.
 
 ## Development
 
