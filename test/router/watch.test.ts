@@ -159,6 +159,17 @@ describe.concurrent("Watch", { timeout: 120_000 }, () => {
     expect(workerCount(w)).toBe(2);
   });
 
+  test("keeps a failed check until the pending ones have ended", async () => {
+    const { w, router } = await started();
+    w.github.addCheck(head(w), { name: "test", conclusion: "failure" });
+    w.github.addCheck(head(w), { name: "slow", status: "in_progress", conclusion: null });
+    for (let tick = 0; tick < 3; tick++) await router.tick();
+    expect(workerCount(w)).toBe(2);
+    w.github.addCheck(head(w), { name: "slow", conclusion: "failure" });
+    await ticks(router, () => workerCount(w) === 3);
+    expect(watchBrief(w)["ci-2.md"]).toContain("> slow");
+  });
+
   test("sees green twice before it counts, as some checks appear late", async () => {
     const { w, router, pull } = await started();
     w.github.addCheck(head(w), { name: "build" });
@@ -477,6 +488,20 @@ ${REPLY}`;
     expect(pushes(w)).toHaveLength(1);
   });
 
+  test("makes a reply in the owner's thread inert too", async () => {
+    const answer = result({
+      status: "done",
+      summary: "Answered.",
+      answers: [{ item: "T1", reply: "Ask @octocat, this fixes #7" }],
+    });
+    const { w, router, pull } = await started({ fix: answer });
+    const thread = w.github.addThread(pull.number, OWNER);
+    await ticks(router, () => thread.resolved);
+    const body = thread.comments[1]?.body ?? "";
+    expect(body).not.toMatch(/@octocat|fixes #7/);
+    expect(plain(body)).toContain("Ask @octocat, this fixes #7");
+  });
+
   test("sends a reply to anyone else through a Gate, and resolves with it", async () => {
     const { w, router, pull } = await started();
     w.github.writers.add(WRITER.login);
@@ -497,6 +522,29 @@ ${REPLY}`;
     expect(thread.resolved).toBe(true);
     await ticks(router, notified(w));
     expect(thread.comments).toHaveLength(2);
+  });
+
+  test("asks at a Gate when someone else has written in the owner's thread", async () => {
+    const { w, router, pull } = await started();
+    w.github.writers.add(WRITER.login);
+    const thread = w.github.addThread(pull.number, OWNER, false, "Rename it.");
+    w.github.addReply(thread, WRITER, "Why?");
+    await ticks(router, gated(w));
+    expect((await w.gate()).shown()).not.toContain("It was not sent");
+    expect(thread.comments).toHaveLength(2);
+    expect(thread.resolved).toBe(false);
+  });
+
+  test("asks at a Gate for the owner's word in a thread that another one started", async () => {
+    const { w, router, pull } = await started();
+    w.github.writers.add(WRITER.login);
+    const thread = w.github.addThread(pull.number, WRITER);
+    await ticks(router, gated(w));
+    await w.answer("approve");
+    await router.tick(2000);
+    w.github.addReply(thread, OWNER, "Once more.");
+    await ticks(router, gated(w));
+    expect((await w.gate(2)).shown()).not.toContain("It was not sent");
   });
 
   test("keeps a thread that the owner did not start from being resolved without a Gate", async () => {
@@ -741,7 +789,7 @@ ${REPLY}`;
   });
 
   test("stops the Worker of a Job whose pull request is merged meanwhile", async () => {
-    const fix = `touch "$FAKE_SCRIPTS/running"; sleep 100\n${FIX}`;
+    const fix = `touch "$FAKE_SCRIPTS/running"; sleep 1000\n${FIX}`;
     const { w, router, pull } = await started({
       fix,
       policy: { limits: { ...LIMITS, pollSeconds: 1 } },
@@ -759,6 +807,8 @@ ${REPLY}`;
   test("does nothing for a Job without its label, and goes on when it is back", async () => {
     const { w, router, pull } = await started();
     w.github.issue(1).labels = [];
+    for (let tick = 0; tick < 3; tick++) await router.tick();
+    expect(pull.draft).toBe(true);
     w.github.addComment(pull.number, OWNER, "Change it.");
     for (let tick = 0; tick < 3; tick++) await router.tick();
     expect(workerCount(w)).toBe(2);
