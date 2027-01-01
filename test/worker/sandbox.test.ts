@@ -101,6 +101,18 @@ describe.skipIf(sandboxMissing)("a Worker in the real sandbox", () => {
     expect(filesWith(f.orcaDir, f.token)).toEqual([]);
   }, 60_000);
 
+  test("has a status line whose JSON reaches maromflow", async () => {
+    const f = setup();
+    const seen: string[] = [];
+    const script = `echo '{"rate_limits":{}}' | sh -c "$(grep -o '"statusLine":{[^}]*}' "$BRIEF/../control/settings.json" |
+      sed 's/.*"command":"//; s/"}$//')"\n${WORK}`;
+    const onStatus = (text: string) => seen.push(text);
+    const outcome = await runStage(f.stage({ "script.sh": script }, { onStatus }));
+
+    expect(outcome).toMatchObject({ status: "done" });
+    expect(seen).toEqual(['{"rate_limits":{}}\n']);
+  }, 60_000);
+
   test("cannot reach or change what is outside its walls", async () => {
     const f = setup({ env: { ORCA_TERMINAL_HANDLE: "x", GH_TOKEN: "x", GITHUB_TOKEN: "x" } });
     const home = homedir();

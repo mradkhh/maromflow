@@ -25,6 +25,8 @@ export interface Usage {
 }
 
 const MAX_FILES = 500;
+/** Of files and folders that are looked at. */
+const MAX_ENTRIES = 5000;
 const MAX_DEPTH = 6;
 /** Of all transcripts of one Worker together. */
 const MAX_BYTES = 64 * 1024 * 1024;
@@ -58,6 +60,7 @@ export function readUsage(configDir: string): Usage {
   const messages = new Map<string, Tokens>();
   let partial = false;
   let files = 0;
+  let seen = 0;
   let bytes = 0;
 
   function readFile(path: string) {
@@ -94,6 +97,10 @@ export function readUsage(configDir: string): Usage {
   function walk(folder: string, depth: number) {
     // `withFileTypes` follows no link: a link is neither a file nor a folder here.
     for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      if (++seen > MAX_ENTRIES) {
+        partial = true;
+        return;
+      }
       const path = join(folder, entry.name);
       try {
         if (entry.isDirectory() && depth < MAX_DEPTH) walk(path, depth + 1);
