@@ -11,7 +11,7 @@ import { orcaTerminals, removeWorktree } from "../worker/orca.ts";
 import { busyIn } from "../worker/process-tree.ts";
 import { type baseBranches, baseRef } from "./base.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
-import { worktreeOf } from "./stages.ts";
+import { worktreeOf, worktrees } from "./stages.ts";
 import { type JobState, saveJob } from "./state.ts";
 
 /** How often a step that did not get through is tried before everything is kept. */
@@ -75,11 +75,15 @@ async function remove(cleaning: Cleaning, job: JobState, head: string): Promise<
     return tip;
   };
 
-  const path = await worktreeOf(checkout, branch);
-  if (path === undefined && (await mergedTip()) === undefined) return;
+  const listed = await worktrees(checkout);
+  const path = listed.find((worktree) => worktree.branch === branch)?.path;
+  // The Job's worktree, if git still has it: the human may have removed it.
+  const own = listed.find((worktree) => worktree.path === job.worktree);
+  if (path === undefined && !own && (await mergedTip()) === undefined) return;
   if (job.worktree === undefined) {
     throw new Keep("maromflow has no record that it made the worktree");
   }
+  if (own && own.branch !== branch) throw new Keep("its worktree is not on the branch");
 
   if (path !== undefined) {
     if (path !== job.worktree || realpathSync(checkout) === path) {

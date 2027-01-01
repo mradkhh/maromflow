@@ -1,14 +1,16 @@
-// A stand-in for `orca`: `status`, `worktree create` and `terminal`. A "terminal" is a detached
-// process group. With FAKE_ORCA_DIRECT it runs the agent of the launch file itself, without the
+// A stand-in for `orca`: `status`, `worktree create`, `worktree rm` and `terminal`. A "terminal" is
+// a detached process group. As Orca does, a new worktree gets a terminal with an idle shell. With FAKE_ORCA_DIRECT it runs the agent of the launch file itself, without the
 // sandbox. A file `closed` in its folder makes Orca closed. The terminal of a Gate runs its command
 // as it is, reads from a pipe that a test types into, and writes what it shows to a file.
 import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   constants,
   existsSync,
   openSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -40,6 +42,81 @@ if (sub === "create" && group === "terminal" && existsSync(join(dir, "close-on-c
   writeFileSync(join(dir, "closed"), "");
   process.exit(1);
 }
+/** What a test has the human do while Orca is asked something: a script, run once. */
+const meanwhile = (name: string) => {
+  const script = join(dir, name);
+  if (!existsSync(script)) return;
+  execFileSync("bash", [script], { stdio: "pipe" });
+  rmSync(script);
+};
+
+/** The shells that Orca itself opened, and what a test adds as the human's. */
+const shells = () =>
+  existsSync(join(dir, "shells"))
+    ? readFileSync(join(dir, "shells"), "utf8").trim().split("\n")
+    : [];
+const everyTerminal = () => [...handles(), ...shells()];
+const terminal = (handle: string) => JSON.parse(readFileSync(join(dir, `${handle}.json`), "utf8"));
+
+function openShell(worktree: string) {
+  const handle = `term_shell_${randomUUID()}`;
+  const input = join(dir, `${handle}.in`);
+  execFileSync("mkfifo", [input]);
+  const stdin = openSync(input, constants.O_RDWR);
+  // `-s` with an argument that names this test's folder, by which leftovers are found.
+  const child = spawn("bash", ["--noprofile", "--norc", "-s", dir], {
+    cwd: worktree,
+    stdio: [stdin, "ignore", "ignore"],
+    env: { PATH: process.env.PATH, ORCA_TERMINAL_HANDLE: handle },
+    detached: true,
+  });
+  child.unref();
+  writeFileSync(
+    join(dir, `${handle}.json`),
+    JSON.stringify({ pid: child.pid, worktree: `path:${worktree}`, title: "fish", input }),
+  );
+  appendFileSync(join(dir, "shells"), `${handle}\n`);
+}
+
+// `orca worktree rm`, without `--force`: git refuses changed and untracked files, and deletes
+// ignored ones. The terminals of the worktree are stopped. The branch stays.
+if (group === "worktree" && sub === "rm") {
+  appendFileSync(join(dir, "removals"), `${JSON.stringify(process.argv.slice(3))}\n`);
+  const selector = flag("--worktree");
+  const path = selector.replace(/^path:/, "");
+  const refuse = (message: string) => {
+    reply({ ok: false, error: { code: "runtime_error", message } });
+    process.exit(1);
+  };
+  if (existsSync(join(dir, "refuse-rm"))) refuse("no");
+  const hang = (name: string) => {
+    if (!existsSync(join(dir, name))) return;
+    rmSync(join(dir, name));
+    writeFileSync(join(dir, `${name}.reached`), "");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+  };
+  hang("hang-before-rm");
+  const main = execFileSync("git", ["-C", path, "rev-parse", "--git-common-dir"], {
+    encoding: "utf8",
+  }).trim();
+  try {
+    execFileSync("git", ["--git-dir", main, "worktree", "remove", path], { stdio: "pipe" });
+  } catch (error) {
+    refuse(String(error));
+  }
+  meanwhile("after-rm.sh");
+  for (const handle of everyTerminal()) {
+    const { pid, worktree } = terminal(handle);
+    if (worktree !== selector) continue;
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+    writeFileSync(join(dir, `${handle}.json.closed`), "");
+  }
+  hang("hang-after-rm");
+  reply({ ok: true, result: { removed: true } });
+  process.exit(0);
+}
 if (group === "worktree") {
   appendFileSync(join(dir, "worktrees"), `${JSON.stringify(process.argv.slice(3))}\n`);
   const repo = flag("--repo").replace(/^path:/, "");
@@ -57,6 +134,7 @@ if (group === "worktree") {
     path = `${path}-2`;
   }
   git("worktree", "add", "-q", "-b", branch, path, flag("--base-branch"));
+  openShell(realpathSync(path));
   // As when the answer is lost: the worktree is there and the caller does not know.
   if (existsSync(join(dir, "lose-worktree"))) {
     rmSync(join(dir, "lose-worktree"));
@@ -81,13 +159,17 @@ if (sub === "create") {
   const stdio = ["ignore", log, log] as ["ignore", number, number];
   let child: ReturnType<typeof spawn>;
   let pty: { input: string; output: string } | undefined;
+  const at = flag("--worktree").replace(/^path:/, "");
+  const cwd = existsSync(at) ? at : dir;
   if (command.includes(" 'gate' ") || command.includes(" 'notice' ")) {
     pty = { input: join(dir, `in-${process.pid}`), output: join(dir, `out-${process.pid}`) };
     execFileSync("mkfifo", [pty.input]);
     // Open for both ends, so that the program's input does not end while it runs.
     const input = openSync(pty.input, constants.O_RDWR);
     const output = openSync(pty.output, "a");
-    child = spawn("bash", ["-c", command], { stdio: [input, output, output], detached: true });
+    const marked = `export ORCA_TERMINAL_HANDLE=term_$$; ${command}`;
+    const stdio: [number, number, number] = [input, output, output];
+    child = spawn("bash", ["-c", marked], { cwd, stdio, detached: true });
   } else if (process.env.FAKE_ORCA_DIRECT) {
     const launchFile = command.match(/'([^']*launch\.json)'/)?.[1] as string;
     const launch = JSON.parse(readFileSync(launchFile, "utf8"));
@@ -130,14 +212,12 @@ if (sub === "create") {
   }
   reply({ ok: true, result: { terminal: { handle } } });
 } else if (sub === "list") {
-  const terminals = handles()
+  meanwhile("on-list.sh");
+  const terminals = everyTerminal()
     .filter((handle) => !existsSync(join(dir, `${handle}.json.closed`)))
-    .map((handle) => ({
-      handle,
-      ...JSON.parse(readFileSync(join(dir, `${handle}.json`), "utf8")),
-    }))
+    .map((handle) => ({ handle, ...terminal(handle) }))
     .filter(({ worktree }) => worktree === flag("--worktree"))
-    .map(({ handle, title }) => ({ handle, title }));
+    .map(({ handle, title, pid }) => ({ handle, title, verdict: alive(pid) ? "live" : "exited" }));
   reply({ ok: true, result: { terminals } });
 } else if (!existsSync(state) || existsSync(`${state}.closed`)) {
   reply({ ok: false, error: { code: "terminal_handle_stale" } });

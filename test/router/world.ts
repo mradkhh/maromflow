@@ -372,7 +372,21 @@ export async function world(options: WorldOptions = {}) {
       .map((line) => JSON.parse(line) as string[]);
   };
 
+  /** Runs the real CLI, as the human does. */
+  function cli(...args: string[]): Promise<{ code: number | null; out: string }> {
+    const command = here("../../src/cli.ts");
+    const child = spawn(process.execPath, [command, ...args, "--config-dir", configDir]);
+    let out = "";
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding("utf8").on("data", (chunk: string) => {
+        out += chunk;
+      });
+    }
+    return new Promise((resolve) => child.on("close", (code) => resolve({ code, out })));
+  }
+
   const made = {
+    cli,
     github,
     root,
     configDir,

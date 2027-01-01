@@ -135,7 +135,7 @@ export function publicText(
     .replaceAll(homedir(), "~");
 }
 
-async function worktrees(checkout: string): Promise<{ path: string; branch?: string }[]> {
+export async function worktrees(checkout: string): Promise<{ path: string; branch?: string }[]> {
   const list = await gitOk(["-C", checkout, "worktree", "list", "--porcelain", "-z"]);
   const found: { path: string; branch?: string }[] = [];
   for (const line of list.split("\0")) {
