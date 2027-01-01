@@ -232,7 +232,7 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     w.onGitHub("main", { ".gitignore": "node_modules\n" });
     w.script(workers(`${cached} || exit 9\n${commit("fixed.txt", "Fixed.")}`));
     w.ticket(1);
-    await run(w, published(w), 0);
+    const router = await run(w, published(w), 0);
 
     expect(rounds(w)).toContain("publish 1");
     expect(w.terminals()).toHaveLength(3);
@@ -241,6 +241,10 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     const homes = [...new Set(w.runs(1).map((run) => run.launch.env.HOME))];
     expect(homes).toHaveLength(6);
     expect(homes[0]).toBe(join(w.configDir, "jobs", "1", "cache"));
+    // The Job stays with its pull request: only the cache is left, and no copy of it.
+    expect(homes.filter((home) => existsSync(home))).toEqual([homes[0]]);
+    w.github.merge(w.github.pulls[0]?.number as number);
+    await router.tick();
     // The Job is done: neither the cache nor a copy of it is left.
     expect(homes.filter((home) => existsSync(home))).toEqual([]);
   });
