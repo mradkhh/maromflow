@@ -45,6 +45,8 @@ jobs:
           echo secret | sudo install -m 640 -g "$(id -gn)" /dev/stdin /var/lib/maromflow-test/private
       - run: pnpm check
         env:
+          # The tests start Node many times: what it has compiled once is kept for the next start.
+          NODE_COMPILE_CACHE: /tmp/node-compile-cache
           MAROMFLOW_REQUIRE_SANDBOX: "1"
           MAROMFLOW_TEST_OUTSIDE: /opt/maromflow-test
           MAROMFLOW_TEST_PRIVATE: /var/lib/maromflow-test/private
