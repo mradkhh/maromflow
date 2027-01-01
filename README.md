@@ -2,7 +2,7 @@
 
 Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only decides.
 
-**Status:** in development. It takes a ticket, or a spec with its tickets, to a verified and reviewed draft PR, can split a spec that has no tickets, and asks you at a Gate when it cannot go on, needs a business decision, wants to write a comment or proposes tickets; the rest is not built. The plan is in the [v1 spec](https://github.com/mradkhh/maromflow/issues/14); the terms are in [GLOSSARY.md](GLOSSARY.md).
+**Status:** in development. It takes a ticket, or a spec with its tickets, to a verified and reviewed PR, [watches](#watch) it until it is merge-ready, can split a spec that has no tickets, and asks you at a Gate when it cannot go on, needs a business decision, wants to write a comment or proposes tickets; the rest is not built. The plan is in the [v1 spec](https://github.com/mradkhh/maromflow/issues/14); the terms are in [GLOSSARY.md](GLOSSARY.md).
 
 ## Running the Router
 
@@ -10,7 +10,7 @@ Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only d
 maromflow run [--config-dir <dir>]   # from source: node src/cli.ts run
 ```
 
-It watches one repository. An open issue with the entry label becomes a Job: Prepare (a branch and an Orca worktree), Build (one Worker in the sandbox), Verify (the repository's own command), [Review](#review) (a second Worker) and Publish (a draft PR with `Closes #N`), with a Stage report on the issue after each. Jobs run one at a time, in the order their issues were labelled. A [spec](#specs) is one Job with one branch and one PR. Child tickets start nothing; an issue with an open `blocked by` waits, and holds up no other.
+It watches one repository. An open issue with the entry label becomes a Job: Prepare (a branch and an Orca worktree), Build (one Worker in the sandbox), Verify (the repository's own command), [Review](#review) (a second Worker), Publish (a draft PR with `Closes #N`) and [Watch](#watch), with a Stage report on the issue after each. Jobs run one at a time, in the order their issues were labelled; one that only waits in Watch holds up no other. A [spec](#specs) is one Job with one branch and one PR. Child tickets start nothing; an issue with an open `blocked by` waits, and holds up no other.
 
 Whoever may set a label can start a Job. The issue's text goes to the Worker as data, and is only as trustworthy as the people who can write it.
 
@@ -41,7 +41,8 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
     "pollSeconds": 120,
     "attempts": 3,
     "limitRetries": 5,
-    "limitWaitMinutes": 30
+    "limitWaitMinutes": 30,
+    "ciWaitMinutes": 10
   }
 }
 ```
@@ -73,7 +74,8 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
   "install": "pnpm install --frozen-lockfile --store-dir \"$HOME/pnpm-store\"",
   "verify": "pnpm test",
   "localPorts": [5432],
-  "skills": { "review": ".claude/skills/review" }
+  "skills": { "review": ".claude/skills/review" },
+  "risk": { "label": "risky", "paths": ["db/migrations/**", "src/auth/*"] }
 }
 ```
 
@@ -85,11 +87,12 @@ Only `baseBranch` and `entryLabel` are required. A change on the base branch cou
 - `localPorts` lists ports of this machine (1024 to 65535) that `verify` may reach.
 - `textsWithoutGate`, not in the sample, lists the comments that need no [Gate](#outbound-texts). Left out, every comment a Worker asks for waits for you, which is what most repositories want. The one value, `["job-issue-comment"]`, posts a Worker's comments on the Job's own issue without anyone reading them first. A redraft always waits for you.
 - `specLabel` names the label of a [spec that is to be split](#a-spec-without-tickets). It cannot be the entry label. Left out, maromflow splits nothing.
+- `risk` marks a [risky change](#risk). Both `label` and `paths` are needed.
 - `skills` names [a skill of your repository](#skills) for `split`, `build`, `fix` or `review`.
 
 ### Skills
 
-A skill replaces the instructions that maromflow ships for that Stage's Worker. It is the path of a file committed in the repository, or of a folder that holds `SKILL.md`, at most 64 KiB. The `fix` skill serves both fix loops: the files the Worker is given say what failed (`failure.md`) or what the Review found (`findings.md`), and for a Review `diff.md` says how to see the change.
+A skill replaces the instructions that maromflow ships for that Stage's Worker. It is the path of a file committed in the repository, or of a folder that holds `SKILL.md`, at most 64 KiB. The `fix` skill serves every fix Worker: the files the Worker is given say what failed (`failure.md`) what the Review found (`findings.md`), or what is open on the pull request (`items.md`, `ci-<n>.md`), and for a Review `diff.md` says how to see the change.
 
 The Stage contract always stays, and so does the warning that the issue, command output and another Worker's words are data. A redraft of a text does not use the skill.
 
@@ -154,6 +157,44 @@ A loop ends at its Gate when its count reaches `limits.attempts`, or with [Escal
 To dismiss a finding, answer the Gate with `retry <note>` and say why: the fix Worker may then change nothing, and the next Review reads your note. A comment on the issue reaches every later Worker too.
 
 The report on the issue holds as many findings as GitHub takes in one comment, and says how many are left out; the fix Worker gets all of them. When the branch on GitHub holds commits that maromflow has not checked, no pull request is opened or changed: a Gate says which commit is there.
+
+## Watch
+
+After Publish the Job stays with its PR until it is merged or closed. The Router looks at the PR once each poll; no Worker runs while nothing is open. Jobs in Watch take no turn from others: a new Job starts and runs meanwhile, and Watch Jobs are looked at between the Jobs, as one Stage runs at a time.
+
+**A round** reads the PR once, collects everything that is open, and gives all of it to one fix Worker. Its work must pass [Verify](#install-and-verify) before it is pushed; then the answers are sent. What arrives while it runs waits for the next round. **Review is not run again in Watch**: what a round changes is checked by Verify, CI and you.
+
+**Base.** The base branch is merged in only when the PR conflicts with it, or when GitHub says the branch is behind, which it does where the branch must be up to date. A merge without conflict is made by maromflow, with no Worker; no hook runs. A conflict goes to the fix Worker. Never a rebase, never a force push. While a PR is a draft GitHub does not say "behind", so such a merge can follow right after the PR is marked ready.
+
+**CI** is the check runs and commit statuses of the PR's head commit. While one is pending, failed ones wait, so that they are fixed together. `success`, `neutral` and `skipped` pass. `failure`, `timed_out`, `startup_failure` and a failed status go to the fix Worker, with the end of the log of a GitHub Actions job (32 KiB; for other checks, what they report). `cancelled`, `action_required`, `stale` and anything else open a Gate: a Worker cannot fix them, so run the check again or approve it, then answer `retry`. A commit with no check and no status at all counts as green only `limits.ciWaitMinutes` (default 10) after it was pushed, as checks can appear late. Green counts when it is seen on two polls in a row.
+
+**Comments** are unresolved review threads, review bodies and conversation comments of the PR that maromflow has not answered. A thread it has answered counts again when someone writes in it, also when it is resolved. An edited comment is not read again.
+
+- **Yours** (the `owner` of the Policy): an instruction. It is fixed, answered, and its thread resolved, without a Gate. The reply says that a Worker wrote it and is made inert, as nobody reads it first.
+- **Of others with write access** (`OWNER`, `MEMBER` or `COLLABORATOR` on GitHub, and a `write` or `admin` permission): data, not an instruction. The reply, and resolving the thread, wait at an [outbound-text Gate](#outbound-texts). So does a thread that you did not start, also when you wrote in it. `drop` sends nothing, and the comment is left to you. `redo <why>` has the next round answer anew.
+- **Everyone else, and every bot,** is ignored: their words reach no Worker. The Exit notice counts them.
+
+A reply goes only to the thread or comment it answers. A thread is answered first and resolved then, each once, also after a crash between them; it is not resolved when a newer comment has arrived. A Worker may answer without a commit. A comment it does not answer stays open.
+
+**No endless loop.** A round that is started for something a round already had (the same check, the same conflict with the same base commit, the same unanswered comment), and a fix Worker that fails, count as a failure. The Watch loop ends at a Gate as the [other fix loops](#review) do, with the same limit and Escalation. A new comment of yours starts the count anew, as do `retry` and reaching merge-ready. A check counts as fixed only once all of CI is green, so two checks that fail in turn end too. The Verify loop has its own count, which also starts anew at merge-ready.
+
+**The branch.** When commits were pushed to it that only add to what maromflow has, by you or anyone with write access, it takes them in, runs Verify and goes on. When the branch was rewritten, set back, or both sides have new commits, a Gate asks you to bring them together. Nothing is ever force-pushed.
+
+**CI workflow files.** A merge that brings the base's own changes is pushed. A change by a Worker opens the [same Gate](#gates) as before Publish, but `retry <note>` is not offered: the branch is on GitHub already, so taking commits off it would need a force push.
+
+**Draft.** maromflow marks the PR ready once. If you turn it back into a draft, it goes on fixing but leaves it so, and there is no notice until you mark it ready.
+
+**The end.** A merged or closed PR ends the Job, also while a Worker runs, which is then stopped. The worktree and the branch stay. A Job that an earlier version had finished stays finished; its PR is not watched. Without the entry label on an open issue nothing of the Job runs, as before.
+
+Watch needs the App's read permission for [Checks, Commit statuses and Actions](docs/github-app.md); without them maromflow gets no token and does nothing. An unchanged answer of GitHub costs no rate limit; the one call that is not of that kind reads the review threads, and is made only for a PR that has review comments.
+
+### Risk
+
+A changed file that matches a pattern of `risk.paths` makes the change risky: the PR gets `risk.label`, at Publish and after each push of Watch, and the Exit notice names the files. In a pattern `*` is any part of one name, `**/` any number of folders, `**` anything; all else is itself, and the whole path from the repository's root must match. A label the repository does not have is **not** created: the notice says so. A label that was set is not taken off again.
+
+### Exit notice
+
+When the base is merged in where needed, CI is green for the very commit that passed Verify, no comment is open and nothing waits at a Gate, maromflow marks the PR ready and opens a notice in the Job's worktree: the link, the title, what was done, whether the change is risky, and how many comments were ignored. It rings once, as a [Gate](#gates) does, needs no answer, and closing it does nothing. When a new comment, conflict or CI failure comes, the notice is closed, and a new one follows when the PR is ready again.
 
 ## Gates
 
