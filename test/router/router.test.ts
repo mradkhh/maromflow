@@ -79,7 +79,14 @@ describe.concurrent("the Router", { timeout: 60_000 }, () => {
     // The Router's own token can only read.
     expect(w.github.tokenRequests).toContainEqual(
       expect.objectContaining({
-        permissions: { contents: "read", issues: "read", pull_requests: "read" },
+        permissions: {
+          contents: "read",
+          issues: "read",
+          pull_requests: "read",
+          actions: "read",
+          checks: "read",
+          statuses: "read",
+        },
       }),
     );
     expect(router.log()).not.toMatch(/ghs_|sk-ant/);

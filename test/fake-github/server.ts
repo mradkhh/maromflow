@@ -11,7 +11,53 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 type User = { login: string; type: "User" | "Bot" };
-export type FakeComment = { id: number; html_url: string; body: string; user: User };
+export type FakeComment = {
+  id: number;
+  html_url: string;
+  body: string;
+  user: User;
+  author_association: string;
+  node_id: string;
+  /** Who changed it last, when it was edited. */
+  editor?: User;
+};
+export type FakeRun = {
+  id: number;
+  workflow_id: number;
+  event: string;
+  name: string;
+  path: string;
+  run_number: number;
+  status: string;
+  conclusion: string | null;
+  check_suite_id: number;
+};
+export type FakeCheck = {
+  id: number;
+  name: string;
+  /** One run of a workflow, or the checks of one App. */
+  suite: number;
+  status: "queued" | "in_progress" | "completed" | "waiting" | "requested" | "pending";
+  conclusion: string | null;
+  /** The log of a check of GitHub Actions; without one the check is of another App. */
+  log?: string;
+  summary?: string;
+};
+export type FakeStatus = {
+  context: string;
+  state: "error" | "failure" | "pending" | "success";
+  description?: string;
+};
+export type FakeReview = {
+  id: number;
+  html_url: string;
+  body: string;
+  state: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED" | "PENDING";
+  user: User;
+  author_association: string;
+  node_id: string;
+  editor?: User;
+};
 export type FakePull = {
   number: number;
   node_id: string;
@@ -23,8 +69,19 @@ export type FakePull = {
   head: string;
   base: string;
   user: User;
+  merged?: boolean;
+  labels?: string[];
 };
-export type FakeThread = { id: string; pull: number; path: string; resolved: boolean; user: User };
+export type FakeThread = {
+  id: string;
+  pull: number;
+  path: string;
+  resolved: boolean;
+  /** Who started it. */
+  user: User;
+  /** The first is the one that started it; replies follow. */
+  comments: FakeComment[];
+};
 export type FakeRequest = {
   method: string;
   path: string;
@@ -102,11 +159,28 @@ export async function startFakeGitHub(
   writeFileSync(app.keyFile, privateKey.export({ type: "pkcs1", format: "pem" }), { mode: 0o600 });
   const bot: User = { login: `${app.slug}[bot]`, type: "Bot" };
 
-  const tokens = new Set<string>();
+  /** Each token with the permissions that were asked for it. */
+  const tokens = new Map<string, Record<string, string>>();
   const comments = new Map<number, FakeComment[]>();
   const pulls: FakePull[] = [];
   const threads: FakeThread[] = [];
   const issues = new Map<number, FakeIssue>();
+  const reviews = new Map<number, FakeReview[]>();
+  /** By the commit they are of. */
+  const checks = new Map<string, FakeCheck[]>();
+  const statuses = new Map<string, FakeStatus[]>();
+  /** The workflow runs, by the commit they are of. */
+  const runs = new Map<string, FakeRun[]>();
+  /** Logins whose comments show them as mere contributors, also when they may write. */
+  const contributors = new Set<string>();
+  /** Logins that may write, beside the owner of the tests; and those that may only read. */
+  const writers = new Set<string>();
+  const readers = new Set<string>();
+  /** The labels of the repository, which a pull request or an issue can be given. */
+  const repoLabels = new Set<string>();
+  /** What the host that serves logs was asked, with the login it was sent, if any. */
+  const downloads: { path: string; authorization: string }[] = [];
+  let logHost = "";
   /** A later time for each label, as GitHub's clock would give. */
   let labelled = 0;
   /** Counts the links, for the order of sub-issues. */
@@ -131,6 +205,24 @@ export async function startFakeGitHub(
     /** `Link` headers point at this origin in place of the API's. */
     linkOrigin: undefined as string | undefined,
     graphqlError: undefined as string | undefined,
+    /** A branch must hold the tip of its base before it can be merged, as protection can ask. */
+    requireUpToDate: false,
+    /** GitHub has not worked out yet whether a pull request can be merged. */
+    mergeableUnknown: false,
+    /** The checks that the protection of every branch requires, and those its rules require. */
+    protectedChecks: [] as string[],
+    ruledChecks: [] as string[],
+    /** What reading a branch's protection and rules is refused with. */
+    branchRefused: undefined as number | undefined,
+    /** GraphQL calls that match are answered with a 200 that holds this error. */
+    graphqlFault: undefined as
+      | {
+          message: string;
+          type?: string;
+          headers?: Record<string, string>;
+          matches?: (query: string) => boolean;
+        }
+      | undefined,
     /** Only git requests are answered with a redirect to this origin. */
     redirectGitTo: undefined as string | undefined,
     /** Every POST to the repo is refused like this. */
@@ -200,6 +292,12 @@ export async function startFakeGitHub(
       body: { data: { refused: null }, errors: [{ message }] },
     });
     if (settings.graphqlError) return failed(settings.graphqlError);
+    const fault = settings.graphqlFault;
+    if (fault && (fault.matches?.(query) ?? true)) {
+      const { message, type, headers = {} } = fault;
+      const errors = [{ message, ...(type && { type }) }];
+      return { status: 200, body: { data: null, errors }, headers };
+    }
     if (query.includes("markPullRequestReadyForReview")) {
       const pull = pulls.find((candidate) => candidate.node_id === variables.id);
       if (!pull) return failed("no such pull request");
@@ -214,6 +312,25 @@ export async function startFakeGitHub(
       writes.push(`resolve ${thread.id}`);
       return ok({ resolveReviewThread: { thread: { isResolved: true } } });
     }
+    // GraphQL names a bot without the suffix.
+    const author = (user: User) => ({
+      __typename: user.type,
+      login: user.login.replace("[bot]", ""),
+    });
+    const node = (comment: FakeComment | FakeReview) => ({
+      databaseId: comment.id,
+      body: comment.body,
+      author: author(comment.user),
+      editor: comment.editor ? { login: author(comment.editor).login } : null,
+    });
+    if (query.includes("query Editors")) {
+      const all = [...comments.values(), ...reviews.values()].flat();
+      const nodes = (variables.ids as string[]).map((id) => {
+        const found = all.find((one) => one.node_id === id);
+        return found ? node(found) : null;
+      });
+      return ok({ nodes });
+    }
     const all = threads.filter((thread) => thread.pull === variables.number);
     const start = Number(variables.after ?? 0);
     const end = start + settings.pageSize;
@@ -221,16 +338,11 @@ export async function startFakeGitHub(
       id: thread.id,
       isResolved: thread.resolved,
       path: thread.path,
+      line: 1,
+      root: { nodes: thread.comments.slice(0, 1).map(node) },
       comments: {
-        nodes: [
-          {
-            author: {
-              __typename: thread.user.type,
-              // GraphQL names a bot without the suffix.
-              login: thread.user.login.replace("[bot]", ""),
-            },
-          },
-        ],
+        totalCount: thread.comments.length,
+        nodes: thread.comments.slice(-100).map(node),
       },
     }));
     const pageInfo = { hasNextPage: end < all.length, endCursor: String(end) };
@@ -249,14 +361,16 @@ export async function startFakeGitHub(
       if (!validJwt(bearer)) return denied;
       tokenRequests.push(body);
       const token = `ghs_${randomBytes(18).toString("hex")}`;
-      tokens.add(token);
+      tokens.set(token, (body.permissions ?? {}) as Record<string, string>);
       const expires_at = new Date(Date.now() + 3_600_000).toISOString();
       return { status: 201, body: { token, expires_at } };
     }
     if (!tokens.has(bearer)) return denied;
-    if (path === "/graphql") {
-      return graphql(body.query as string, body.variables as Record<string, unknown>);
-    }
+    const may = tokens.get(bearer) as Record<string, string>;
+    const forbidden: Answer = {
+      status: 403,
+      body: { message: "Resource not accessible by integration" },
+    };
 
     if (settings.failWith && method === "POST") {
       const { status, headers } = settings.failWith;
@@ -268,11 +382,163 @@ export async function startFakeGitHub(
       return { status, body: { message: "unavailable" }, headers };
     }
 
+    if (path === "/graphql") {
+      return graphql(body.query as string, body.variables as Record<string, unknown>);
+    }
+
     const prefix = `/repos/${repository}`;
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return missing;
     const rest = path.slice(prefix.length);
 
     if (rest === "") return { status: 200, body: { default_branch: defaultBranch } };
+
+    const permission = rest.match(/^\/collaborators\/([^/]+)\/permission$/);
+    if (permission) {
+      const login = decodeURIComponent(permission[1] as string);
+      const role =
+        login === "octo-owner"
+          ? "admin"
+          : writers.has(login)
+            ? "write"
+            : readers.has(login)
+              ? "read"
+              : "none";
+      return { status: 200, body: { permission: role } };
+    }
+    const checkRuns = rest.match(/^\/commits\/([0-9a-f]+)\/check-runs$/);
+    if (checkRuns) {
+      if (!may.checks) return forbidden;
+      const sha = checkRuns[1] as string;
+      const all = (checks.get(sha) ?? []).map(({ log, summary, suite, ...run }) => ({
+        ...run,
+        head_sha: sha,
+        check_suite: { id: suite },
+        details_url:
+          log === undefined
+            ? `https://ci.example/run/${run.id}`
+            : `${url}/${repository}/actions/runs/1/job/${run.id}`,
+        app: { slug: log === undefined ? "other-ci" : "github-actions" },
+        output: { title: null, summary: summary ?? null, text: null },
+      }));
+      const found = page(all, at);
+      return { ...found, body: { total_count: all.length, check_runs: found.body } };
+    }
+    if (rest === "/actions/runs") {
+      if (!may.actions) return forbidden;
+      const sha = at.searchParams.get("head_sha") ?? "";
+      const all = (runs.get(sha) ?? []).map((run) => ({ ...run, head_sha: sha }));
+      const found = page(all, at);
+      return { ...found, body: { total_count: all.length, workflow_runs: found.body } };
+    }
+    const branch = rest.match(/^\/(rules\/)?branches\/(.+)$/);
+    if (branch) {
+      const refused = settings.branchRefused;
+      if (refused) return { status: refused, body: { message: "refused" } };
+      const name = decodeURIComponent(branch[2] as string);
+      if (!branchHead(name)) return missing;
+      if (branch[1]) {
+        const required_status_checks = settings.ruledChecks.map((context) => ({ context }));
+        const rules = settings.ruledChecks.length
+          ? [{ type: "required_status_checks", parameters: { required_status_checks } }]
+          : [];
+        return page(rules, at);
+      }
+      const contexts = settings.protectedChecks;
+      const required_status_checks = {
+        contexts,
+        checks: contexts.map((context) => ({ context, app_id: null })),
+        enforcement_level: contexts.length ? "non_admins" : "off",
+      };
+      const enabled = contexts.length > 0;
+      const protection = { enabled, required_status_checks };
+      return { status: 200, body: { name, protected: enabled, protection } };
+    }
+    const combined = rest.match(/^\/commits\/([0-9a-f]+)\/status$/);
+    if (combined) {
+      if (!may.statuses) return forbidden;
+      const all = statuses.get(combined[1] as string) ?? [];
+      const found = page(
+        all.map((one) => ({ description: null, target_url: null, ...one })),
+        at,
+      );
+      // As GitHub does it: "pending" also when there is no status at all.
+      const state = all.some((one) => one.state === "failure" || one.state === "error")
+        ? "failure"
+        : all.length === 0 || all.some((one) => one.state === "pending")
+          ? "pending"
+          : "success";
+      return { ...found, body: { state, statuses: found.body, total_count: all.length } };
+    }
+    const logs = rest.match(/^\/actions\/jobs\/(\d+)\/logs$/);
+    if (logs) {
+      if (!may.actions) return forbidden;
+      const found = [...checks.values()].flat().find((run) => run.id === Number(logs[1]));
+      if (found?.log === undefined) return missing;
+      return { status: 302, body: "", headers: { location: `${logHost}/logs/${found.id}?sig=s` } };
+    }
+    const repoLabel = rest.match(/^\/labels\/([^/]+)$/);
+    if (repoLabel && method === "GET") {
+      const name = decodeURIComponent(repoLabel[1] as string).toLowerCase();
+      const found = [...repoLabels].find((label) => label.toLowerCase() === name);
+      return found ? { status: 200, body: { name: found } } : missing;
+    }
+    const labelled_ = rest.match(/^\/issues\/(\d+)\/labels$/);
+    if (labelled_) {
+      const number = Number(labelled_[1]);
+      const target = pulls.find((pull) => pull.number === number);
+      if (!target) return missing;
+      target.labels ??= [];
+      if (method === "GET")
+        return page(
+          target.labels.map((name) => ({ name })),
+          at,
+        );
+      for (const name of body.labels as string[]) {
+        // As GitHub does it: a label that the repository does not have is made in passing.
+        repoLabels.add(name);
+        if (!target.labels.includes(name)) target.labels.push(name);
+        writes.push(`label #${number} ${name}`);
+      }
+      return { status: 200, body: target.labels.map((name) => ({ name })) };
+    }
+    const onePull = rest.match(/^\/pulls\/(\d+)$/);
+    if (onePull && method === "GET") {
+      const found = pulls.find((pull) => pull.number === Number(onePull[1]));
+      return found ? { status: 200, body: shapeFullPull(found) } : missing;
+    }
+    const lineComments = rest.match(/^\/pulls\/(\d+)\/comments$/);
+    if (lineComments && method === "GET") {
+      const number = Number(lineComments[1]);
+      const all = threads
+        .filter((thread) => thread.pull === number)
+        .flatMap((thread) =>
+          thread.comments.map((comment, index) => ({
+            ...comment,
+            path: thread.path,
+            ...(index > 0 && { in_reply_to_id: thread.comments[0]?.id }),
+          })),
+        );
+      return page(all, at);
+    }
+    const reply = rest.match(/^\/pulls\/(\d+)\/comments\/(\d+)\/replies$/);
+    if (reply && method === "POST") {
+      // Only a comment that started a thread can be replied to.
+      const thread = threads.find(
+        (one) => one.pull === Number(reply[1]) && one.comments[0]?.id === Number(reply[2]),
+      );
+      if (!thread) return missing;
+      if (tooLong(body.body)) return tooLongAnswer;
+      const made = addReply(thread, bot, body.body as string);
+      writes.push(`reply ${thread.id}`);
+      return { status: 201, body: made };
+    }
+    const reviewList = rest.match(/^\/pulls\/(\d+)\/reviews(?:\/(\d+))?$/);
+    if (reviewList && method === "GET") {
+      const list = reviews.get(Number(reviewList[1])) ?? [];
+      if (reviewList[2] === undefined) return page(list, at);
+      const found = list.find((review) => review.id === Number(reviewList[2]));
+      return found ? { status: 200, body: found } : missing;
+    }
 
     const ref = rest.match(/^\/git\/ref\/heads\/(.+)$/);
     if (ref) {
@@ -390,6 +656,7 @@ export async function startFakeGitHub(
       const owner = repository.split("/")[0];
       const shape = (pull: FakePull) => ({
         ...pull,
+        labels: (pull.labels ?? []).map((name) => ({ name })),
         head: { ref: pull.head },
         base: { ref: pull.base },
       });
@@ -487,27 +754,114 @@ export async function startFakeGitHub(
     issue.events.push({ event: "labeled", created_at, label: { name } });
   }
 
-  function addComment(issue: number, user: User, body: string): FakeComment {
+  const association = (user: User) =>
+    contributors.has(user.login)
+      ? "CONTRIBUTOR"
+      : user.login === "octo-owner"
+        ? "OWNER"
+        : writers.has(user.login) || readers.has(user.login)
+          ? "COLLABORATOR"
+          : "NONE";
+
+  function made(user: User, body: string, at: string): FakeComment {
     const id = ++ids;
-    const comment = { id, html_url: `${url}/${repository}/issues/${issue}#${id}`, body, user };
+    const html_url = `${url}/${repository}/${at}#${id}`;
+    const node_id = `C_${id}`;
+    return { id, node_id, html_url, body, user, author_association: association(user) };
+  }
+
+  function addReply(thread: FakeThread, user: User, body: string): FakeComment {
+    const comment = made(user, body, `pull/${thread.pull}`);
+    thread.comments.push(comment);
+    return comment;
+  }
+
+  function shapeFullPull(pull: FakePull) {
+    const headSha = branchHead(pull.head) as string;
+    const baseSha = branchHead(pull.base) as string;
+    let conflicts = false;
+    let behind = false;
+    if (pull.state === "open" && headSha && baseSha) {
+      try {
+        hostGit(bare, "merge-tree", "--write-tree", headSha, baseSha);
+      } catch {
+        conflicts = true;
+      }
+      try {
+        hostGit(bare, "merge-base", "--is-ancestor", baseSha, headSha);
+      } catch {
+        behind = true;
+      }
+    }
+    const mergeable = settings.mergeableUnknown ? null : !conflicts;
+    // A draft says "draft" and nothing about being behind.
+    const state = settings.mergeableUnknown
+      ? "unknown"
+      : conflicts
+        ? "dirty"
+        : pull.draft
+          ? "draft"
+          : behind && settings.requireUpToDate
+            ? "behind"
+            : "clean";
+    return {
+      ...pull,
+      labels: (pull.labels ?? []).map((name) => ({ name })),
+      merged: pull.merged ?? false,
+      mergeable,
+      mergeable_state: state,
+      head: { ref: pull.head, sha: headSha },
+      base: { ref: pull.base, sha: baseSha },
+    };
+  }
+
+  function addComment(issue: number, user: User, body: string): FakeComment {
+    const comment = made(user, body, `issues/${issue}`);
     const list = comments.get(issue) ?? [];
     comments.set(issue, [...list, comment]);
     return comment;
+  }
+
+  /** A check run of a commit; it replaces one of the same name in the same suite. */
+  function addCheck(sha: string, check: Partial<FakeCheck> & { name: string }): FakeCheck {
+    const one: FakeCheck = {
+      id: ++ids,
+      suite: 1,
+      status: "completed",
+      conclusion: "success",
+      ...check,
+    };
+    const others = (checks.get(sha) ?? []).filter(
+      (other) => other.name !== one.name || other.suite !== one.suite,
+    );
+    checks.set(sha, [...others, one]);
+    return one;
+  }
+
+  function addReview(
+    pull: number,
+    user: User,
+    body: string,
+    state: FakeReview["state"] = "COMMENTED",
+  ): FakeReview {
+    const review = { ...made(user, body, `pull/${pull}`), state };
+    reviews.set(pull, [...(reviews.get(pull) ?? []), review]);
+    return review;
   }
 
   function addPull(
     pull: Pick<FakePull, "head" | "base" | "title" | "body" | "draft" | "user">,
   ): FakePull {
     const number = 100 + pulls.length;
-    const made: FakePull = {
+    const opened: FakePull = {
       ...pull,
       number,
       node_id: `PR_${number}`,
       html_url: `${url}/${repository}/pull/${number}`,
       state: "open",
     };
-    pulls.push(made);
-    return made;
+    pulls.push(opened);
+    return opened;
   }
 
   async function read(request: IncomingMessage): Promise<Buffer> {
@@ -656,6 +1010,25 @@ export async function startFakeGitHub(
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
+  // Logs are served by another host, as GitHub does it.
+  const logServer = createServer((request, response) => {
+    const path = request.url ?? "";
+    downloads.push({ path, authorization: request.headers.authorization ?? "" });
+    const id = Number(path.match(/^\/logs\/(\d+)/)?.[1]);
+    const found = [...checks.values()].flat().find((run) => run.id === id);
+    response.writeHead(found?.log === undefined ? 404 : 200, { "content-type": "text/plain" });
+    if (found?.log?.startsWith("BROKEN")) {
+      // The connection drops in the middle.
+      response.write(found.log);
+      setTimeout(() => response.destroy(), 20);
+      return;
+    }
+    response.end(found?.log ?? "");
+  });
+  logServer.keepAliveTimeout = 0;
+  await new Promise<void>((resolve) => logServer.listen(0, "127.0.0.1", resolve));
+  logHost = `http://127.0.0.1:${(logServer.address() as AddressInfo).port}`;
+
   return {
     url,
     apiUrl: `${url}/api`,
@@ -683,16 +1056,76 @@ export async function startFakeGitHub(
     idOf,
     label,
     issue: (number: number) => issues.get(number) as FakeIssue,
-    addThread(pull: number, user: User, resolved = false): FakeThread {
-      const thread = { id: `T_${++ids}`, pull, path: "file.txt", resolved, user };
+    addThread(pull: number, user: User, resolved = false, body = "Change this."): FakeThread {
+      const thread = { id: `PRRT_${++ids}`, pull, path: "file.txt", resolved, user, comments: [] };
       threads.push(thread);
+      addReply(thread, user, body);
       return thread;
+    },
+    addReply,
+    addReview,
+    runs,
+    contributors,
+    /** An edit of a comment or a review, as someone who may write can do it. */
+    edit(comment: FakeComment | FakeReview, by: User, body: string): void {
+      comment.body = body;
+      comment.editor = by;
+    },
+    checks,
+    statuses,
+    writers,
+    readers,
+    repoLabels,
+    downloads,
+    addCheck,
+    /**
+     * A run of a workflow with the checks of its jobs, each in a check suite of its own, as
+     * GitHub does it. A re-run of a job is `addCheck` with the run's suite.
+     */
+    addRun(
+      sha: string,
+      run: Partial<FakeRun> & { checks?: (Partial<FakeCheck> & { name: string })[] } = {},
+    ): FakeRun {
+      const { checks: jobs = [], ...given } = run;
+      const earlier = [...runs.values()].flat();
+      const workflow_id = given.workflow_id ?? 1;
+      const made: FakeRun = {
+        id: ++ids,
+        workflow_id,
+        event: "pull_request",
+        name: `CI ${workflow_id}`,
+        path: `.github/workflows/${workflow_id}.yml`,
+        run_number: earlier.filter((one) => one.workflow_id === workflow_id).length + 1,
+        status: "completed",
+        conclusion: "success",
+        check_suite_id: ++ids,
+        ...given,
+      };
+      runs.set(sha, [...(runs.get(sha) ?? []), made]);
+      for (const job of jobs) addCheck(sha, { log: "", ...job, suite: made.check_suite_id });
+      return made;
+    },
+    /** Merges the pull request, as the button on GitHub does. */
+    merge(number: number): void {
+      const pull = pulls.find((candidate) => candidate.number === number) as FakePull;
+      const head = branchHead(pull.head) as string;
+      const tree = hostGit(bare, "merge-tree", "--write-tree", pull.base, head);
+      const commit = hostGit(bare, "commit-tree", tree, "-p", pull.base, "-p", head, "-m", "merge");
+      hostGit(bare, "update-ref", `refs/heads/${pull.base}`, commit);
+      pull.state = "closed";
+      pull.merged = true;
+      for (const [, closes] of pull.body.matchAll(/^Closes #(\d+)$/gm)) {
+        const issue = issues.get(Number(closes));
+        if (issue) issue.state = "closed";
+      }
     },
     /** The next request that matches is carried out, and its answer never arrives. */
     loseAnswer(matches: (request: FakeRequest) => boolean): void {
       lose.push(matches);
     },
     async close(): Promise<void> {
+      logServer.closeAllConnections();
+      await new Promise((resolve) => logServer.close(resolve));
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
       rmSync(root, { recursive: true, force: true });

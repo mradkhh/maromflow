@@ -18,12 +18,15 @@ import { baseBranches } from "./base.ts";
 import type { Issue } from "./brief.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { askedWait, explain, isRateLimit, isTokenError } from "./errors.ts";
+import { dropFolders } from "./folders.ts";
 import { closeGate, keepTerminal, resume } from "./gate.ts";
-import { advanceJob, dropFolders } from "./job.ts";
+import { advanceJob } from "./job.ts";
 import { lockRouter } from "./lock.ts";
+import { closeNotice } from "./notice.ts";
 import { branchName, publicText } from "./stages.ts";
 import { type Gate, type JobState, jobNumbers, readJob, saveJob } from "./state.ts";
 import { sendUnsent } from "./unsent.ts";
+import { isIdle, look } from "./watch.ts";
 
 /** How often the answer of an open Gate is looked for. Only the disk is read. */
 const ANSWER_CHECK_MS = 2000;
@@ -82,7 +85,15 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     apiUrl,
     { ...policy.app, key: readPrivateKey(policy.app.keyFile) },
     { owner, name },
-    { contents: "read", issues: "read", pull_requests: "read" },
+    {
+      contents: "read",
+      issues: "read",
+      pull_requests: "read",
+      // CI of the pull requests, and the logs of what failed.
+      actions: "read",
+      checks: "read",
+      statuses: "read",
+    },
   );
   const base = baseBranches(github, policy.checkout, `${gitUrl}/${policy.repository}.git`);
 
@@ -146,7 +157,10 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     await closeGate(orcaBin, configDir, policy.checkout, job.issue, gate);
     // The drafts stay only while the Job may open this Gate again.
     if (!job.hold) await removeDrafts(draftsOf(gate));
-    if (job.status === "stopped") await dropFolders({ configDir, log }, job);
+    if (job.status === "stopped") {
+      await closeNotice({ orcaBin, configDir, policy }, job);
+      await dropFolders({ configDir, log }, job);
+    }
     log(`#${job.issue}: the Gate was answered: ${answer.answer}`);
   }
 
@@ -207,8 +221,26 @@ export async function runRouter(options: RouterOptions): Promise<void> {
   const readable = (jobs: Map<number, JobState | "unreadable">) =>
     [...jobs.values()].filter((job) => job !== "unreadable");
 
-  /** The Job that is under way, or else a new one for the issue that was labelled first. */
-  async function nextJob(config: RepoConfig): Promise<[JobState, ListedIssue] | undefined> {
+  const watchContext = (job: JobState, config: RepoConfig) => ({
+    configDir,
+    policy,
+    config,
+    github,
+    base,
+    outbox: jobOutbox(job),
+    orcaBin,
+    log,
+    now: () => clock.now(),
+  });
+
+  /**
+   * The Job that is under way, or else a new one for the issue that was labelled first. `watch`:
+   * the pull requests are looked at first, which is done once each poll.
+   */
+  async function nextJob(
+    config: RepoConfig,
+    watch: boolean,
+  ): Promise<[JobState, ListedIssue] | undefined> {
     const query = new URLSearchParams({
       state: "open",
       labels: config.entryLabel,
@@ -223,6 +255,14 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     // none. The Gates have their terminals by now.
     await forEach(local, (job) => takeAnswer(job, listed(job), config));
     await forEach(local, (job) => endHold(job, listed(job), config));
+    if (watch) {
+      const watched = local.filter((job) => job.watch && job.status === "open");
+      await forEach(watched, async (job) => {
+        await look(watchContext(job, config), job, listed(job));
+        // A Gate that the look opened has its terminal at once.
+        await showGate(job);
+      });
+    }
     await forEach(local, send);
     const open: [JobState, ListedIssue][] = [];
     const ready: ListedIssue[] = [];
@@ -234,7 +274,9 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       if (job) {
         if (job.gate) note(subject, `#${issue.number} waits for your answer at a Gate`);
         else if (job.hold) note(subject, `#${issue.number} is on Hold`);
-        else if (job.status === "open") open.push([job, issue]);
+        else if (job.status === "open" && !isIdle(job)) open.push([job, issue]);
+        else if (job.status === "open")
+          note(subject, `#${issue.number}: its pull request is watched`);
         else note(subject, `#${issue.number}: its Job is ${job.status}`);
         continue;
       }
@@ -283,6 +325,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
 
   /** One poll, and all the work that can be done after it. */
   async function poll(): Promise<void> {
+    let watch = true;
     while (!signal.aborted) {
       if (!(await orcaRunning(orcaBin))) {
         note("orca", "Orca is closed; waiting for it");
@@ -293,7 +336,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       // Before GitHub is asked anything, which a limit may refuse for a long time.
       await forEach(readable(localJobs()), showGate);
       const config = await repoConfig();
-      const next = await nextJob(config);
+      const next = await nextJob(config, watch);
+      watch = false;
       if (!next) return;
       const [job, issue] = next;
       const context = {
@@ -311,6 +355,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         scriptLauncher: options.scriptLauncher,
         signal,
         log,
+        now: () => clock.now(),
       };
       if ((await advanceJob(context, job, clock)) === "wait") return;
     }

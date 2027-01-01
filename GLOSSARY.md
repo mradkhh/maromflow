@@ -32,6 +32,18 @@ _Avoid_: output, handoff file
 One thing a Review wants changed before the Job may be published; the Job's branch is published only when none is open.
 _Avoid_: issue, comment, remark
 
+**Watch**:
+The Stage of a Job from its pull request until that is merged or closed.
+_Avoid_: monitoring, follow-up
+
+**Round**:
+One turn of Watch: all that is open on the pull request is collected, and one fix Worker deals with it.
+_Avoid_: cycle, iteration
+
+**Merge-ready**:
+Of a pull request: the base is merged in where needed, CI is green for the verified commit, and no comment is open.
+_Avoid_: done, finished, green
+
 **Hold**:
 A Job whose entry label was removed: it stops at the next Stage boundary and resumes there when the label returns.
 _Avoid_: pause, cancel

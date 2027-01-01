@@ -231,7 +231,7 @@ export async function world(options: WorldOptions = {}) {
   /** The terminals of Gates. What the program shows is read, and lines are typed into it. */
   const gates = () =>
     opened()
-      .filter((terminal) => terminal.input !== undefined)
+      .filter((terminal) => terminal.command.includes(" 'gate' "))
       .map(({ handle, file, pid, title, worktree, command, input, output }) => ({
         handle: handle as string,
         title: title as string,
@@ -251,6 +251,17 @@ export async function world(options: WorldOptions = {}) {
           process.kill(-pid, "SIGHUP");
           writeFileSync(`${file}.closed`, "");
         },
+      }));
+
+  /** The terminals of Exit notices, and what each shows. */
+  const notices = () =>
+    opened()
+      .filter((terminal) => terminal.command.includes(" 'notice' "))
+      .map(({ file, title, command, output }) => ({
+        title: title as string,
+        command: command as string,
+        closed: () => existsSync(`${file}.closed`),
+        shown: () => readFileSync(output, "utf8"),
       }));
 
   /** The latest Gate terminal, once its program waits for a line. */
@@ -350,6 +361,7 @@ export async function world(options: WorldOptions = {}) {
     terminals,
     gates,
     gate,
+    notices,
     answer,
     brief,
     runs: runsOf,

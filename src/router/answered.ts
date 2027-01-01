@@ -37,32 +37,51 @@ function again(job: JobState, stage: StageName): void {
 /** Queues the approved texts, and keeps what a fresh Worker is to redraft. */
 function takeTexts(configDir: string, job: JobState, gate: TextGate): void {
   const decisions = readDecisions(configDir, job.issue, gate);
-  const texts = gate.texts.map(({ target, text, reason, replyTo }, index) => ({
+  const all = gate.texts.map(({ target, text, reason, replyTo, item }, index) => ({
     target,
     text,
     reason,
     ...(replyTo !== undefined && { replyTo }),
+    ...(item && { item }),
     decision: decisions[index] ?? { answer: "drop" as const },
+    index,
   }));
+  // An answer on the pull request that is sent back is left to the next round of Watch.
+  const { watch } = job;
+  for (const { item, decision } of all) {
+    if (!item || !watch) continue;
+    if (decision.answer === "redo") {
+      const { reason, draft } = decision;
+      watch.redo = { ...watch.redo, [item.key]: { reason, draft } };
+    } else {
+      watch.handled[item.key] = item.upTo;
+      delete watch.redo?.[item.key];
+    }
+  }
+  const texts = all.filter(({ item, decision }) => !item || decision.answer === "approve");
   job.outgoing = [
     ...(job.outgoing ?? []),
-    ...texts.flatMap(({ decision, ...asked }, index) =>
+    ...texts.flatMap(({ decision, index, ...asked }) =>
       decision.answer === "approve"
         ? [
             {
               ...asked,
               text: decision.text,
               from: gate.stage,
-              stage: textStage(gate, index),
-              attempt: gate.attempt,
+              stage: asked.item
+                ? `watch.${asked.item.kind}-${asked.item.upTo}`
+                : textStage(gate, index),
+              attempt: asked.item ? 1 : gate.attempt,
+              ...(asked.item && { approved: true as const }),
             },
           ]
         : [],
     ),
   ];
+  const plain = texts.filter(({ item }) => !item).map(({ index: _, ...text }) => text);
   // A redraft of the same round may wait already: this Gate then asked about a refused text.
   const earlier = job.redraft;
-  if (!earlier && !texts.some(({ decision }) => decision.answer === "redo")) {
+  if (!earlier && !plain.some(({ decision }) => decision.answer === "redo")) {
     if (gate.blocked !== undefined) {
       const { blocked: summary, redrafted } = gate;
       job.blocked = { summary, ...(redrafted && { redrafted }) };
@@ -76,7 +95,7 @@ function takeTexts(configDir: string, job: JobState, gate: TextGate): void {
   );
   const blocked = gate.blocked ?? earlier?.blocked ?? job.blocked?.summary;
   delete job.blocked;
-  job.redraft = { texts: [...kept, ...texts], ...(blocked !== undefined && { blocked }) };
+  job.redraft = { texts: [...kept, ...plain], ...(blocked !== undefined && { blocked }) };
   again(job, gate.stage);
 }
 

@@ -41,3 +41,15 @@ export class UnseenTicket extends Error {
     this.index = index;
   }
 }
+
+/** The reply was posted, and then its thread could not be resolved. `cause` says why. */
+export class UnresolvedThread extends Error {
+  constructor(url: string, cause: unknown) {
+    super(
+      `The reply was posted on ${url}, but its thread could not be resolved: ` +
+        `${(cause as Error).message}`,
+      { cause },
+    );
+    this.name = "UnresolvedThread";
+  }
+}

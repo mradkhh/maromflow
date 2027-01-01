@@ -81,7 +81,7 @@ if (sub === "create") {
   const stdio = ["ignore", log, log] as ["ignore", number, number];
   let child: ReturnType<typeof spawn>;
   let pty: { input: string; output: string } | undefined;
-  if (command.includes(" 'gate' ")) {
+  if (command.includes(" 'gate' ") || command.includes(" 'notice' ")) {
     pty = { input: join(dir, `in-${process.pid}`), output: join(dir, `out-${process.pid}`) };
     execFileSync("mkfifo", [pty.input]);
     // Open for both ends, so that the program's input does not end while it runs.

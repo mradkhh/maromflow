@@ -176,10 +176,71 @@ export function createGitHubClient(
     return page;
   }
 
+  /**
+   * The end of a file that the API answers with a redirect to another host, such as a job's log.
+   * That one redirect is followed, without the token, and no further one.
+   */
+  async function download(path: string, tail: number): Promise<{ text: string; cut: boolean }> {
+    const used = await token();
+    const headers = {
+      authorization: `Bearer ${used}`,
+      "user-agent": "maromflow",
+      "x-github-api-version": API_VERSION,
+    };
+    const first = await fetch(`${apiUrl}${path}`, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(30_000),
+      headers,
+    });
+    await first.body?.cancel();
+    const location = first.headers.get("location");
+    if (first.status !== 302 || !location) {
+      throw new GitHubError(first.status, `GitHub GET ${path} answered ${first.status}`);
+    }
+    const url = new URL(location);
+    const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) {
+      throw new Error("the log is not offered over https");
+    }
+    const file = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(60_000) });
+    if (!file.ok || !file.body) {
+      await file.body?.cancel();
+      // Not a `GitHubError`, and without the address, which is a signed one.
+      throw new Error(`the download answered ${file.status}`);
+    }
+    // Of any size, as only the end is kept; the time limit ends one that never does.
+    let end = Buffer.alloc(0);
+    let cut = false;
+    try {
+      for await (const chunk of file.body) end = Buffer.concat([end, chunk]).subarray(-tail);
+    } catch {
+      cut = true;
+    }
+    return { text: end.toString("utf8"), cut };
+  }
+
   return {
     token,
     request,
     repoPath,
+    download,
+
+    /** Drops the answers kept for GETs whose address holds `part`, which is not asked again. */
+    forget(part: string): void {
+      for (const url of seen.keys()) if (url.includes(part)) seen.delete(url);
+    },
+
+    /** `pollList` for an answer that holds its list in the field `key`. */
+    async pollItems<T>(path: string, key: string): Promise<T[]> {
+      const items: T[] = [];
+      let url: string | undefined = `${apiUrl}${path}`;
+      while (url !== undefined) {
+        const page: Omit<Page, "etag"> = await conditional(inApi(url));
+        items.push(...((page.data as Record<string, T[]>)[key] ?? []));
+        url = page.next;
+      }
+      return items;
+    },
 
     /** `request` for a GET that is repeated: an unchanged answer costs no rate limit. */
     async poll<T>(path: string): Promise<T> {
@@ -220,10 +281,16 @@ export function createGitHubClient(
 
     async graphql<T>(query: string, variables: object): Promise<T> {
       const { data, headers } = await authed("POST", `${apiUrl}/graphql`, { query, variables });
-      const result = data as { data?: T; errors?: { message: string }[] };
+      const result = data as { data?: T; errors?: { message: string; type?: string }[] };
       if (result.errors?.length || result.data === undefined) {
-        const reasons = result.errors?.map((error) => error.message).join("; ");
-        throw new GitHubError(200, `GitHub GraphQL failed: ${reasons}`, headers);
+        const reasons = result.errors?.map((error) => error.message).join("; ") ?? "no data";
+        // GraphQL says with a 200 what REST says with a status.
+        const limited =
+          result.errors?.some((error) => error.type === "RATE_LIMITED") ||
+          headers.get("x-ratelimit-remaining") === "0" ||
+          /rate limit/i.test(reasons);
+        const status = limited ? 429 : /something went wrong/i.test(reasons) ? 502 : 200;
+        throw new GitHubError(status, `GitHub GraphQL failed: ${reasons}`, headers);
       }
       return result.data;
     },

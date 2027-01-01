@@ -20,6 +20,7 @@ import { type baseBranches, baseRef } from "./base.ts";
 import {
   type BriefTicket,
   type BriefTickets,
+  type BriefWatch,
   brief,
   type Failure,
   type Issue,
@@ -30,6 +31,8 @@ import { readSkill } from "./skill.ts";
 import { type JobState, jobDir, readJob, type Spec, type StageName, saveJob } from "./state.ts";
 import { takeOut } from "./takeout.ts";
 import { numbered, readTickets, type SubIssue, subIssues, type Tickets } from "./tickets.ts";
+import { checkRisk, update } from "./watch-push.ts";
+import type { Round } from "./watch-state.ts";
 
 export interface StageContext {
   configDir: string;
@@ -47,6 +50,8 @@ export interface StageContext {
   scriptLauncher: string | undefined;
   signal: AbortSignal;
   log: (line: string) => void;
+  /** The time, as the Router's clock has it. */
+  now: () => number;
 }
 
 export type Ended =
@@ -80,7 +85,7 @@ export type Ended =
    */
   | {
       kind: "rejected";
-      loop: "verify" | "review";
+      loop: "verify" | "review" | "watch";
       /** A Review gave it: it is kept also when Orca or the Router is going away. */
       verdict?: true;
       why: string;
@@ -249,7 +254,7 @@ function builtTwice(context: StageContext, tickets: SubIssue[]): Stop | undefine
   for (const { number } of tickets) {
     const own = readJob(context.configDir, number);
     if (!own || own.status === "stopped") continue;
-    const what = own.status === "done" ? "has its pull request" : "is under way";
+    const what = own.status === "done" || own.watch ? "has its pull request" : "is under way";
     return {
       kind: "stop",
       why:
@@ -419,6 +424,7 @@ type Instructions = {
   skill?: Skill;
   split?: true;
   tickets?: BriefTickets;
+  watch?: BriefWatch;
 };
 
 /**
@@ -530,7 +536,8 @@ async function choose(
     }
   }
   const { escalation } = policy;
-  const failures = (job.failed ? job.verifyFailures : job.findings && job.reviewFailures) ?? 0;
+  const other = job.findings ? job.reviewFailures : job.watch?.round && job.watch.failures;
+  const failures = (job.failed ? job.verifyFailures : other) ?? 0;
   // A redraft is no attempt of the loop.
   if (stage === "fix" && !job.redraft && escalation && failures >= escalation.after) {
     context.log(`#${job.issue}: Escalation: the fix Worker is run as ${escalation.model}`);
@@ -576,6 +583,9 @@ async function runWorker(
     const found = await gitOk(["-C", policy.checkout, "merge-base", base, branch]);
     review = { base: found.trim() };
   }
+  const { watch } = job;
+  const round = stage === "fix" && !job.redraft ? watch?.round : undefined;
+  const items = round?.items.map(({ id }) => id);
   const tickets =
     stage === "split" ? undefined : await ticketsOf(context, job, ticket, given.listed);
   if (tickets && "kind" in tickets) return { ended: tickets };
@@ -590,7 +600,9 @@ async function runWorker(
       ...(skill && { skill }),
       ...(given.review === "split" && { split: true as const }),
       ...(tickets && { tickets }),
+      ...(round && { watch: watchBrief(job, round) }),
     }),
+    ...(items && { items }),
     model: choice.model,
     ...(choice.effort !== undefined && { effort: choice.effort }),
     ...(given.review && { review: given.review }),
@@ -601,6 +613,14 @@ async function runWorker(
         saveJob(context.configDir, job);
       },
     }),
+    ...(round &&
+      watch && {
+        // As for a ticket: a Worker that is done is not run again.
+        landing: (result: StageResult, start: string, head: string) => {
+          watch.landing = { result, start, head };
+          saveJob(context.configDir, job);
+        },
+      }),
     ...(config.install !== undefined && {
       install: {
         command: config.install,
@@ -620,7 +640,10 @@ async function runWorker(
     signal: context.signal,
   });
   // The branch did not take them, whatever was saved.
-  if (outcome.status !== "done") delete job.spec?.landing;
+  if (outcome.status !== "done") {
+    delete job.spec?.landing;
+    delete job.watch?.landing;
+  }
   if (outcome.notDeleted) log(`#${job.issue}: could not delete ${outcome.notDeleted}`);
   if (outcome.status !== "done" && outcome.ref) {
     log(`#${job.issue}: its commits are kept at ${outcome.ref}`);
@@ -634,12 +657,30 @@ async function runWorker(
     // A fix Worker that fails counts against its loop, unless it could not run at all, or it was
     // only to redraft texts.
     const ran = outcome.reason !== "error" && outcome.reason !== "launch";
-    const fixing = stage === "fix" && !job.redraft && (failure || job.findings) && ran;
+    const fixing = stage === "fix" && !job.redraft && (failure || job.findings || round) && ran;
     if (!fixing) return { ended: { kind: "failed", why, detail } };
-    return { ended: { kind: "rejected", loop: failure ? "verify" : "review", why, detail } };
+    const loop = failure ? "verify" : job.findings ? "review" : "watch";
+    return { ended: { kind: "rejected", loop, why, detail } };
   }
   const { result, commits, start } = outcome;
   return { result, commits, start };
+}
+
+/** The round as the fix Worker reads it, with the logs that were saved for it. */
+function watchBrief(job: JobState, round: Round): BriefWatch {
+  const logs = round.checks.map(({ name, log }) => {
+    let text = "(the log is no longer there)";
+    try {
+      text = readFileSync(log, "utf8");
+    } catch {}
+    return { name, text };
+  });
+  const redo = round.items.flatMap((item) => {
+    const back = job.watch?.redo?.[item.key];
+    return back ? [{ id: item.id, ...back }] : [];
+  });
+  const { items, conflict, markers } = round;
+  return { items, logs, redo, conflict, markers };
 }
 
 /**
@@ -695,6 +736,7 @@ async function work(
   const { summary } = result;
   // The Worker has ended; what follows is saved with it, or not at all.
   delete job.spec?.landing;
+  delete job.watch?.landing;
   // Until the ticket is built, these are unfinished work on the branch.
   if (job.spec && ticket !== undefined && commits.length > 0) {
     job.spec.partial = [...new Set([...(job.spec.partial ?? []), ticket])];
@@ -709,12 +751,20 @@ async function work(
   // did not pass, or what there was to do is done already.
   const dismissed = stage === "fix" && job.note !== undefined && !job.note.had;
   const unchanged = commits.length === 0;
-  if (unchanged && !dismissed && !redraft) {
+  // In Watch an answer can take no commit, and whatever is left as it was is counted there.
+  const round = stage === "fix" && !redraft && !failure ? job.watch?.round : undefined;
+  if (unchanged && !dismissed && !redraft && !round) {
     const why = "The Worker ended without a commit.";
     if (stage !== "fix" || !(failure || job.findings)) return { kind: "failed", why };
     return { kind: "rejected", loop: failure ? "verify" : "review", why };
   }
   delete job.redraft;
+  const { watch } = job;
+  if (stage === "fix" && !redraft && watch?.round) {
+    watch.round.worked = true;
+    const said = (result.answers ?? []).map(({ item, reply }) => [item, reply]);
+    watch.answers = { ...watch.answers, ...Object.fromEntries(said) };
+  }
   if (redraft?.blocked !== undefined) {
     return { kind: "ask", ...(texts && { texts }), blocked: redraft.blocked, ...redrafted };
   }
@@ -876,8 +926,23 @@ async function fix(context: StageContext, job: JobState): Promise<Ended> {
   // Only texts are asked of it; a failure on record is for the Verify that follows.
   if (job.redraft) return work(context, job, "fix");
   const noteWaits = job.note !== undefined && !job.note.had;
-  if (!job.failed && !job.findings && !noteWaits) {
+  const { watch } = job;
+  const round = watch?.round && !watch.round.worked;
+  if (!job.failed && !job.findings && !noteWaits && !round) {
     return { kind: "done", report: "No failure is on record.", next: "verify" };
+  }
+  const landing = watch?.landing;
+  if (watch && landing) {
+    // The Router stopped between the branch taking a Worker's commits and saving that.
+    const { start, head, result } = landing;
+    const checkout = context.policy.checkout;
+    const branch = `refs/heads/${job.branch}`;
+    if (await gitAsk(["-C", checkout, "merge-base", "--is-ancestor", head, branch])) {
+      const range = ["-C", checkout, "rev-list", `${start}..${head}`];
+      const commits = (await gitOk(range)).split("\n").filter(Boolean);
+      return work(context, job, "fix", undefined, undefined, { result, commits });
+    }
+    delete watch.landing;
   }
   // A fix Worker's commits can be on the branch although maromflow stopped before it saved that.
   if (!noteWaits && (await movedOn(context, job))) {
@@ -899,7 +964,9 @@ async function fix(context: StageContext, job: JobState): Promise<Ended> {
     ? "after a failed check"
     : job.findings
       ? "after the Review"
-      : "at the owner's request";
+      : watch?.round
+        ? "in Watch"
+        : "at the owner's request";
   const ended = await work(context, job, "fix", failure);
   // The description of the pull request starts with Build's, which is no longer the whole truth.
   if (ended.kind === "done" && ended.summary !== undefined) {
@@ -938,6 +1005,14 @@ async function takeOutWorkflows(context: StageContext, job: JobState, files: str
 }
 
 async function verify(context: StageContext, job: JobState): Promise<Ended> {
+  const ended = await runVerify(context, job);
+  // Of a Job in Watch only Verify stands before the push: its Review is over.
+  // A fix is more than a merge of the base, so its notice rings again.
+  if (ended.kind === "rejected") delete job.watch?.quiet;
+  return ended.kind === "done" && job.watch ? { ...ended, next: "publish" } : ended;
+}
+
+async function runVerify(context: StageContext, job: JobState): Promise<Ended> {
   const { install, verify: command, localPorts } = context.config;
   if (install === undefined && command === undefined) {
     job.verified = await tip(context, job);
@@ -970,6 +1045,7 @@ const tip = async (context: StageContext, job: JobState) =>
   (await gitOk(["-C", context.policy.checkout, "rev-parse", `refs/heads/${job.branch}`])).trim();
 
 async function publish(context: StageContext, job: JobState): Promise<Ended> {
+  if (job.watch) return update(context, job);
   if (job.verified === undefined || (await tip(context, job)) !== job.verified) {
     const report = "The branch is not at a commit that passed Verify, so Verify runs again.";
     return { kind: "done", report, next: "verify" };
@@ -1018,7 +1094,18 @@ async function publish(context: StageContext, job: JobState): Promise<Ended> {
     // Every ticket that is built and still a ticket of the spec.
     closes: [job.issue, ...(job.spec?.built ?? []).filter((n) => job.spec?.tickets.includes(n))],
   });
-  return { kind: "done", report: `Draft pull request: ${pull.url}` };
+  job.watch = {
+    pull: pull.number,
+    url: pull.url,
+    title: context.issue.title.slice(0, 200),
+    head: job.verified,
+    since: context.now(),
+    handled: {},
+    tried: [],
+  };
+  // A pull request that is closed already is the Router's to see at the next look.
+  const risk = pull.state === "open" ? await checkRisk(context, job, job.watch) : "";
+  return { kind: "done", report: `Draft pull request: ${pull.url}${risk}` };
 }
 
 /** Says in the pull request what its branch holds of tickets that it does not close. */
@@ -1045,7 +1132,13 @@ export const STAGES: Record<
   verify: { title: "Verify", run: verify, next: "review" },
   review: { title: "Review", run: review, next: "publish" },
   fix: { title: "Fix", run: fix, next: "verify" },
-  publish: { title: "Publish", run: publish, next: "done" },
+  publish: { title: "Publish", run: publish, next: "watch" },
+  // The Router looks at the pull request itself, once each poll; no Stage runs.
+  watch: {
+    title: "Watch",
+    run: async () => ({ kind: "done", report: "Nothing to do.", next: "watch" }),
+    next: "watch",
+  },
 };
 
 /** A branch name that is safe whatever the title holds. */

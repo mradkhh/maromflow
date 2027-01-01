@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Answer, readAnswer, removeAnswer } from "../gate/answer.ts";
-import { plain, terminalTitle } from "../gate/text.ts";
+import { plain, STAGE_TITLES, terminalTitle } from "../gate/text.ts";
 import { orcaTerminals } from "../worker/orca.ts";
 import { quote } from "../worker/quote.ts";
 import { readWorkerFile } from "../worker/worker-file.ts";
@@ -40,6 +40,24 @@ export interface Stopped {
   noNote?: true | undefined;
   worktree?: string | undefined;
   checkout: string;
+}
+
+/** Says on the issue that the Job waits at its Gate, with `why`, which must be fit to be public. */
+export function sayWaiting(
+  job: JobState,
+  gate: Gate,
+  why: string,
+  forIssue: (t: string) => string,
+) {
+  const text =
+    `**maromflow** ${STAGE_TITLES[gate.stage]}: waiting for you at a Gate\n\n${why}\n\n` +
+    "Answer in the Gate terminal in Orca.";
+  const report = {
+    stage: `${gate.stage}.gate-${gate.id.slice(0, 8)}`,
+    attempt: Math.max(job.attempt, 1),
+    text: forIssue(text),
+  };
+  job.unsent = [...(job.unsent ?? []), report];
 }
 
 /** Names the ticket on a Gate that comes from its Build. */
@@ -143,6 +161,12 @@ export function resume(job: JobState, stage: StageName, note?: Note): void {
   job.limitHits = 0;
   job.outages = 0;
   delete job.notBefore;
+  if (job.watch) {
+    job.watch.failures = 0;
+    job.watch.tried = [];
+    delete job.watch.errors;
+    delete job.watch.green;
+  }
   if (note) {
     // A new note does not undo what an earlier one still has to do.
     const { takeOut, tookOut } = job.note ?? {};
