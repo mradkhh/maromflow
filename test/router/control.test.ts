@@ -44,11 +44,21 @@ const unlabelled = (w: World) => w.github.writes.filter((write) => write.startsW
 const left = (w: World, issue = 1) =>
   processesWith(`MAROMFLOW_STAGE=${join(w.configDir, "jobs", String(issue), "stages")}`);
 
-/** Polls, also while Stages run. */
-async function polls(router: Router, done: () => boolean | undefined, most = 8) {
-  for (let poll = 0; poll < most && !done(); poll++) await router.poll();
-  await until(done);
+/**
+ * Polls, also while Stages run, until `done`. The clock is moved again and again: a Router that is
+ * under load can be in a poll as it is moved, which then starts no next one.
+ */
+async function polls(router: Router, done: () => boolean | undefined) {
+  for (let poll = 0; !done(); poll++) {
+    if (poll > 200) throw new Error("waited too long");
+    await router.poll(2 * MINUTES);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 }
+
+/** How often GitHub was asked for the issue of #1 alone. */
+const looks = (w: World) =>
+  w.github.requests.filter(({ path }) => path.endsWith("/issues/1")).length;
 
 /** A Router whose Build of #1 waits. */
 async function building(options: Parameters<typeof world>[0] = {}) {
@@ -120,6 +130,8 @@ describe.concurrent("maromflow stop", { timeout: 120_000 }, () => {
     expect((await w.cli("stop", "one")).code).toBe(2);
     expect((await w.cli("stop")).code).toBe(2);
 
+    // Stopped, so that it saves nothing over what is written here.
+    await router.stop();
     const file = join(w.configDir, "jobs", "1", "state.json");
     writeFileSync(file, JSON.stringify({ ...jobOf(w, 1), status: "done" }));
     const over = await w.cli("stop", "1");
@@ -580,12 +592,17 @@ describe.concurrent("a closed issue", { timeout: 120_000 }, () => {
     const { w, router } = await building();
     const issue = w.github.issue(1);
     for (let time = 0; time < 2; time++) {
+      let seen = looks(w);
       Object.assign(issue, { state: "closed", gone: 404 });
-      await router.poll(2 * MINUTES);
+      await polls(router, () => looks(w) > seen);
       expect(left(w)).not.toEqual([]);
       delete issue.gone;
       issue.state = "open";
-      await router.poll(2 * MINUTES);
+      seen = looks(w);
+      // The label is off, so that the issue is asked for again, and found.
+      w.github.unlabel(1, ENTRY);
+      await polls(router, () => looks(w) > seen);
+      w.github.label(1, ENTRY);
     }
     expect(jobOf(w, 1).status).toBe("open");
     release(w);
@@ -608,8 +625,7 @@ describe.concurrent("a closed issue", { timeout: 120_000 }, () => {
     w.github.settings.outage = { status: 404, matches };
     w.github.unlabel(1, ENTRY);
     Object.assign(w.github.issue(1), { gone: 404 });
-    for (let poll = 0; poll < 4; poll++) await router.poll(2 * MINUTES);
-    expect(refused).toBeGreaterThan(0);
+    await polls(router, () => refused >= 2);
     expect(jobOf(w, 1).status).toBe("open");
     expect(left(w)).not.toEqual([]);
   });
