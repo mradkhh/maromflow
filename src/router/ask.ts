@@ -5,6 +5,7 @@ import { GitHubError } from "../outbox/github.ts";
 import { splitText } from "../worker/split.ts";
 import type { OutboundText } from "../worker/stage-result.ts";
 import { explain, isTransient } from "./errors.ts";
+import { ticketOf } from "./gate.ts";
 import { type StageContext, worktreeOf } from "./stages.ts";
 import type { GateText, JobState, Pending } from "./state.ts";
 
@@ -103,7 +104,14 @@ export async function openPendingGate(context: StageContext, job: JobState): Pro
   const { stage, attempt, question, split, texts = [], blocked, redrafted } = pending;
   const id = randomUUID();
   const worktree = await worktreeOf(policy.checkout, job.branch);
-  const base = { id, stage, attempt, title: issue.title, ...(worktree && { worktree }) };
+  const base = {
+    id,
+    stage,
+    attempt,
+    title: issue.title,
+    ...(worktree && { worktree }),
+    ...ticketOf(job, stage),
+  };
   if (question) {
     job.gate = { ...base, kind: "business-question", question };
   } else if (split) {

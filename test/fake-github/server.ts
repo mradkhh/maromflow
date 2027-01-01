@@ -45,6 +45,8 @@ export type FakeIssue = {
   repository?: string;
   /** Who made it; the owner of the tests when none is given. */
   user?: User;
+  /** How many more listings of the repository's issues leave it out. */
+  unlisted?: number;
   /** Its place among the sub-issues of its parent: the order in which they were linked. */
   position?: number;
   created_at: string;
@@ -120,6 +122,8 @@ export async function startFakeGitHub(
     /** A cap below GitHub's own, to make paging happen with few items. */
     pageSize: 100,
     rejectPush: false,
+    /** For how many listings a new issue is not yet in the list of issues, as GitHub may lag. */
+    listingLag: 0,
     /** Git requests are accepted and never answered. */
     stallGit: false,
     /** Every git or API request is answered with a redirect to this origin. */
@@ -283,6 +287,7 @@ export async function startFakeGitHub(
         .filter(
           (entry) =>
             !entry.repository &&
+            !(at.searchParams.has("creator") && entry.unlisted && entry.unlisted-- > 0) &&
             (!at.searchParams.has("creator") ||
               entry.user?.login === at.searchParams.get("creator")) &&
             (state === "all" || entry.state === state) &&
@@ -300,6 +305,7 @@ export async function startFakeGitHub(
         title: body.title as string,
         body: body.body as string,
         user: bot,
+        unlisted: settings.listingLag,
       });
       writes.push(`issue #${number}`);
       return { status: 201, body: shapeIssue(made) };
@@ -446,7 +452,16 @@ export async function startFakeGitHub(
   }
 
   function shapeIssue(issue: FakeIssue) {
-    const { parent, blockedBy, events, labels, repository: other, position, ...rest } = issue;
+    const {
+      parent,
+      blockedBy,
+      events,
+      labels,
+      repository: other,
+      position,
+      unlisted,
+      ...rest
+    } = issue;
     const children = childrenOf(issue.number);
     const open = blockedBy.filter((number) => issues.get(number)?.state !== "closed");
     return {

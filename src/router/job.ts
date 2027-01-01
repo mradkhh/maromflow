@@ -2,7 +2,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { kindName } from "../gate/text.ts";
-import { OutboxRefusal } from "../outbox/index.ts";
+import { OutboxRefusal, UnseenTicket } from "../outbox/index.ts";
 import { removeTree } from "../worker/clone.ts";
 import { orcaRunning } from "../worker/orca.ts";
 import { ask, openPendingGate } from "./ask.ts";
@@ -16,6 +16,9 @@ import { numbered } from "./tickets.ts";
 // One Job's work may meet an outage this often while polling still works, before the Job stops at a
 // Gate. With the growing waits that is some eight hours.
 import { MAX_OUTAGE_WAIT_MS, MAX_OUTAGES } from "./unsent.ts";
+
+/** How often a ticket that is not seen is looked for again before the owner is asked. */
+const MAX_LOOKS = 3;
 
 /** "finished": the Job needs no Stage now: it is done or stopped, or waits for the owner. */
 export async function advanceJob(
@@ -66,12 +69,15 @@ export async function advanceJob(
     if (isRateLimit(error) || isTokenError(error)) throw error;
   };
 
+  let ticketBuilt = false;
   while (!signal.aborted) {
     if (job.status !== "open" || job.gate || job.hold) return "finished";
     if (job.notBefore !== undefined && clock.now() < job.notBefore) return "wait";
     if (job.report) {
+      const ofTicket = job.stage === "build" && job.spec !== undefined;
       try {
         await sendReport(context, job, job.report);
+        ticketBuilt ||= ofTicket;
       } catch (error) {
         passOn(error);
         if (isTransient(error) && backOff(error)) return "wait";
@@ -85,19 +91,37 @@ export async function advanceJob(
       continue;
     }
     if (job.creating) {
+      const { creating } = job;
       try {
-        await createTickets(context, job, job.creating);
+        await createTickets(context, job, creating);
         job.outages = 0;
       } catch (error) {
         passOn(error);
         if (isTransient(error) && backOff(error)) return "wait";
+        let why = "maromflow could not create the tickets on GitHub.";
         // Nothing is undone, and "retry" goes on from what GitHub has.
-        const why = "maromflow could not create the tickets on GitHub.";
+        let then = "Answer `retry` to go on: what is there is not created again.";
+        if (error instanceof UnseenTicket) {
+          creating.looks = (creating.looks ?? 0) + 1;
+          log(`#${job.issue}: ${error.message}; look ${creating.looks} of ${MAX_LOOKS}`);
+          if (creating.looks <= MAX_LOOKS) {
+            job.notBefore = clock.now() + policy.pollMs * 2 ** (creating.looks - 1);
+            save();
+            return "wait";
+          }
+          const { title } = creating.tickets[error.index] ?? { title: "" };
+          why =
+            `maromflow sent ticket ${error.index + 1}, "${title}", to GitHub, got no answer, and ` +
+            "does not see it there. It may exist all the same.";
+          then =
+            "Look for it in the repository. If it is there, add it to this spec as a sub-issue. " +
+            "Then answer `retry`: maromflow looks once more, and creates what it does not find.";
+          creating.trying = false;
+          creating.unsure = true;
+          delete creating.looks;
+        }
         noteTried(job, `${STAGES[job.stage].title} ${job.attempt}: ${why}`);
-        await stop({
-          why: `${why}\n\nAnswer \`retry\` to go on: what is there is not created again.`,
-          detail: explain(error),
-        });
+        await stop({ why: `${why}\n\n${then}`, detail: explain(error), noNote: true });
       }
       save();
       continue;
@@ -142,6 +166,8 @@ export async function advanceJob(
       save();
       continue;
     }
+    // Back to the poll after a ticket: the spec is read anew, and other Jobs' answers are taken.
+    if (ticketBuilt) return "finished";
     // A Stage starts only while Orca is open. The Router logs that.
     if (!(await orcaRunning(context.orcaBin))) return "wait";
 
@@ -290,12 +316,18 @@ export async function advanceJob(
 async function createTickets(
   context: StageContext,
   job: JobState,
-  { id, attempt, tickets }: NonNullable<JobState["creating"]>,
+  creating: NonNullable<JobState["creating"]>,
 ): Promise<void> {
+  const { id, attempt, tickets } = creating;
   const stage = `split.${id.slice(0, 8)}`;
   const made = await context.outbox.createTickets(
-    { stage, attempt, tickets },
+    { stage, attempt, tickets, made: creating.made ?? [], trying: creating.trying ?? false },
     { send: "tickets", tickets },
+    (progress) => {
+      Object.assign(creating, progress);
+      if (!progress.trying) delete creating.looks;
+      saveJob(context.configDir, job);
+    },
   );
   job.spec = { tickets: made, built: [] };
   const text = `**maromflow** Split: done\n\nCreated the tickets ${numbered(made)}.`;

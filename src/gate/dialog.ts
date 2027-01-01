@@ -31,6 +31,7 @@ import {
   exact,
   FAILURE_HINT,
   failureText,
+  NO_NOTE_HINT,
   ownWords,
   QUESTION_HINT,
   questionText,
@@ -61,6 +62,7 @@ function failure(job: JobState, gate: FailureGate): Dialog {
     take(line) {
       const answer = parseAnswer(line);
       if (answer?.answer !== "retry") return { say: wrap(FAILURE_HINT) };
+      if (gate.noNote && answer.note !== undefined) return { say: wrap(NO_NOTE_HINT) };
       if ((answer.note?.length ?? 0) > MAX_NOTE_CHARS) {
         return { say: wrap(`The note is over ${MAX_NOTE_CHARS} characters. Shorten it.`) };
       }
@@ -219,8 +221,14 @@ function split(gate: SplitGate): Dialog {
         if (rest.length > MAX_NOTE_CHARS) {
           return { say: wrap(`The reason is over ${MAX_NOTE_CHARS} characters. Shorten it.`) };
         }
-        const draft = shown ?? splitText(gate.tickets);
-        return { answer: { answer: "redo", reason: rest, draft } };
+        const plan = read();
+        if ("problem" in plan) {
+          const why =
+            `Not sent: the draft cannot be used. ${plan.problem} ` +
+            "Fix the file, or delete it and answer edit, then redo.";
+          return { say: wrap(why) };
+        }
+        return { answer: { answer: "redo", reason: rest, draft: splitText(plan.tickets) } };
       }
       if (rest) return { say: wrap(SPLIT_HINT) };
       if (word === "edit" || word === "e") {

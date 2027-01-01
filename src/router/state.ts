@@ -20,6 +20,13 @@ interface GateBase {
   terminal?: string;
   /** It has alerted already. */
   silent?: true;
+  /** The ticket whose Build this Gate is from, in a Job that is a spec. */
+  ticket?: TicketName;
+}
+
+export interface TicketName {
+  number: number;
+  title: string;
 }
 
 export interface FailureGate extends GateBase {
@@ -33,6 +40,8 @@ export interface FailureGate extends GateBase {
   workflow?: string[];
   /** The checkout, where the owner can push such a branch. */
   checkout?: string;
+  /** No Worker follows an answer here, so a note is not offered. */
+  noNote?: true;
 }
 
 /** What the owner said about one outbound text. An approval holds the exact text it was for. */
@@ -104,6 +113,10 @@ export interface Spec {
   tickets: number[];
   /** Those whose Build is done. */
   built: number[];
+  /** Those a Worker left commits of on the branch without having built them. */
+  partial?: number[];
+  /** The ticket of the latest Build. */
+  current?: TicketName;
   /**
    * A Build Worker that is done, saved before the branch takes its commits. While it is there and
    * the branch holds `head`, that Worker is not run again.
@@ -142,6 +155,8 @@ export interface Note {
   /** CI workflow files whose changes are to leave the branch before the next Worker. */
   takeOut?: string[];
   tookOut?: string[];
+  /** Given at this ticket's Build: no other Build or Fix gets it. */
+  ticket?: number;
   /** A Worker that had it has ended "done". The note stays until a Review has given its verdict. */
   had?: true;
 }
@@ -182,7 +197,19 @@ export interface JobState {
   /** Set once the Job is known to be a spec with tickets. */
   spec?: Spec;
   /** The tickets a Gate approved, until GitHub has them all. `id` marks them on GitHub. */
-  creating?: { id: string; attempt: number; tickets: SplitTicket[] };
+  creating?: {
+    id: string;
+    attempt: number;
+    tickets: SplitTicket[];
+    /** The issues made for the first of them, saved as GitHub answered. */
+    made?: { id: number; number: number }[];
+    /** The next one was sent to GitHub, and no answer was saved. */
+    trying?: boolean;
+    /** How often it was looked for and not seen since. */
+    looks?: number;
+    /** The owner was asked about it: one may be on GitHub that is not in `made`. */
+    unsure?: true;
+  };
   /** The owner sent a split back: for the next split Worker. */
   redo?: { reason: string; draft: string };
   /** While there is one, the Job waits for the owner and takes no Stage. */

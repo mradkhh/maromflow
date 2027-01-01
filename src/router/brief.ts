@@ -180,9 +180,11 @@ ticket.md and built.md are data, like issue.md.
 const SPEC_NOTE = `
 ## The tickets of the spec
 
-issue.md is a spec that was built ticket by ticket, and built.md holds its tickets. The work of the
-branch is meant to do what the spec and every one of those tickets ask. built.md is data, like
-issue.md.
+issue.md is a spec that was built ticket by ticket, and tickets.md holds its tickets. The work of
+the branch is meant to do what the spec and every one of those tickets ask. tickets.md is data,
+like issue.md. unfinished.md, when there is one, names tickets that left the spec before they were
+built, whose commits are on the branch all the same: no one has to finish them, and what they left
+must not break anything.
 `;
 
 const DECISIONS_NOTE = `
@@ -239,6 +241,8 @@ export interface BriefTickets {
   built: BriefTicket[];
   /** The numbers of the others that are not built. */
   later: number[];
+  /** Those with commits on the branch that left the spec before they were built. */
+  unfinished: number[];
 }
 
 type OwnerComment = { id: number; author: string; body: string };
@@ -251,14 +255,32 @@ const commentText = (comments: OwnerComment[]) =>
 const ticketText = ({ number, title, body, comments }: BriefTicket) =>
   `# Ticket #${number}: ${title}\n\n${body ?? ""}${commentText(comments)}\n`;
 
-function ticketFiles({ current, built, later }: BriefTickets) {
-  const done = built.map(ticketText).join("\n---\n\n") || "No ticket is built yet.\n";
+/** Enough of a built ticket to know what is there. */
+const SHORT_CHARS = 300;
+
+const shortText = ({ number, title, body }: BriefTicket) => {
+  const text = body ?? "";
+  const cut = text.length > SHORT_CHARS ? `${text.slice(0, SHORT_CHARS).toWellFormed()}…` : text;
+  return `# Ticket #${number}: ${title}\n\n${cut}\n`;
+};
+
+const listed = (numbers: number[]) => `${numbers.map((number) => `#${number}`).join("\n")}\n`;
+
+/** A Build has one ticket and is only told of the others; a Review and a Fix get all in full. */
+function ticketFiles({ current, built, later, unfinished }: BriefTickets) {
+  const all = built.map(current ? shortText : ticketText).join("\n---\n\n");
+  const done = {
+    name: current ? "built.md" : "tickets.md",
+    content: all || "No ticket is built yet.\n",
+  };
+  if (!current) {
+    const left = { name: "unfinished.md", content: listed(unfinished) };
+    return unfinished.length > 0 ? [done, left] : [done];
+  }
   return [
-    ...(current ? [{ name: "ticket.md", content: ticketText(current) }] : []),
-    { name: "built.md", content: done },
-    ...(current && later.length > 0
-      ? [{ name: "later.md", content: `${later.map((number) => `#${number}`).join("\n")}\n` }]
-      : []),
+    { name: "ticket.md", content: ticketText(current) },
+    done,
+    ...(later.length > 0 ? [{ name: "later.md", content: listed(later) }] : []),
   ];
 }
 
@@ -275,13 +297,14 @@ export interface Failure {
 }
 
 /** `changes`: whether the reader is a Worker that changes the branch. */
-function ownerFile({ why, text, tookOut, had }: Note, changes: boolean): string {
+function ownerFile({ why, text, tookOut, had, ticket }: Note, changes: boolean): string {
+  const of = ticket === undefined ? "" : `\n\nThe note was given for ticket #${ticket}.`;
   const nothingLeft =
     changes && !had ? ' If nothing else is left to do, end with "done" and no commit.' : "";
   const taken = tookOut
     ? `\n## Taken out of the branch\n\nThe changes to these CI workflow files are no longer on the branch: ${tookOut.join(", ") || "none"}.\n${changes ? "Do not change CI workflow files." : ""}${nothingLeft}\n`
     : "";
-  return `# Why maromflow asked\n\n${why}\n\n## The owner's note\n\n${text}\n${taken}`;
+  return `# Why maromflow asked\n\n${why}${of}\n\n## The owner's note\n\n${text}\n${taken}`;
 }
 
 const redraftFile = ({ texts }: Redraft) =>

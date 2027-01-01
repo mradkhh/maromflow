@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
+import { MAX_PLAN_CHARS } from "./split.ts";
 import { parseStageResult, type ResultKind, type StageResult } from "./stage-result.ts";
 
 export type { StageResult } from "./stage-result.ts";
@@ -47,7 +48,9 @@ export function readStageResult(
   kind?: ResultKind,
 ): { result: StageResult } | { problem: string } {
   try {
-    const text = readWorkerFile(path, MAX_RESULT_BYTES);
+    // A character of a plan can take six bytes, when it is written as an escape.
+    const plan = kind === "split" ? 6 * MAX_PLAN_CHARS : 0;
+    const text = readWorkerFile(path, MAX_RESULT_BYTES + plan);
     if (text === null) return { problem: "there is no file" };
     return parseStageResult(JSON.parse(text), kind);
   } catch (error) {

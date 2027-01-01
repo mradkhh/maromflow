@@ -3,14 +3,14 @@
  * GitHub App key and tokens. It runs on the host, never inside a Worker's sandbox.
  */
 import type { SplitTicket } from "../worker/split.ts";
-import { OutboxRefusal } from "./errors.ts";
+import { OutboxRefusal, UnseenTicket } from "./errors.ts";
 import { gitAsk } from "./git.ts";
 import { createGitHubClient, GitHubError, readPrivateKey } from "./github.ts";
 import { formatMarker, isMarkerWord, type Marker, readMarker } from "./marker.ts";
 import { neutralise } from "./neutralise.ts";
 import { type Pushed, pushBranch } from "./push.ts";
 
-export { OutboxRefusal, type RefusalReason } from "./errors.ts";
+export { OutboxRefusal, type RefusalReason, UnseenTicket } from "./errors.ts";
 export { GitHubError } from "./github.ts";
 export type { Pushed } from "./push.ts";
 
@@ -50,6 +50,9 @@ export type GateAnswer =
   | { send: "comment"; issue: number; text: string }
   | { send: "resolve-thread"; thread: string }
   | { send: "tickets"; tickets: SplitTicket[] };
+
+/** How far the creation of a split's tickets is, for the caller to keep. */
+export type Creation = { made: { id: number; number: number }[]; trying: boolean };
 
 export type Sent = { sent: boolean; url: string };
 export type PullRequest = Sent & { number: number; state: "open" | "closed" };
@@ -370,12 +373,14 @@ export function createOutbox(settings: OutboxSettings) {
        * can be run again after it stopped anywhere. Titles and bodies are sent as approved.
        */
       createTickets(
-        request: Attempt & { tickets: SplitTicket[] },
-        answer?: GateAnswer,
+        request: Attempt & { tickets: SplitTicket[] } & Creation,
+        answer: GateAnswer,
+        /** Keeps the progress: before each issue is sent, and as soon as GitHub has answered. */
+        keep: (progress: Creation) => void,
       ): Promise<number[]> {
         const { stage, attempt, tickets } = request;
         if (
-          answer?.send !== "tickets" ||
+          answer.send !== "tickets" ||
           JSON.stringify(answer.tickets) !== JSON.stringify(tickets)
         ) {
           throw new OutboxRefusal("needs-gate", "tickets need a Gate that approved them");
@@ -384,41 +389,63 @@ export function createOutbox(settings: OutboxSettings) {
           const bot = await github.botLogin();
           const query = new URLSearchParams({ state: "all", creator: bot, per_page: "100" });
           const own = await github.list<ApiIssue>(`${repoPath}/issues?${query}`);
-          const markers = tickets.map((_, index) =>
-            formatMarker({ kind: "ticket", job: id, stage: `${stage}.${index + 1}`, attempt }),
-          );
+          const subPath = `${repoPath}/issues/${issue}/sub_issues`;
+          const linked = await github.list<ApiIssue>(`${subPath}?per_page=100`);
           /** Only what this App made counts: anyone can paste a marker. */
           const existing = (mark: string) =>
-            own.find((found) => {
+            [...own, ...linked].find((found) => {
               const marker =
                 !found.pull_request && found.user?.login === bot
                   ? readMarker(found.body)
                   : undefined;
               return marker !== undefined && formatMarker(marker) === mark;
             });
-          const subPath = `${repoPath}/issues/${issue}/sub_issues`;
-          const linked = await github.list<ApiIssue>(`${subPath}?per_page=100`);
-          const made: ApiIssue[] = [];
+          const made = [...request.made];
+          let { trying } = request;
           for (const [index, { title, body }] of tickets.entries()) {
-            const mark = markers[index] as string;
-            const one =
-              existing(mark) ??
-              (await github.request<ApiIssue>("POST", `${repoPath}/issues`, {
-                title,
-                body: `${mark}\n\n${body}`,
-              }));
-            // By its database id, which is not its number.
-            if (!linked.some((child) => child.id === one.id)) {
-              await github.request("POST", subPath, { sub_issue_id: one.id });
+            let one = made[index];
+            if (!one) {
+              const mark = formatMarker({
+                kind: "ticket",
+                job: id,
+                stage: `${stage}.${index + 1}`,
+                attempt,
+              });
+              let found = existing(mark);
+              // The listing can be behind: what was sent is not sent again on its word.
+              if (!found && trying) throw new UnseenTicket(index);
+              if (!found) {
+                keep({ made, trying: true });
+                try {
+                  found = await github.request<ApiIssue>("POST", `${repoPath}/issues`, {
+                    title,
+                    body: `${mark}\n\n${body}`,
+                  });
+                } catch (error) {
+                  // A refusal made nothing. After anything else, it is not known.
+                  const refused =
+                    error instanceof GitHubError && error.status < 500 && error.status !== 408;
+                  if (refused) keep({ made, trying: false });
+                  throw error;
+                }
+              }
+              one = { id: found.id, number: found.number };
+              made.push(one);
+              trying = false;
+              keep({ made, trying });
             }
-            made.push(one);
+            // By its database id, which is not its number.
+            const { id: issueId } = one;
+            if (!linked.some((child) => child.id === issueId)) {
+              await github.request("POST", subPath, { sub_issue_id: issueId });
+            }
           }
           for (const [index, { blockedBy }] of tickets.entries()) {
             if (blockedBy.length === 0) continue;
             const path = `${repoPath}/issues/${made[index]?.number}/dependencies/blocked_by`;
             const have = await github.list<ApiIssue>(`${path}?per_page=100`);
             for (const other of blockedBy) {
-              const blocker = made[other - 1] as ApiIssue;
+              const blocker = made[other - 1] as Creation["made"][number];
               if (have.some((found) => found.id === blocker.id)) continue;
               await github.request("POST", path, { issue_id: blocker.id });
             }

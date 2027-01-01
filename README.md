@@ -113,9 +113,9 @@ Verify runs in a clone of which nothing is taken back. When `install` fails ther
 
 ## Specs
 
-A labelled issue with sub-issues is a spec. It is one Job, on one branch, with one PR that closes the spec and every ticket it built. Build runs a fresh Worker per ticket, one at a time; each is given the spec, its own ticket, the tickets already on the branch and your comments on them. Then Verify, and a Review of the whole diff against the spec and all its tickets.
+A labelled issue with sub-issues is a spec. It is one Job, on one branch, with one PR that closes the spec and every ticket it built. Build runs a fresh Worker per ticket, one at a time; each is given the spec, its own ticket with your comments on it, and the number, title and start of each ticket already on the branch. After each ticket maromflow reads GitHub anew: answers at other Gates are taken, a closed spec or a removed label stops the Job there, and an edit of the spec reaches the next Worker. Then Verify, and a Review of the whole diff against the spec and all its tickets.
 
-A ticket comes after the tickets that block it (GitHub's `blocked by`), and otherwise in the order of the sub-issues. A ticket that is closed when the Job starts is skipped. The report after each ticket names those built and the next one.
+A ticket comes after the tickets that block it (GitHub's `blocked by`), and otherwise in the order of the sub-issues. A blocker that is built blocks nothing, also when it left the spec. A ticket that is closed when the Job starts is skipped. The report after each ticket names those built and the next one.
 
 A Gate opens, before any Worker is paid for, when maromflow cannot tell what to build:
 
@@ -123,11 +123,12 @@ A Gate opens, before any Worker is paid for, when maromflow cannot tell what to 
 - a ticket is blocked by an open issue that is not a ticket of the spec;
 - an open sub-issue is in another repository;
 - an open ticket has sub-issues of its own;
+- an open ticket has a Job of its own that is under way or has its pull request, as it would be built twice;
 - no ticket is open.
 
-The tickets are read again before each Build, the Review and Publish. **When one was added, closed or taken out of the spec, a Gate says which**; `retry` goes on with the tickets as they are then. Work that is built stays on the branch; the PR no longer closes a ticket that left the spec. A built ticket that is closed changes nothing. An edited title or body counts from the next Worker on: a built ticket is not built again, and the Review judges the branch against the new text.
+The tickets are read again before each Build, the Review and Publish. **When one was added, closed or taken out of the spec, a Gate says which**; `retry` goes on with the tickets as they are then. Work that is built stays on the branch; the PR no longer closes a ticket that left the spec. When a Worker left commits for a ticket that then left the spec before it was built, the Gate, the Review and the PR description name it, and the PR does not close it. A built ticket that is closed changes nothing. An edited title or body counts from the next Worker on: a built ticket is not built again, and the Review judges the branch against the new text.
 
-**A failure never repeats a ticket that is built**, also after `retry`, a Hold, a usage limit or a restart. `limits.attempts` and `limits.limitRetries` count anew for each ticket; the two [fix loops](#review) count over the whole Job. A ticket whose Worker commits nothing has failed: if there is nothing left to do for it, close it on GitHub and answer `retry`, twice (the second Gate says that it was closed).
+**A failure never repeats a ticket that is built**, also after `retry`, a Hold, a usage limit or a restart. `limits.attempts` and `limits.limitRetries` count anew for each ticket; the two [fix loops](#review) count over the whole Job. A note you answer at a Gate of one ticket's Build goes to that ticket's Workers and to the Review, not to the other tickets. Every such Gate names the ticket. A ticket whose Worker commits nothing has failed: if there is nothing left to do for it, close it on GitHub and answer `retry`, twice (the second Gate says that it was closed).
 
 Whether a Job is a spec is decided in Prepare: sub-issues added to a standalone ticket later are not read.
 
@@ -135,7 +136,7 @@ Whether a Job is a spec is decided in Prepare: sub-issues added to a standalone 
 
 GitHub cannot tell such a spec from a standalone ticket, so you say it: a labelled issue that has the `specLabel` of the Repo config and no sub-issues is split. Without the field or the label, an issue without sub-issues is a standalone ticket.
 
-After Prepare, a split Worker proposes up to 20 tickets with a title, a body and which of them block which. It changes nothing on the branch, and a [Gate](#ticket-split) shows you the plan. Once you approve it, the tickets are created as sub-issues of the spec with their `blocked by` links, without the entry label, and the same Job builds them. What is on GitHub already is not created again, also after a crash or a lost answer. When GitHub refuses, a Gate says so, and `retry` creates what is missing.
+After Prepare, a split Worker proposes up to 20 tickets with a title, a body and which of them block which. It changes nothing on the branch, and a [Gate](#ticket-split) shows you the plan. Once you approve it, the tickets are created as sub-issues of the spec with their `blocked by` links, without the entry label, and the same Job builds them. What is on GitHub already is not created again, also after a crash or a lost answer. When an issue was sent and no answer came, maromflow looks for it a few more times, as GitHub's list can lag; then a Gate asks you to look. If the issue is there, make it a sub-issue of the spec; then `retry` creates what is still not found. When GitHub refuses, a Gate says so, and `retry` creates what is missing. These two Gates take no note, and `stop` says which tickets were created already.
 
 ## Review
 
@@ -169,7 +170,7 @@ The Gate is a small program without an LLM in a terminal of the Job's Orca workt
 | `hold` (`h`)   | The entry label is removed. Put it back and the Job goes on, as after `retry`.                                                        |
 | `stop` (`s`)   | After a `yes`: the label is removed and the Job is over.                                                                              |
 
-Your note is kept until a Review has given its verdict, so the Review reads it too. A fix Worker that has your note may end without a commit once, and the Job goes on to Verify and Review: that is how you dismiss a finding, or say there is nothing left to do. A second empty fix on the same note counts as a failure.
+Your note is kept until a Review has given its verdict, so the Review reads it too. The two Gates about creating tickets offer no note. A fix Worker that has your note may end without a commit once, and the Job goes on to Verify and Review: that is how you dismiss a finding, or say there is nothing left to do. A second empty fix on the same note counts as a failure.
 
 The issue gets a report that the Job waits and why, and then which of the three you answered. Your note is not posted. A typed line holds at most 4094 bytes, which is what a terminal takes; a longer one is refused. Lines pasted together are joined into one note. A Gate stays open while Orca or the Router is down, and its terminal opens again if it is gone, also when you close the tab.
 
@@ -203,7 +204,7 @@ A Worker that needs a decision ends its Stage with a question, 2 to 6 options an
 
 ### Ticket split
 
-The Gate shows the whole plan as text, which is also the draft file:
+The Gate shows the number of tickets, their titles and the path of the draft file, and then the whole plan as text, which is what the file holds:
 
 ```
 === ticket 1 ===
@@ -218,12 +219,12 @@ Blocked by: 1
 …
 ```
 
-| Answer          | What happens                                                                     |
-| :-------------- | :------------------------------------------------------------------------------- |
-| `approve` (`a`) | The tickets are created as shown. If the draft changed, it is shown again first. |
-| `edit` (`e`)    | The path of the draft file is shown. Edit it in Orca's Files, save, and approve. |
-| `redo <why>`    | A fresh Worker proposes anew, with your reason, which is not posted.             |
-| `hold`, `stop`  | As above. Your edits are kept over a Hold.                                       |
+| Answer          | What happens                                                                                                                |
+| :-------------- | :-------------------------------------------------------------------------------------------------------------------------- |
+| `approve` (`a`) | The tickets are created as shown. If the draft changed, it is shown again first.                                            |
+| `edit` (`e`)    | The path of the draft file is shown. Edit it in Orca's Files, save, and approve.                                            |
+| `redo <why>`    | A fresh Worker proposes anew, from the draft and your reason, which is not posted. A draft that cannot be used is not sent. |
+| `hold`, `stop`  | As above. Your edits are kept over a Hold.                                                                                  |
 
 In the file you may change, add or remove tickets. "Blocked by" names the numbers of the headings. A plan with a circle, an unknown number or an empty part is not taken, and the Gate says why. Titles and bodies are created exactly as shown, so their mentions notify.
 

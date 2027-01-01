@@ -27,9 +27,9 @@ import {
 } from "./brief.ts";
 import { findingsText, publicFindings } from "./findings.ts";
 import { readSkill } from "./skill.ts";
-import { type JobState, jobDir, type Spec, type StageName, saveJob } from "./state.ts";
+import { type JobState, jobDir, readJob, type Spec, type StageName, saveJob } from "./state.ts";
 import { takeOut } from "./takeout.ts";
-import { numbered, readTickets, subIssues, type Tickets } from "./tickets.ts";
+import { numbered, readTickets, type SubIssue, subIssues, type Tickets } from "./tickets.ts";
 
 export interface StageContext {
   configDir: string;
@@ -221,6 +221,8 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
   if (kind === "split") {
     const read = await skillOf(context, "split");
     if (read && "kind" in read) return read;
+    // From here on the Job is a spec: nothing of it is published before a ticket is built.
+    job.spec = { tickets: [], built: [] };
     return { kind: "done", report: `${branch}\n\nThe spec has no tickets yet.`, next: "split" };
   }
   const taken = await takeTickets(context, job);
@@ -242,6 +244,22 @@ async function kindOf(context: StageContext, job: JobState): Promise<"spec" | "s
 
 type Stop = Extract<Ended, { kind: "stop" }>;
 
+/** A ticket that a Job of its own works on, or has published, would be built twice. */
+function builtTwice(context: StageContext, tickets: SubIssue[]): Stop | undefined {
+  for (const { number } of tickets) {
+    const own = readJob(context.configDir, number);
+    if (!own || own.status === "stopped") continue;
+    const what = own.status === "done" ? "has its pull request" : "is under way";
+    return {
+      kind: "stop",
+      why:
+        `The ticket #${number} has a Job of its own, which ${what}, so it is not built here ` +
+        "too. Stop that Job or close the ticket, then answer `retry`.",
+    };
+  }
+  return undefined;
+}
+
 /** Takes the sub-issues the spec has now as the Job's tickets, none of them built. */
 async function takeTickets(
   context: StageContext,
@@ -253,6 +271,8 @@ async function takeTickets(
   if (order.length === 0) {
     return { kind: "stop", why: "The spec has sub-issues, and none of them is open." };
   }
+  const twice = builtTwice(context, read.order);
+  if (twice) return twice;
   job.spec = { tickets: order, built: [] };
   const closed = read.all.filter((ticket) => ticket.state === "closed");
   const skipped =
@@ -263,6 +283,10 @@ async function takeTickets(
   return { report };
 }
 
+/** The tickets with commits on the branch that are not built. */
+const unfinished = ({ partial = [], built }: Spec) =>
+  partial.filter((number) => !built.includes(number));
+
 /**
  * The tickets as GitHub has them now, unless that cannot be built or differs from what the Job
  * knows. The Job then takes the new tickets and stops, so that "retry" goes on with them.
@@ -271,6 +295,8 @@ async function currentTickets(context: StageContext, job: JobState): Promise<Sto
   const spec = job.spec as Spec;
   const read = await readTickets(context.github, job.issue, spec.built);
   if ("problem" in read) return { kind: "stop", why: read.problem };
+  const twice = builtTwice(context, read.order);
+  if (twice) return twice;
   const there = read.all.map((ticket) => ticket.number);
   const built = spec.built.filter((number) => there.includes(number));
   const now = [...built, ...read.order.map((ticket) => ticket.number)];
@@ -286,10 +312,14 @@ async function currentTickets(context: StageContext, job: JobState): Promise<Sto
     ...(added.length > 0 ? [`added: ${numbered(added)}`] : []),
     ...(gone.length > 0 ? [`closed or no longer a sub-issue: ${numbered(gone)}`] : []),
   ];
+  const partial = gone.filter((number) => unfinished(spec).includes(number));
   const note =
-    kept.length === 0
+    (kept.length === 0
       ? ""
-      : ` The work for ${numbered(kept)} stays on the branch; the pull request will not close it.`;
+      : ` The work for ${numbered(kept)} stays on the branch; the pull request will not close it.`) +
+    (partial.length === 0 ? "" : ` The branch holds unfinished commits for ${numbered(partial)}.`);
+  // A note for a ticket that is gone has no Worker left to go to.
+  if (job.note?.ticket !== undefined && gone.includes(job.note.ticket)) job.note.had = true;
   const why =
     `The tickets of the spec changed, ${parts.join("; ")}.${note} ` +
     "Answer `retry` to go on with the tickets as they are now.";
@@ -391,29 +421,38 @@ type Instructions = {
   tickets?: BriefTickets;
 };
 
-/** The tickets a Worker of a spec is told about, each with the owner's comments. */
+/**
+ * The tickets a Worker of a spec is told about, each with the owner's comments; of a Build of
+ * another ticket, a built one is only named. `listed`: the sub-issues as the Stage has read them.
+ */
 async function ticketsOf(
   context: StageContext,
   job: JobState,
   current: number | undefined,
-): Promise<BriefTickets | undefined> {
+  listed: SubIssue[] | undefined,
+): Promise<BriefTickets | Stop | undefined> {
   const { spec } = job;
   if (!spec) return undefined;
-  const listed = await subIssues(context.github, job.issue);
+  const all = listed ?? (await subIssues(context.github, job.issue));
   const built: BriefTicket[] = [];
   let own: BriefTicket | undefined;
   for (const number of spec.tickets) {
-    const found = listed.find((ticket) => ticket.number === number);
+    const found = all.find((ticket) => ticket.number === number);
     const done = spec.built.includes(number);
     if (!found || !(done || number === current)) continue;
     const { title, body } = found;
-    const comments = await ownerComments(context, number);
+    const short = current !== undefined && number !== current;
+    const comments = short ? [] : await ownerComments(context, number);
     const ticket = { number, title, body, comments };
     if (number === current) own = ticket;
     else built.push(ticket);
   }
+  if (current !== undefined && !own) {
+    return { kind: "stop", why: `The ticket #${current} is no longer a sub-issue of the spec.` };
+  }
   const later = spec.tickets.filter((number) => number !== current && !spec.built.includes(number));
-  return { built, later, ...(own && { current: own }) };
+  const left = current === undefined ? unfinished(spec) : [];
+  return { built, later, unfinished: left, ...(own && { current: own }) };
 }
 
 /** The owner's only: anyone can comment. */
@@ -442,7 +481,13 @@ async function stageBrief(context: StageContext, job: JobState, given: Instructi
     return stage && marker.job === String(job.issue);
   });
   const owners = owned(comments, policy.owner);
-  const owner = job.note && { note: job.note, fix: job.stage === "fix" };
+  // A note given at one ticket's Build is no instruction to the Worker of another, or to a Fix.
+  const { note } = job;
+  const theirs =
+    note?.ticket === undefined ||
+    job.stage === "review" ||
+    (job.stage === "build" && job.spec?.current?.number === note.ticket);
+  const owner = note && theirs ? { note, fix: job.stage === "fix" } : undefined;
   return brief(issue, owners, report?.body, context.config, {
     ...given,
     ...(job.stage === "fix" && job.findings && { findings: job.findings }),
@@ -506,6 +551,8 @@ async function runWorker(
     review?: "findings" | "texts" | "split";
     /** The ticket that a Build is of. */
     ticket?: number;
+    /** The sub-issues as the Stage has read them. */
+    listed?: SubIssue[];
   } = {},
 ): Promise<{ ended: Worked } | { result: StageResult; commits: string[]; start: string }> {
   const { policy, config, log, scriptLauncher } = context;
@@ -529,7 +576,9 @@ async function runWorker(
     const found = await gitOk(["-C", policy.checkout, "merge-base", base, branch]);
     review = { base: found.trim() };
   }
-  const tickets = await ticketsOf(context, job, ticket);
+  const tickets =
+    stage === "split" ? undefined : await ticketsOf(context, job, ticket, given.listed);
+  if (tickets && "kind" in tickets) return { ended: tickets };
   const outcome = await runStage({
     jobDir: jobDir(context.configDir, job.issue),
     worktree,
@@ -632,18 +681,24 @@ async function work(
   /** Of a Build of a spec: the ticket, and what its Worker ended with if that is known. */
   ticket?: number,
   landed?: { result: StageResult; commits: string[] },
+  listed?: SubIssue[],
 ): Promise<Ended> {
   const ran =
     landed ??
     (await runWorker(context, job, stage, {
       ...(failure && { failure }),
       ...(ticket !== undefined && { ticket }),
+      ...(listed && { listed }),
     }));
   if ("ended" in ran) return ran.ended;
   const { result, commits } = ran;
   const { summary } = result;
   // The Worker has ended; what follows is saved with it, or not at all.
   delete job.spec?.landing;
+  // Until the ticket is built, these are unfinished work on the branch.
+  if (job.spec && ticket !== undefined && commits.length > 0) {
+    job.spec.partial = [...new Set([...(job.spec.partial ?? []), ticket])];
+  }
   const { ended, texts, redraft, redrafted } = asked(context, job, result);
   if (ended) {
     // The next fix Worker still has its work to do, past what this one committed before it asked.
@@ -666,7 +721,8 @@ async function work(
   // The next Review says whether the findings are fixed.
   if (stage === "fix" && !redraft) delete job.findings;
   const tookOut = job.note?.tookOut;
-  if (job.note && !redraft) job.note.had = true;
+  const noted = job.note?.ticket === undefined || job.note.ticket === ticket;
+  if (job.note && !redraft && noted) job.note.had = true;
   const sent = texts && { texts };
   // Its summary may tell of the texts the owner sent back, so it is not published.
   if (redraft) return { kind: "done", report: "The texts were redrafted.", ...sent, ...redrafted };
@@ -677,6 +733,7 @@ async function work(
   }
   const spec = job.spec as Spec;
   spec.built.push(ticket);
+  spec.partial = (spec.partial ?? []).filter((number) => number !== ticket);
   const left = spec.tickets.filter((number) => !spec.built.includes(number));
   const progress =
     `Ticket #${ticket} is built. Built: ${numbered(spec.built)}. ` +
@@ -693,17 +750,20 @@ async function review(context: StageContext, job: JobState): Promise<Ended> {
     return { kind: "done", report, next: "verify" };
   }
   // A Review of a spec is of all its tickets.
+  let listed: SubIssue[] | undefined;
   if (!redrafting && job.spec) {
     const tickets = await currentTickets(context, job);
     if ("kind" in tickets) return tickets;
     if (tickets.order.length > 0) {
       return { kind: "done", report: "A ticket is not built yet.", next: "build" };
     }
+    listed = tickets.all;
   }
   // What an earlier round found is not what this Review finds.
   if (!redrafting) delete job.findings;
   const ran = await runWorker(context, job, "review", {
     review: redrafting ? "texts" : "findings",
+    ...(listed && { listed }),
   });
   if ("ended" in ran) return ran.ended;
   const { result, start } = ran;
@@ -788,11 +848,16 @@ async function buildTicket(context: StageContext, job: JobState): Promise<Ended>
     }
     delete spec.landing;
   }
+  // Until one is chosen, a Gate is about no ticket.
+  delete spec.current;
   const tickets = await currentTickets(context, job);
   if ("kind" in tickets) return tickets;
   const next = tickets.order[0];
   if (!next) return { kind: "done", report: "Every ticket is built." };
-  return ofTicket(await work(context, job, "build", undefined, next.number), next.number);
+  const { number, title } = next;
+  spec.current = { number, title };
+  const ended = await work(context, job, "build", undefined, number, undefined, tickets.all);
+  return ofTicket(ended, number);
 }
 
 /** Says of which ticket a Build did not end well. */
@@ -912,7 +977,12 @@ async function publish(context: StageContext, job: JobState): Promise<Ended> {
   if (job.reviewed !== job.verified) {
     return { kind: "done", report: "The commit has no Review yet.", next: "review" };
   }
-  if (job.spec) {
+  const { spec } = job;
+  // Whatever led here: a spec of which nothing is built is never published.
+  if (spec && spec.built.length === 0 && spec.tickets.every((n) => spec.built.includes(n))) {
+    return { kind: "stop", why: "The Job is a spec, and no ticket of it is built." };
+  }
+  if (spec) {
     const tickets = await currentTickets(context, job);
     if ("kind" in tickets) return tickets;
     if (tickets.order.length > 0) {
@@ -944,11 +1014,21 @@ async function publish(context: StageContext, job: JobState): Promise<Ended> {
     attempt: job.attempt,
     // GitHub's limit for a title is 256, and neutralising adds characters.
     title: context.issue.title.slice(0, 200),
-    body: publicText(job.summary ?? "", context),
+    body: publicText(`${job.summary ?? ""}${unfinishedNote(job)}`, context),
     // Every ticket that is built and still a ticket of the spec.
     closes: [job.issue, ...(job.spec?.built ?? []).filter((n) => job.spec?.tickets.includes(n))],
   });
   return { kind: "done", report: `Draft pull request: ${pull.url}` };
+}
+
+/** Says in the pull request what its branch holds of tickets that it does not close. */
+function unfinishedNote({ spec }: JobState): string {
+  const left = spec ? unfinished(spec) : [];
+  if (left.length === 0) return "";
+  return (
+    `\n\n**Unfinished:** the branch holds commits for ${numbered(left)}, which left the spec ` +
+    "before its Build was done."
+  );
 }
 
 export const STAGES: Record<

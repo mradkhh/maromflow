@@ -121,7 +121,7 @@ export function parseSplit(text: string): SplitTicket[] {
         }
         return position;
       });
-      return { title, body: clean(body.join("\n")), blockedBy };
+      return { title: title.trim(), body: clean(body.join("\n")), blockedBy };
     }),
   );
 }

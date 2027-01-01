@@ -154,11 +154,12 @@ describe.concurrent("a spec with tickets", { timeout: 90_000 }, () => {
     expect(second["previous-report.md"]).toContain("Ticket #4 is built");
     const review = w.brief(3);
     expect(review["instructions.md"]).toContain("every one of those tickets");
-    for (const part of [4, 5, 3]) expect(review["built.md"]).toContain(`Do part ${part}.`);
-    expect(review["built.md"]).not.toContain("Done before");
+    for (const part of [4, 5, 3]) expect(review["tickets.md"]).toContain(`Do part ${part}.`);
+    expect(review["tickets.md"]).toContain("Use green here.");
+    expect(review["tickets.md"]).not.toContain("Done before");
     expect(review["ticket.md"]).toBeUndefined();
     expect(review["issue.md"]).toContain("The whole thing.");
-    expect(state(w).spec).toEqual({ tickets: [4, 5, 3], built: [4, 5, 3] });
+    expect(state(w).spec).toMatchObject({ tickets: [4, 5, 3], built: [4, 5, 3], partial: [] });
   });
 
   test("starts nothing for a label on a child ticket, and says so once", async () => {
@@ -489,7 +490,7 @@ fi`)}`,
     await w.answer("redo shorter");
     await router.tick(2000);
     await w.gate(3);
-    expect(w.brief(2)["built.md"]).toContain("Part 2");
+    expect(w.brief(2)["tickets.md"]).toContain("Part 2");
     expect(w.brief(2)["ticket.md"]).toBeUndefined();
     await w.answer("approve");
     await router.tick(2000);
@@ -562,6 +563,17 @@ const draftFile = (w: World) => state(w).gate.file as string;
 const shownPlan = (shown: string) => {
   const text = shown.split("The tickets to create:\n").at(-1) ?? "";
   return (text.split("\nEnd of the plan:")[0] ?? "").replace(/^\| ?/gm, "");
+};
+
+/** The n-th POST that creates or links a ticket: 3 issues, 3 sub-issues and 3 blockers. */
+const nthWrite = (n: number, then: () => void) => {
+  let seen = 0;
+  return (request: { method: string; path: string }) => {
+    const writes = /\/issues(\/\d+\/(sub_issues|dependencies\/blocked_by))?$/;
+    if (request.method !== "POST" || !writes.test(request.path) || ++seen !== n) return false;
+    then();
+    return true;
+  };
 };
 
 describe.concurrent("a spec without tickets", { timeout: 90_000 }, () => {
@@ -837,17 +849,6 @@ fi`,
     expect(w.terminals()[0]?.launch.argv.join(" ")).toContain("--model big");
   });
 
-  /** The n-th POST that creates or links a ticket: 3 issues, 3 sub-issues and 3 blockers. */
-  const nth = (n: number, then: () => void) => {
-    let seen = 0;
-    return (request: { method: string; path: string }) => {
-      const writes = /\/issues(\/\d+\/(sub_issues|dependencies\/blocked_by))?$/;
-      if (request.method !== "POST" || !writes.test(request.path) || ++seen !== n) return false;
-      then();
-      return true;
-    };
-  };
-
   const createdOnce = (w: World) => {
     expect(made(w).map((issue) => issue.title)).toEqual([
       "Add the table",
@@ -869,7 +870,7 @@ fi`,
     "creates each ticket once when the Router is killed at write %i of the creation",
     async (n) => {
       const { w, router } = await toSplitGate();
-      w.github.loseAnswer(nth(n, () => router.kill("SIGKILL")));
+      w.github.loseAnswer(nthWrite(n, () => router.kill("SIGKILL")));
       await w.answer("approve");
       void router.tick(2000).catch(() => {});
       await router.exited;
@@ -883,7 +884,7 @@ fi`,
     async (n) => {
       const { w, router } = await toSplitGate();
       w.github.settings.pageSize = 1;
-      w.github.loseAnswer(nth(n, () => {}));
+      w.github.loseAnswer(nthWrite(n, () => {}));
       await w.answer("approve");
       await router.tick(2000);
       expect(router.log()).toContain("outage 1 of");
@@ -929,5 +930,382 @@ fi`,
     await w.answer("approve");
     await router.tick(2000);
     createdOnce(w);
+  });
+});
+
+/** Does `then` once, when GitHub has answered the request that matches. */
+function after(
+  w: World,
+  matches: (request: { method: string; path: string }) => boolean,
+  then: () => void,
+) {
+  let done = false;
+  w.github.loseAnswer((request) => {
+    if (!done && matches(request)) {
+      done = true;
+      then();
+    }
+    return false;
+  });
+}
+
+/** Does `then` once the report that ticket `n` is built is on the spec. */
+const onBuilt = (w: World, n: number, then: () => void) =>
+  after(
+    w,
+    ({ method }) => method === "POST" && w.reports(1).at(-1)?.includes(`#${n} is built`) === true,
+    then,
+  );
+
+describe.concurrent("what the Job reads of a spec", { timeout: 90_000 }, () => {
+  test("gives a Worker its ticket also when it leaves the spec just then", async () => {
+    const w = await specWorld();
+    spec(w, { number: 2 }, { number: 3 });
+    // Prepare reads the sub-issues once, and Build once more.
+    let reads = 0;
+    after(
+      w,
+      ({ path }) => path.includes("/1/sub_issues") && ++reads === 2,
+      () => {
+        w.github.issue(2).parent = undefined;
+      },
+    );
+    await run(w, gated(w));
+    expect(w.brief(0)["ticket.md"]).toContain("Do part 2.");
+    expect(ran(w)).toEqual([2]);
+    expect(comments(w)).toContain("no longer a sub-issue: #2.");
+  });
+
+  test("is read anew after each ticket: an edit, a removed label, a closed spec", async () => {
+    const w = await specWorld();
+    spec(w, { number: 2 }, { number: 3 }, { number: 4 });
+    onBuilt(w, 2, () => {
+      w.github.issue(1).body = "The whole thing, in blue.";
+      w.github.issue(1).labels = [];
+    });
+    const router = await run(w, () => false, 2);
+    expect(ran(w)).toEqual([2]);
+    onBuilt(w, 3, () => {
+      w.github.issue(1).state = "closed";
+    });
+    w.github.label(1, ENTRY);
+    await router.tick();
+    await router.tick();
+    expect(ran(w)).toEqual([2, 3]);
+    expect(w.brief(1)["issue.md"]).toContain("in blue");
+    w.github.issue(1).state = "open";
+    await router.tick();
+    expect(ran(w)).toEqual([2, 3, 4]);
+    expect(w.github.pulls).toHaveLength(1);
+  });
+
+  test("does not let a built ticket that left the spec go on blocking another", async () => {
+    const w = await specWorld();
+    spec(w, { number: 2 }, { number: 3, blockedBy: [2] });
+    onBuilt(w, 2, () => {
+      w.github.issue(2).parent = undefined;
+    });
+    const router = await run(w, gated(w));
+    expect(comments(w)).toContain("no longer a sub-issue: #2.");
+    await w.answer("retry");
+    await router.tick(2000);
+    expect(ran(w)).toEqual([2, 3]);
+    expect(closes(w)).toEqual([1, 3]);
+  });
+
+  test("names the unfinished commits of a ticket that left the spec, and does not close it", async () => {
+    const question = { question: "Which?", options: ["A", "B"], recommended: 1, why: "First." };
+    const w = await specWorld(
+      {},
+      builds(`if [ "$n" = 2 ]; then
+echo half > half.txt && git add -A && git commit -qm "Half of ticket 2"
+${result({ status: "blocked", summary: "Which?", question })}exit 0
+fi`),
+    );
+    spec(w, { number: 2 }, { number: 3 });
+    const router = await run(w, () => false, 0);
+    await gateSaying(w, 1, "Which?");
+    w.github.issue(2).state = "closed";
+    await w.answer("1");
+    await router.tick(2000);
+    await gateSaying(w, 2, "The branch holds unfinished commits for #2.");
+    await w.answer("retry");
+    await router.tick(2000);
+    expect(subjects(w)).toEqual(["Half of ticket 2", "Build ticket 3"]);
+    const review = w.brief(w.terminals().length - 1);
+    expect(review["unfinished.md"]).toBe("#2\n");
+    expect(review["instructions.md"]).toContain("unfinished.md");
+    expect(closes(w)).toEqual([1, 3]);
+    expect(plain(w.github.pulls[0]?.body)).toContain(
+      "**Unfinished:** the branch holds commits for #2",
+    );
+  });
+
+  test("keeps a note for one ticket from the Workers of the others", async () => {
+    const w = await specWorld(
+      { policy: { limits: { attempts: 1 } } },
+      builds(`if [ "$n" = 2 ] && [ ! -f "$BRIEF/owner.md" ]; then
+${done()}exit 0
+fi`),
+    );
+    spec(w, { number: 2 }, { number: 3 });
+    const router = await run(w, gated(w));
+    await w.answer("retry use the old helper");
+    await router.tick(2000);
+    expect(ran(w)).toEqual([2, 2, 3]);
+    expect(w.brief(1)["owner.md"]).toContain("use the old helper");
+    expect(w.brief(2)["owner.md"]).toBeUndefined();
+    expect(w.brief(2)["instructions.md"]).not.toContain("owner.md");
+    const review = w.brief(3)["owner.md"];
+    expect(review).toContain("use the old helper");
+    expect(review).toContain("The note was given for ticket #2.");
+  });
+
+  test("names the ticket on every Gate of its Build", async () => {
+    const question = { question: "Which?", options: ["A", "B"], recommended: 1, why: "First." };
+    const text = { target: 1, text: "A word.", reason: "Asked." };
+    const w = await specWorld(
+      { policy: { limits: { attempts: 1 } } },
+      builds(`if [ "$n" = 2 ] && [ ! -f "$BRIEF/owner.md" ]; then
+${done()}exit 0
+fi
+if [ "$n" = 2 ] && [ ! -f "$BRIEF/decisions.md" ]; then
+${result({ status: "blocked", summary: "Which?", question })}exit 0
+fi
+if [ "$n" = 2 ]; then
+echo x >> t2.txt && git add -A && git commit -qm "Build ticket 2"
+${done({ texts: [text] })}exit 0
+fi`),
+    );
+    spec(w, { number: 2 }, { number: 3 });
+    const router = await run(w, gated(w));
+    const names = "Ticket #2 Part 2";
+    await gateSaying(w, 1, names);
+    await w.answer("retry go on");
+    await router.tick(2000);
+    await gateSaying(w, 2, names);
+    await w.answer("1");
+    await router.tick(2000);
+    const third = await gateSaying(w, 3, names);
+    expect(third.shown()).toContain("GATE: outbound text");
+  });
+
+  test("does not build a ticket that a Job of its own works on", async () => {
+    const w = await specWorld({ policy: { limits: { attempts: 1 } } }, done());
+    w.ticket(2);
+    const router = await run(w, () => false, 0);
+    await w.gate();
+    w.script(builds());
+    spec(w, { number: 3 });
+    w.github.issue(2).parent = 1;
+    // An open Gate has the Router look often, so the next poll is a whole interval away.
+    await router.tick(2 * MINUTES);
+    expect(comments(w)).toContain("The ticket #2 has a Job of its own, which is under way");
+    expect(ran(w)).toEqual([]);
+    w.github.issue(2).state = "closed";
+    await w.answer("retry");
+    await router.tick(2000);
+    expect(ran(w)).toEqual([3]);
+  });
+
+  test("names built tickets briefly to a Build, and in full to the Review", async () => {
+    const w = await specWorld();
+    const long = `Start. ${"x".repeat(1000)} The end.`;
+    w.github.addIssue({ number: 2, title: "Long", body: long, parent: 1 });
+    w.github.addComment(2, OWNER, "Use green here.");
+    spec(w, { number: 3 });
+    await run(w);
+    const built = w.brief(1)["built.md"] as string;
+    expect(built).toContain("# Ticket #2: Long\n\nStart.");
+    expect(built).not.toContain("The end.");
+    expect(built).not.toContain("green");
+    expect(built.length).toBeLessThan(400);
+    expect(w.brief(2)["tickets.md"]).toContain("The end.");
+    expect(w.brief(2)["tickets.md"]).toContain("Use green here.");
+  });
+});
+
+describe.concurrent("what can go wrong around a split", { timeout: 90_000 }, () => {
+  /** GitHub takes no comment on the spec, for now. */
+  const noComments = {
+    status: 403,
+    matches: (request: string) => request === "POST /repos/acme/widgets/issues/1/comments",
+  };
+
+  test("is split after a note, also when the Prepare report could not be sent", async () => {
+    const w = await splitWorld();
+    w.github.settings.outage = noComments;
+    const router = await run(w, () => false, 0);
+    await gateSaying(w, 1, "The Stage report cannot be sent");
+    w.github.settings.outage = undefined;
+    await w.answer("retry keep it small");
+    await router.tick(2000);
+    await gateSaying(w, 2, "GATE: ticket split");
+    expect(w.brief(0)["owner.md"]).toContain("keep it small");
+    expect(w.github.pulls).toEqual([]);
+  });
+
+  test("never publishes a spec of which nothing is built", async () => {
+    const w = await splitWorld();
+    const router = await run(w, () => false, 0);
+    await w.gate();
+    await router.stop();
+    // As if something had led past the split and the Builds.
+    const job = state(w);
+    const head = hostGit(w.checkout, "rev-parse", BRANCH);
+    delete job.gate;
+    Object.assign(job, { stage: "publish", verified: head, reviewed: head });
+    writeFileSync(join(w.configDir, "jobs", "1", "state.json"), JSON.stringify(job));
+    await run(w, gated(w));
+    expect(comments(w)).toContain("no ticket of it is built");
+    expect(w.github.pulls).toEqual([]);
+  });
+
+  test("takes the longest split in Cyrillic, written as escapes", async () => {
+    const plan = Array.from({ length: 20 }, () => ({
+      title: "ж".repeat(200),
+      body: "ж".repeat(8000),
+    }));
+    const escaped = JSON.stringify({ status: "done", summary: "Split.", split: plan }).replaceAll(
+      "ж",
+      "\\u0436",
+    );
+    const w = await splitWorld(splits(PLAN, `cat > "$RESULT" <<'END'\n${escaped}\nEND\nexit 0`));
+    await run(w, () => false, 0);
+    await gateSaying(w, 1, "20 tickets:");
+  });
+
+  test("starts the Gate with the titles and the file, before the plan", async () => {
+    const { w, gate } = await toSplitGate();
+    const head = gate.shown().split("The tickets to create:")[0] ?? "";
+    expect(head).toContain("3 tickets:\n| 1. Add the table\n| 2. Add the model\n| 3. Use it\n");
+    const path = head.match(/The full plan is in the file\n(\.maromflow-drafts\/\S+)\n/)?.[1];
+    expect(join(state(w).gate.worktree, path ?? "")).toBe(draftFile(w));
+  });
+
+  test("does not send the old plan as a redo while the draft cannot be read", async () => {
+    const { w, router, gate } = await toSplitGate();
+    writeFileSync(draftFile(w), "Not a plan.\n");
+    await w.answer("redo smaller");
+    expect(gate.shown().replaceAll("\n", " ")).toContain("Not sent: the draft cannot be used.");
+    await router.tick(2000);
+    expect(w.terminals()).toHaveLength(1);
+    writeFileSync(draftFile(w), "=== ticket 1 ===\nTitle: Mine\nBlocked by:\n\nMine.\n");
+    await w.answer("redo smaller");
+    await router.tick(2000);
+    await w.gate(2);
+    expect(w.brief(1)["redo.md"]).toContain("Title: Mine");
+  });
+
+  const issuePosts = (request: string) => request === "POST /repos/acme/widgets/issues";
+
+  test("offers no note where it cannot be used, and says on stop what was created", async () => {
+    const { w, router } = await toSplitGate();
+    const matches = (request: string, body: Record<string, unknown>) =>
+      issuePosts(request) && body.title === "Add the model";
+    w.github.settings.outage = { status: 403, matches };
+    await w.answer("approve");
+    await router.tick(2000);
+    const gate = await gateSaying(w, 2, "could not create the tickets");
+    expect(gate.shown()).not.toContain("retry <note>");
+    await w.answer("retry harder");
+    expect(gate.shown().replaceAll("\n", " ")).toContain("A note is not used here.");
+    await w.answer("stop", "yes");
+    await router.tick(2000);
+    const [table] = made(w).map((issue) => issue.number);
+    expect(comments(w)).toContain(`The tickets #${table} were created already.`);
+    // A refusal made nothing, so nothing more is in doubt.
+    expect(comments(w)).not.toContain("may have been created");
+  });
+
+  const threeOnce = (w: World) =>
+    expect(made(w).map((issue) => issue.title)).toEqual([
+      "Add the table",
+      "Add the model",
+      "Use it",
+    ]);
+
+  const settle = async (w: World, router: Awaited<ReturnType<typeof run>>, ticks = 12) => {
+    for (let tick = 0; tick < ticks && w.github.pulls.length === 0; tick++) {
+      await router.tick(30 * MINUTES);
+    }
+  };
+
+  test.each([1, 3, 5])(
+    "waits for a ticket that GitHub does not show yet, when the answer to write %i is lost",
+    async (n) => {
+      const { w, router } = await toSplitGate();
+      w.github.settings.listingLag = 2;
+      w.github.loseAnswer(nthWrite(n, () => {}));
+      await w.answer("approve");
+      await router.tick(2000);
+      await settle(w, router);
+      threeOnce(w);
+      expect(w.gates()).toHaveLength(1);
+    },
+  );
+
+  test.each([1, 2, 5, 6, 8])(
+    "creates nothing twice when killed at write %i while the listing is behind",
+    async (n) => {
+      const { w, router } = await toSplitGate();
+      // Kills at a link or a blocker need no listing: the issue was saved as it was answered.
+      w.github.settings.listingLag = [1, 5].includes(n) ? 2 : 100;
+      w.github.loseAnswer(nthWrite(n, () => router.kill("SIGKILL")));
+      await w.answer("approve");
+      void router.tick(2000).catch(() => {});
+      await router.exited;
+      const next = await run(w, () => false, 0);
+      await settle(w, next);
+      threeOnce(w);
+      expect(w.github.pulls).toHaveLength(1);
+    },
+  );
+
+  test("saves an issue as soon as GitHub answers, also when it cannot be linked yet", async () => {
+    const { w, router } = await toSplitGate();
+    w.github.settings.listingLag = 100;
+    const matches = (request: string) => request === "POST /repos/acme/widgets/issues/1/sub_issues";
+    w.github.settings.outage = { status: 502, matches };
+    await w.answer("approve");
+    await router.tick(2000);
+    await router.stop("SIGKILL");
+    w.github.settings.outage = undefined;
+    const next = await run(w, () => false, 0);
+    await settle(w, next);
+    threeOnce(w);
+    expect(w.github.pulls).toHaveLength(1);
+  });
+
+  test("asks the owner about a ticket it cannot see, and takes the one he links", async () => {
+    const { w, router } = await toSplitGate();
+    w.github.settings.listingLag = 100;
+    w.github.loseAnswer(nthWrite(1, () => {}));
+    await w.answer("approve");
+    await router.tick(2000);
+    for (let tick = 0; tick < 6 && w.gates().length < 2; tick++) await router.tick(30 * MINUTES);
+    await gateSaying(w, 2, 'sent ticket 1, "Add the table", to GitHub, got no answer');
+    expect(made(w)).toHaveLength(1);
+    const orphan = made(w)[0] as { number: number; parent: number | undefined };
+    orphan.parent = 1;
+    await w.answer("retry");
+    await router.tick(2000);
+    await settle(w, router);
+    threeOnce(w);
+  });
+
+  test("creates a ticket that never arrived, once the owner has said so", async () => {
+    const { w, router } = await toSplitGate();
+    w.github.settings.outage = { status: 502, matches: issuePosts };
+    await w.answer("approve");
+    await router.tick(2000);
+    w.github.settings.outage = undefined;
+    for (let tick = 0; tick < 6 && w.gates().length < 2; tick++) await router.tick(30 * MINUTES);
+    await gateSaying(w, 2, "It may exist all the same.");
+    expect(made(w)).toEqual([]);
+    await w.answer("retry");
+    await router.tick(2000);
+    await settle(w, router);
+    threeOnce(w);
   });
 });

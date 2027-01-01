@@ -11,6 +11,7 @@ import {
   type TextGate,
   textStage,
 } from "./state.ts";
+import { numbered } from "./tickets.ts";
 
 /** A line for the issue, under a name of its own. */
 const report = (job: JobState, gate: Gate, name: string, text: string) => {
@@ -139,7 +140,13 @@ export function applyAnswer(taking: Taking): string | undefined {
       job.hold.gate = kept;
     }
   } else if (answer.answer === "stop") {
-    say("stop. The Job is stopped");
+    const made = job.creating?.made?.map((ticket) => ticket.number) ?? [];
+    const may = job.creating?.unsure || job.creating?.trying;
+    say(
+      "stop. The Job is stopped" +
+        (made.length > 0 ? `. The tickets ${numbered(made)} were created already` : "") +
+        (may ? ". One more may have been created" : ""),
+    );
     job.status = "stopped";
     delete job.report;
     delete job.creating;

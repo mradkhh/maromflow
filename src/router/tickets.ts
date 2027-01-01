@@ -58,7 +58,6 @@ export async function readTickets(
     const why = `The ticket ${name(nested)} has sub-issues of its own, which are not built.`;
     return { problem: why };
   }
-  const done = new Set(all.filter((issue) => built.includes(issue.number)).map(({ id }) => id));
   const waiting = new Set(left.map(({ id }) => id));
   /** By a ticket's id: the ids of the tickets still to be built that block it. */
   const blockers = new Map<number, number[]>();
@@ -72,7 +71,9 @@ export async function readTickets(
           );
     const within: number[] = [];
     for (const blocker of open) {
-      if (blocker.state === "closed" || done.has(blocker.id)) continue;
+      // What is built is on the branch, whether or not it is still a ticket of the spec.
+      const done = isHere(github, blocker) && built.includes(blocker.number);
+      if (blocker.state === "closed" || done) continue;
       if (!waiting.has(blocker.id)) {
         const why =
           `The ticket ${name(ticket)} is blocked by ${name(blocker)}, which is open and is no ` +
