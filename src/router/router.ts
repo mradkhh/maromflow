@@ -3,14 +3,16 @@
  * on polling while they run. It holds no LLM. It reads GitHub with a token that can only read; the
  * Outbox is its only way to write.
  *
- * While a Stage runs, its Job's state belongs to that Stage: a poll does not load it.
+ * While a Stage runs, its Job's state belongs to that Stage: a poll does not load it. What ends a
+ * Stage from outside, `maromflow stop` or a closed issue, aborts it; the Job's state is changed
+ * once the Stage has ended.
  */
 
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { readAnswer } from "../gate/answer.ts";
 import { removeDrafts } from "../gate/drafts.ts";
-import { createGitHubClient, readPrivateKey } from "../outbox/github.ts";
+import { createGitHubClient, GitHubError, readPrivateKey } from "../outbox/github.ts";
 import { createOutbox } from "../outbox/index.ts";
 import { type AgentName, readPolicy } from "../settings/policy.ts";
 import type { RepoConfig } from "../settings/repo-config.ts";
@@ -21,6 +23,7 @@ import { hostMatches } from "../worker/sandbox.ts";
 import { applyAnswer } from "./answered.ts";
 import { baseBranches } from "./base.ts";
 import type { Issue } from "./brief.ts";
+import { cleanUp } from "./cleanup.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { askedWait, explain, isRateLimit, isTokenError } from "./errors.ts";
 import { dropFolders } from "./folders.ts";
@@ -33,7 +36,7 @@ import { createPace } from "./pace.ts";
 import { serial } from "./serial.ts";
 import { branchName, choose, isWorkerStage, publicText, type StageContext } from "./stages.ts";
 import {
-  type Gate,
+  draftsOf,
   type JobState,
   jobDir,
   jobNumbers,
@@ -41,11 +44,14 @@ import {
   type StageName,
   saveJob,
 } from "./state.ts";
+import { applyStop, stopRequested } from "./stop.ts";
 import { sendUnsent } from "./unsent.ts";
-import { isIdle, look } from "./watch.ts";
+import { dropJob, isIdle, look, tidy } from "./watch.ts";
 
 /** How often the answer of an open Gate is looked for. Only the disk is read. */
 const ANSWER_CHECK_MS = 2000;
+/** How often a request of `maromflow stop` is looked for, in real time, whatever the Router does. */
+const STOP_CHECK_MS = 500;
 /** How long a server of this machine may take to answer. */
 const SERVER_CHECK_MS = 5000;
 
@@ -76,12 +82,8 @@ type ListedIssue = Issue & {
 
 type IssueEvent = { event: string; created_at: string; label?: { name: string } };
 
-const draftsOf = (gate: Gate) =>
-  gate.kind === "outbound-text"
-    ? gate.texts.map((text) => text.file)
-    : gate.kind === "ticket-split"
-      ? [gate.file]
-      : [];
+/** With these GitHub says that an issue is transferred or deleted. */
+const GONE = [301, 404, 410];
 
 /** Whether anything answers HTTP at `url`. */
 async function answers(url: string): Promise<boolean> {
@@ -100,6 +102,8 @@ interface Running {
   stage: StageName;
   /** Of a Stage that a Worker does. */
   agent: AgentName | undefined;
+  /** Ends this Stage and no other. */
+  end: AbortController;
   done: Promise<void>;
 }
 
@@ -152,26 +156,36 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     said.set(subject, line);
   };
 
+  let entryLabel: string | undefined;
+
   async function repoConfig(): Promise<RepoConfig> {
     const config = await base.repoConfig();
     const [host = "", port = "443"] = agent.api.host.split(":");
     if (config.allowedHosts.some((pattern) => hostMatches(pattern, host, Number(port)))) {
       throw new Error(`"allowedHosts" of the Repo config cannot hold ${agent.api.host}`);
     }
+    entryLabel = config.entryLabel;
     return config;
   }
 
-  /** When the entry label was last put on the issue. */
-  async function labelledAt(issue: number, label: string, createdAt?: string): Promise<number> {
+  /** What happened to the label on the issue, oldest first. */
+  async function labelEvents(issue: number, label: string): Promise<IssueEvent[]> {
     const events = await github.pollList<IssueEvent>(
       `${github.repoPath}/issues/${issue}/events?per_page=100`,
     );
-    const last = events.findLast(
-      (event) =>
-        event.event === "labeled" && event.label?.name.toLowerCase() === label.toLowerCase(),
-    );
-    return Date.parse(last?.created_at ?? createdAt ?? "1970-01-01T00:00:00Z");
+    return events.filter((event) => event.label?.name.toLowerCase() === label.toLowerCase());
   }
+
+  const lastLabelled = (events: IssueEvent[], createdAt?: string) =>
+    Date.parse(
+      events.findLast(({ event }) => event === "labeled")?.created_at ??
+        createdAt ??
+        "1970-01-01T00:00:00Z",
+    );
+
+  /** When the entry label was last put on the issue. */
+  const labelledAt = async (issue: number, label: string, createdAt?: string) =>
+    lastLabelled(await labelEvents(issue, label), createdAt);
 
   const jobOutbox = (job: JobState) =>
     outbox.job({
@@ -214,12 +228,14 @@ export async function runRouter(options: RouterOptions): Promise<void> {
 
   /** Goes on with a Job on Hold whose issue got the entry label anew. */
   async function endHold(job: JobState, listed: boolean, config: RepoConfig): Promise<void> {
-    if (!job.hold || !listed) return;
+    const { hold } = job;
+    if (!hold || hold.labelledAt === undefined || !listed) return;
     // Only a label put on anew counts: one whose removal has not gone through resumes nothing.
-    if ((await labelledAt(job.issue, config.entryLabel)) <= job.hold.labelledAt) return;
+    if ((await labelledAt(job.issue, config.entryLabel)) <= hold.labelledAt) return;
     job.unsent = job.unsent?.filter((write) => !("unlabel" in write)) ?? [];
-    if (job.hold.gate) job.gate = job.hold.gate;
-    else resume(job, job.hold.stage);
+    if (hold.gate) job.gate = hold.gate;
+    // Of a label or a stop the Job goes on where it was, with its counts.
+    else if (hold.retry ?? hold.by === undefined) resume(job, hold.stage);
     delete job.hold;
     saveJob(configDir, job);
     log(`#${job.issue}: the label is back; the Job goes on`);
@@ -234,11 +250,50 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     if (await keepTerminal(orcaBin, configDir, policy.checkout, job)) saveJob(configDir, job);
   }
 
+  /** After a `maromflow stop`: the label comes off, and only one put on anew counts. */
+  async function settleStop(job: JobState, config: RepoConfig): Promise<void> {
+    const { hold } = job;
+    if (hold?.by !== "stop" || hold.labelledAt !== undefined) return;
+    hold.labelledAt = await labelledAt(job.issue, config.entryLabel);
+    hold.label = config.entryLabel;
+    job.unsent = [...(job.unsent ?? []), { unlabel: config.entryLabel }];
+    saveJob(configDir, job);
+  }
+
+  /** The label was removed: the Job is on Hold until it is put on again. */
+  async function holdByLabel(job: JobState, config: RepoConfig): Promise<void> {
+    if (job.gate || job.hold) return;
+    const events = await labelEvents(job.issue, config.entryLabel);
+    // Only when GitHub says that it was taken off: the list of issues can lag behind.
+    if (events.at(-1)?.event !== "unlabeled") return;
+    const { stage } = job;
+    const label = config.entryLabel;
+    job.hold = { stage, by: "label", labelledAt: lastLabelled(events), label };
+    saveJob(configDir, job);
+    log(`#${job.issue}: on Hold: the \`${label}\` label was removed`);
+  }
+
+  /** The issue as it is now, or that it is closed or gone. An outage or a refusal is thrown. */
+  async function issueNow(number: number): Promise<ListedIssue | "closed" | "gone"> {
+    try {
+      const issue = await github.poll<ListedIssue & { state: string }>(
+        `${github.repoPath}/issues/${number}`,
+      );
+      return issue.state === "closed" ? "closed" : issue;
+    } catch (error) {
+      if (error instanceof GitHubError && GONE.includes(error.status)) return "gone";
+      throw error;
+    }
+  }
+
   /**
    * Runs `step` for each Job. One Job's trouble holds up no other; a limit on everything is thrown,
    * once every Job has had its turn.
    */
-  async function forEach(jobs: JobState[], step: (job: JobState) => Promise<void>): Promise<void> {
+  async function forEach<T extends { issue: number }>(
+    jobs: T[],
+    step: (job: T) => Promise<void>,
+  ): Promise<void> {
     let limit: unknown;
     for (const job of jobs) {
       try {
@@ -306,6 +361,39 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     now: () => clock.now(),
   });
 
+  /**
+   * Of the open Jobs whose issue is not in the list, which costs a request each: one that is closed
+   * or gone is dropped, and one whose label was removed is on Hold.
+   */
+  async function lookUnlisted(
+    config: RepoConfig,
+    jobs: Map<number, Found>,
+    labelled: Set<number>,
+  ): Promise<void> {
+    const unlisted = [...jobs]
+      .filter(([number, job]) => {
+        if (labelled.has(number) || job === "unreadable") return false;
+        return job === "running" || job.status === "open";
+      })
+      .map(([issue, job]) => ({ issue, job }));
+    await forEach(unlisted, async ({ issue: number, job }) => {
+      const issue = await issueNow(number);
+      const over = typeof issue === "string";
+      // The Stage ends at once. Its Job is dealt with at the next poll, which its end brings on.
+      if (job === "running") {
+        if (over) running.get(number)?.end.abort();
+        return;
+      }
+      if (typeof job === "string") return;
+      if (typeof issue === "string") {
+        return dropJob(watchContext(job, config), job, issue === "gone");
+      }
+      const label = config.entryLabel.toLowerCase();
+      if (issue.labels?.some(({ name }) => name.toLowerCase() === label)) return;
+      await holdByLabel(job, config);
+    });
+  }
+
   /** The labelled issues, once the answers, Holds, looks and writes of their Jobs are dealt with. */
   async function survey(config: RepoConfig, watch: boolean) {
     const query = new URLSearchParams({
@@ -318,9 +406,19 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     const jobs = localJobs();
     const local = readable(jobs);
     const listed = (job: JobState) => labelled.has(job.issue);
+    for (const issue of issues) {
+      const job = jobs.get(issue.number);
+      const title = issue.title.slice(0, 200);
+      if (typeof job !== "object" || job.title === title) continue;
+      job.title = title;
+      saveJob(configDir, job);
+    }
+    await forEach(local, (job) => tidy(watchContext(job, config), job));
+    await lookUnlisted(config, jobs, labelled);
     // Every answer is taken before anything is sent: a limit that GitHub puts on sending holds up
     // none. The Gates have their terminals by now.
     await forEach(local, (job) => takeAnswer(job, listed(job), config));
+    await forEach(local, (job) => settleStop(job, config));
     await forEach(local, (job) => endHold(job, listed(job), config));
     if (watch) {
       const watched = local.filter((job) => job.watch && job.status === "open");
@@ -331,6 +429,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       });
     }
     await forEach(local, send);
+    const cleaning = { configDir, checkout: policy.checkout, orcaBin, base, worktrees, log };
+    await forEach(local, (job) => cleanUp(cleaning, job));
     const open: [JobState, ListedIssue][] = [];
     const ready: ListedIssue[] = [];
     for (const issue of issues) {
@@ -412,6 +512,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
   async function start(job: JobState, issue: ListedIssue, config: RepoConfig): Promise<void> {
     const { limits } = policy;
     if (signal.aborted || running.size >= limits.stages) return;
+    // A request that came during this poll: the Job is put on Hold first.
+    if (stopRequested(configDir, job.issue)) return;
     const { stage } = job;
     const labels = (issue.labels ?? []).map(({ name }) => name);
     const choice = isWorkerStage(stage) ? choose(policy, job, stage, labels) : undefined;
@@ -436,8 +538,10 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       // Until a status line has told of the limits, one Worker finds out.
       if (!pace.hasReading() && count((other) => other.agent === agent) > 0) return;
     }
+    const end = new AbortController();
     const context = {
       ...contextOf(job, issue, config),
+      signal: AbortSignal.any([signal, end.signal]),
       ...(choice && { choice }),
       ...(agent === "claude" && {
         onStatus(text: string) {
@@ -461,7 +565,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         running.delete(job.issue);
         wake.abort();
       });
-    running.set(job.issue, { stage, agent, done });
+    running.set(job.issue, { stage, agent, end, done });
   }
 
   /** One poll: what needs no Stage is done, and then the free slots are filled. */
@@ -500,6 +604,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       if (wake.signal.aborted) return;
       const job: JobState = {
         issue: issue.number,
+        title: issue.title.slice(0, 200),
         branch: branchName(issue),
         base: config.baseBranch,
         status: "open",
@@ -565,7 +670,37 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     }
   }
 
+  /**
+   * A Stage of a Job that is to stop is ended at once; otherwise the Router is woken, and puts the
+   * Job on Hold before it does anything else.
+   */
+  function watchStops(): void {
+    try {
+      for (const number of jobNumbers(configDir)) {
+        if (!stopRequested(configDir, number)) continue;
+        const stage = running.get(number);
+        if (stage) stage.end.abort();
+        else wake.abort();
+      }
+    } catch (error) {
+      note("stop", `${explain(error)}; trying again later`);
+    }
+  }
+
+  async function takeStops(): Promise<void> {
+    const stopping = { configDir, orcaBin, checkout: policy.checkout, entryLabel, log };
+    for (const number of jobNumbers(configDir)) {
+      if (running.has(number) || !stopRequested(configDir, number)) continue;
+      try {
+        await applyStop(stopping, number);
+      } catch (error) {
+        note(`job ${number}`, `#${number}: ${explain(error)}; trying again later`);
+      }
+    }
+  }
+
   const unlock = await lockRouter(configDir);
+  let watching: NodeJS.Timeout | undefined;
   let pace: ReturnType<typeof createPace>;
   try {
     pace = createPace({
@@ -577,10 +712,12 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     });
     await recordLost();
     log(`watching ${policy.repository} every ${policy.pollMs / 1000} s`);
+    watching = setInterval(watchStops, STOP_CHECK_MS);
     let next = 0;
     let full = true;
     while (!signal.aborted) {
       wake = new AbortController();
+      await takeStops();
       const now = clock.now();
       if (now < heldUntil) {
         // No answer and no ended Stage cuts this short.
@@ -605,6 +742,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       full = (await rest(next)) === "poll";
     }
   } finally {
+    clearInterval(watching);
     // The Stages end by the same signal; the lock is held until the last of them has.
     await Promise.all([...running.values()].map(({ done }) => done));
     log("stopped");

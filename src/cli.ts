@@ -6,6 +6,8 @@ const USAGE = `Usage: maromflow <command>
 
 Commands:
   run            Take labelled tickets to merge-ready pull requests (--help for more)
+  status         Show what each Job is at
+  stop <issue>   End a Job's Worker and put the Job on Hold
   gate           Show a Gate and take its answer (the Router starts it)
   notice         Show an Exit notice (the Router starts it)
   run-worker     Run one Worker in the sandbox (--help for its options)
@@ -25,6 +27,14 @@ async function main(args: string[]): Promise<number> {
   if (args[0] === "run") {
     const { routerCommand } = await import("./router/command.ts");
     return routerCommand(args.slice(1));
+  }
+  if (args[0] === "status") {
+    const { statusCommand } = await import("./router/status.ts");
+    return statusCommand(args.slice(1));
+  }
+  if (args[0] === "stop") {
+    const { stopCommand } = await import("./router/stop-command.ts");
+    return stopCommand(args.slice(1));
   }
   if (args[0] === "gate") {
     const { gateCommand } = await import("./gate/program.ts");

@@ -225,9 +225,16 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
       }
       await gitOk(["-C", checkout, "update-ref", "-d", ref, tip]);
     }
+    // Saved first: a worktree that is there afterwards is the Job's, also if the answer is lost.
+    job.asked = true;
+    saveJob(context.configDir, job);
     return newWorktree(context, job, head);
   });
   if (made) return made;
+  if (job.asked) {
+    const worktree = await worktreeOf(checkout, job.branch);
+    if (worktree !== undefined) job.worktree = worktree;
+  }
   // Shows a missing skill before a Worker is paid for. A split's is looked for below.
   for (const stage of WORKER_STAGES.filter((stage) => stage !== "split")) {
     const read = await skillOf(context, stage);

@@ -221,8 +221,9 @@ export async function advanceJob(
     let ended: Ended;
     // A pull request that is merged or closed ends the Job, and its Worker with it.
     const closed = job.watch && (await watchPull(context, job));
-    if (closed?.ended()) {
-      await endJob(context, job, closed.ended() as "merged" | "closed");
+    const early = closed?.ended();
+    if (early) {
+      await endJob(context, job, early.how, early.head);
       return "finished";
     }
     // Saved before the Stage starts, so that no stop of the Router loses the attempt.
@@ -264,7 +265,7 @@ export async function advanceJob(
     const how = closed?.ended();
     if (how) {
       finish("killed");
-      await endJob(context, job, how);
+      await endJob(context, job, how.how, how.head);
       return "finished";
     }
     const verdict = ended.kind === "rejected" && ended.verdict;

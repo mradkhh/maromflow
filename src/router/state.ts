@@ -190,6 +190,8 @@ export interface RunningAttempt {
 /** What the Router keeps of one Job, in the Job's folder under the config folder. */
 export interface JobState {
   issue: number;
+  /** The issue's title, as last seen: for `maromflow status`. */
+  title?: string;
   branch: string;
   base: string;
   status: "open" | "done" | "stopped";
@@ -243,8 +245,26 @@ export interface JobState {
   redo?: { reason: string; draft: string };
   /** While there is one, the Job waits for the owner and takes no Stage. */
   gate?: Gate;
-  /** On Hold, until the entry label is put on the issue again. `gate` is then open again. */
-  hold?: { stage: StageName; labelledAt: number; gate?: TextGate | QuestionGate | SplitGate };
+  /** On Hold, until the entry label is put on the issue again. */
+  hold?: Hold;
+  /** What the Job waits for, and since when that has been so. `saveJob` keeps both. */
+  waits?: string;
+  since?: number;
+  /** maromflow asked Orca for the worktree: one that is then there is the Job's. */
+  asked?: true;
+  /** The worktree maromflow made. Only this one is ever removed. */
+  worktree?: string;
+  /** What a Job that is over has yet to put away. */
+  ending?: { gate?: Gate; drafts: string[] };
+  /** Of a merged Job, until its worktree and branch are removed, or kept for good. */
+  cleanup?: {
+    /** The head of the pull request as it was merged. */
+    head: string;
+    /** Attempts that did not get through. */
+    tries?: number;
+    /** Why everything is left as it is. */
+    kept?: { why: string; path: string };
+  };
   pending?: Pending;
   /** Comments to send before the next Stage. */
   outgoing?: Outgoing[];
@@ -269,6 +289,28 @@ export interface JobState {
   };
 }
 
+export interface Hold {
+  stage: StageName;
+  /** Only a label put on after this resumes the Job. Unknown until GitHub is asked after a stop. */
+  labelledAt?: number;
+  /** A Gate that was open, which opens again. */
+  gate?: TextGate | QuestionGate | SplitGate;
+  /** What asked for it. None in a state that an earlier version wrote, which a Gate did. */
+  by?: "gate" | "label" | "stop";
+  /** A failure Gate was put away: the end of the Hold counts as its "retry". */
+  retry?: boolean;
+  /** The entry label, once it is known. */
+  label?: string;
+}
+
+/** The draft files of a Gate, which go when it will not open again. */
+export const draftsOf = (gate: Gate) =>
+  gate.kind === "outbound-text"
+    ? gate.texts.map((text) => text.file)
+    : gate.kind === "ticket-split"
+      ? [gate.file]
+      : [];
+
 export const jobDir = (configDir: string, issue: number) => join(configDir, "jobs", String(issue));
 
 export function readJob(configDir: string, issue: number): JobState | undefined {
@@ -290,6 +332,12 @@ export function readJob(configDir: string, issue: number): JobState | undefined 
 export function saveJob(configDir: string, job: JobState): void {
   const dir = jobDir(configDir, job.issue);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const { status, stage, attempt, gate, hold } = job;
+  const waits = [status, stage, attempt, gate?.id, hold?.stage].join(" ");
+  if (waits !== job.waits) {
+    job.waits = waits;
+    job.since = Date.now();
+  }
   const next = join(dir, "state.json.new");
   writeFileSync(next, `${JSON.stringify(job, null, 2)}\n`, { mode: 0o600, flush: true });
   renameSync(next, join(dir, "state.json"));

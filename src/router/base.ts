@@ -38,6 +38,19 @@ export function baseBranches(github: GitHubClient, checkout: string, url: string
     const ref = baseRef(branch);
     const have = await git(["-C", checkout, "rev-parse", "--verify", "--quiet", ref]);
     if (have.stdout.trim() === head) return head;
+    await fetchInto(`refs/heads/${branch}`, ref, branch);
+    return (await gitOk(["-C", checkout, "rev-parse", ref])).trim();
+  }
+
+  /**
+   * Brings the commits of a pull request's head into the checkout, also when its branch is gone.
+   */
+  async function fetchPull(number: number): Promise<void> {
+    const ref = `refs/maromflow/pull/${number}`;
+    await fetchInto(`refs/pull/${number}/head`, ref, `pull request ${number}`);
+  }
+
+  async function fetchInto(from: string, ref: string, what: string): Promise<void> {
     const access = remoteAccess(url, await github.token());
     const fetched = await git(
       [
@@ -54,16 +67,15 @@ export function baseBranches(github: GitHubClient, checkout: string, url: string
         "--no-recurse-submodules",
         "--no-write-fetch-head",
         url,
-        `+refs/heads/${branch}:${ref}`,
+        `+${from}:${ref}`,
       ],
       access.env,
     );
     if (fetched.code !== 0) {
       throw new Error(
-        `fetching ${branch} failed: ${redact(fetched.stderr, access.secrets).trim()}`,
+        `fetching ${what} failed: ${redact(fetched.stderr, access.secrets).trim()}`,
       );
     }
-    return (await gitOk(["-C", checkout, "rev-parse", ref])).trim();
   }
 
   /** Read from the fetched commit, never from a working tree. */
@@ -92,5 +104,5 @@ export function baseBranches(github: GitHubClient, checkout: string, url: string
     return config;
   }
 
-  return { fetchBranch, repoConfig };
+  return { fetchBranch, fetchPull, repoConfig };
 }

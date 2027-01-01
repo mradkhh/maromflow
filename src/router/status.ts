@@ -1,0 +1,148 @@
+/**
+ * `maromflow status`: what the Jobs are at, from local files only. It takes no lock and changes
+ * nothing, so it works while the Router writes, and without the Router, Orca or GitHub. It is made
+ * for the width of a phone.
+ */
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { kindName, plain, STAGE_TITLES, wrap } from "../gate/text.ts";
+import { defaultConfigDir } from "../settings/policy.ts";
+import { WORKER_STAGES } from "../settings/repo-config.ts";
+import { routerRunning } from "./lock.ts";
+import { PACE_FILE } from "./pace.ts";
+import { type JobState, jobNumbers, readJob } from "./state.ts";
+import { stopRequested } from "./stop.ts";
+
+const USAGE = `Usage: maromflow status [--config-dir <dir>]
+
+Shows whether the Router runs, a Pace stop, and what each open Job is at.
+`;
+
+/** As a Gate marks what is not the program's own. */
+const MARK = "| ";
+
+export async function statusCommand(args: string[]): Promise<number> {
+  try {
+    const { values } = parseArgs({
+      args,
+      options: { "config-dir": { type: "string" }, help: { type: "boolean", short: "h" } },
+    });
+    if (values.help) {
+      process.stdout.write(USAGE);
+      return 0;
+    }
+    const configDir = resolve(values["config-dir"] ?? defaultConfigDir());
+    process.stdout.write(await report(configDir, Date.now()));
+    return 0;
+  } catch (error) {
+    process.stderr.write(`maromflow status: ${(error as Error).message}\n`);
+    return 2;
+  }
+}
+
+/** A time as the clock on this machine has it. */
+function when(time: number): string {
+  const at = new Date(time);
+  const two = (part: number) => String(part).padStart(2, "0");
+  const day = `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+  return `${day} ${two(at.getHours())}:${two(at.getMinutes())}`;
+}
+
+const quoted = (text: string, max: number) => wrap(plain(text, max) || "(nothing)", MARK);
+
+/** The Pace stop that the Router last saved, if it is still on. */
+function paceStop(configDir: string, now: number): { reason: string; until: number } | undefined {
+  try {
+    const { stop } = JSON.parse(readFileSync(join(configDir, PACE_FILE), "utf8"));
+    const good = typeof stop?.reason === "string" && typeof stop.until === "number";
+    return good && stop.until > now ? stop : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function report(configDir: string, now: number): Promise<string> {
+  const running = await routerRunning(configDir);
+  const pace = paceStop(configDir, now);
+  const head = [`Router: ${running ? "running" : "not running"}`];
+  if (pace) {
+    head.push(wrap(`Pace stop: ${plain(pace.reason, 200)}`), `until ${when(pace.until)}`);
+  }
+  const jobs: string[] = [];
+  for (const number of jobNumbers(configDir)) {
+    try {
+      const job = readJob(configDir, number);
+      const stopping = stopRequested(configDir, number);
+      const text = job && jobText(job, { running, paced: pace !== undefined, stopping, now });
+      if (text) jobs.push(text);
+    } catch {
+      jobs.push(`#${number}: its state cannot be read`);
+    }
+  }
+  return `${[head.join("\n"), ...(jobs.length > 0 ? jobs : ["No open Job."])].join("\n\n")}\n`;
+}
+
+interface Seen {
+  running: boolean;
+  paced: boolean;
+  stopping: boolean;
+  now: number;
+}
+
+/** One Job; nothing for one that is over and has left nothing behind. */
+function jobText(job: JobState, seen: Seen): string | undefined {
+  const kept = job.cleanup?.kept;
+  if (job.status !== "open") {
+    if (!kept) return undefined;
+    return [
+      `#${job.issue}: merged. Clean-up kept the`,
+      "worktree and the branch:",
+      quoted(kept.why, 300),
+      quoted(kept.path, 1000),
+    ].join("\n");
+  }
+  const title = job.title ?? job.watch?.title ?? job.gate?.title;
+  const stage = STAGE_TITLES[job.gate?.stage ?? job.hold?.stage ?? job.stage];
+  const attempt = job.running?.attempt ?? job.attempt;
+  const since = job.running?.startedAt ?? job.since;
+  return [
+    `#${job.issue}`,
+    ...(title === undefined ? [] : [quoted(title, 70)]),
+    attempt > 0 ? `${stage}, attempt ${attempt}` : stage,
+    ...(since === undefined ? [] : [`since ${when(since)}`]),
+    ...(seen.stopping ? [wrap("Stop requested.")] : []),
+    wrap(waiting(job, seen)),
+    ...(job.watch ? [wrap(plain(job.watch.url, 500))] : []),
+  ].join("\n");
+}
+
+/** What the Job waits for. */
+function waiting(job: JobState, { running, paced, now }: Seen): string {
+  const { gate, hold, watch } = job;
+  if (gate) return `Gate: ${kindName(gate)}. Answer it in Orca.`;
+  if (hold) {
+    const how = {
+      gate: "answered at a Gate",
+      label: "label removed",
+      stop: "maromflow stop",
+    }[hold.by ?? "gate"];
+    const label = hold.label === undefined ? "entry label" : `label ${plain(hold.label, 100)}`;
+    return `Hold (${how}). To end it, put the ${label} on the issue again.`;
+  }
+  if (job.running) {
+    return running ? "Running." : "Was running. It starts again with the Router.";
+  }
+  if (!running) return "Waits for the Router.";
+  if (job.notBefore !== undefined && job.notBefore > now) {
+    return `Waits to retry at ${when(job.notBefore)}.`;
+  }
+  if (watch && job.stage === "watch") {
+    return watch.notice
+      ? "Watch: merge-ready. Review and merge it."
+      : "Watch: the pull request is looked at each poll.";
+  }
+  const usesLimit = (WORKER_STAGES as readonly string[]).includes(job.stage);
+  if (paced && usesLimit) return "Waits for the usage limit (Pace stop).";
+  return "Waits for a free slot or the next poll.";
+}

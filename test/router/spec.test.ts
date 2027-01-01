@@ -993,10 +993,12 @@ describe.concurrent("what the Job reads of a spec", { timeout: 90_000 }, () => {
     await router.tick();
     expect(ran(w)).toEqual([2, 3]);
     expect(w.brief(1)["issue.md"]).toContain("in blue");
+    // The closed spec drops the Job: opening it again does not bring the Job back.
     w.github.issue(1).state = "open";
     await router.tick();
-    expect(ran(w)).toEqual([2, 3, 4]);
-    expect(w.github.pulls).toHaveLength(1);
+    await router.tick();
+    expect(ran(w)).toEqual([2, 3]);
+    expect(w.github.pulls).toEqual([]);
   });
 
   test("does not let a built ticket that left the spec go on blocking another", async () => {

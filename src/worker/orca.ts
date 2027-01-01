@@ -7,7 +7,7 @@ interface Reply {
   ok: boolean;
   result?: {
     terminal?: { handle?: string; exitCause?: unknown };
-    terminals?: { handle: string; title?: string }[];
+    terminals?: { handle: string; title?: string; verdict?: string }[];
     app?: { running?: boolean };
     runtime?: { reachable?: boolean };
   };
@@ -68,6 +68,18 @@ export async function createWorktree(
   }
 }
 
+/**
+ * Removes a worktree from disk and from Orca. Without `--force` git refuses one with changed or
+ * untracked files; without `--delete-branch` the branch stays. No hook of the repository runs. Orca
+ * stops the terminals of the worktree as it removes it.
+ */
+export async function removeWorktree(bin: string, path: string): Promise<void> {
+  const reply = await orca(bin, ["worktree", "rm", "--worktree", `path:${path}`], 5 * 60_000);
+  if (!reply.ok) {
+    throw new Error(`Orca removed no worktree: ${reply.error?.message ?? reply.error?.code}`);
+  }
+}
+
 export function orcaTerminals(bin: string) {
   const call = (args: string[]) => orca(bin, ["terminal", ...args]);
 
@@ -108,6 +120,18 @@ export function orcaTerminals(bin: string) {
     },
 
     close,
+
+    /** The terminals of a worktree that have not ended. */
+    async live(worktree: string): Promise<{ handle: string; title: string }[]> {
+      const reply = await call(["list", "--worktree", worktree]);
+      const terminals = reply.result?.terminals;
+      if (!reply.ok || !terminals) {
+        throw new Error(`Orca lists no terminals: ${reply.error?.message ?? reply.error?.code}`);
+      }
+      return terminals
+        .filter(({ verdict }) => verdict !== "exited")
+        .map(({ handle, title = "" }) => ({ handle, title }));
+    },
 
     /** Closes the terminals with this title, for one whose handle never came. */
     async closeTitled(worktree: string, title: string): Promise<void> {

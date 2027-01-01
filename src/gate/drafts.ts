@@ -39,6 +39,14 @@ async function ours(worktree: string, folder: string): Promise<boolean> {
   return (await gitOk(["-C", worktree, "ls-files", "--", folder])) === "";
 }
 
+const DRAFT = /^(\.maromflow-drafts(?:-[0-9a-f]{8})?)\/(?:\.gitignore|[0-9a-f]{8}-\d+\.md)$/;
+
+/** Whether the file at `path`, relative to the worktree, is a draft that maromflow wrote. */
+export async function isDraft(worktree: string, path: string): Promise<boolean> {
+  const folder = path.match(DRAFT)?.[1];
+  return folder !== undefined && (await ours(worktree, join(worktree, folder)));
+}
+
 /** Writes one file per text and returns their paths. The repository may have a path of the name. */
 export async function writeDrafts(
   worktree: string,
