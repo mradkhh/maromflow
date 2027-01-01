@@ -224,6 +224,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       await dropFolders({ configDir, log }, job);
     }
     log(`#${job.issue}: the Gate was answered: ${answer.answer}`);
+    if (job.hold) log(`#${job.issue}: on Hold: answered at a Gate`);
   }
 
   /** Goes on with a Job on Hold whose issue got the entry label anew. */
