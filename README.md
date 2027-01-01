@@ -40,6 +40,7 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
     "scriptSeconds": 3600,
     "pollSeconds": 120,
     "attempts": 3,
+    "limitRetries": 5,
     "limitWaitMinutes": 30,
     "ciWaitMinutes": 10,
     "stages": 2,
@@ -80,13 +81,14 @@ Each Worker's status line tells the Router how much of the subscription's two li
 
 - **5 hours:** from `fiveHourStopPercent` used, until the window resets.
 - **Week:** while the use is more than `weeklyMarginPoints` above the Pace line (the share of the week that has passed), until the line catches up; from `weeklyStopPercent`, until the reset.
-- **A Worker that hit a limit** has not failed: nothing is counted, and no subscription Stage of any Job starts until the window that reads nearly full (90 % or more) resets, or else for `limitWaitMinutes`.
+- **A Worker that hit a limit** has not failed: no failure is counted, and no subscription Stage of any Job starts until the window that reads nearly full (90 % or more) resets, the first of them if both do, or else for `limitWaitMinutes`. Its clone is not archived.
+- **Hits that no window explains** are bounded: after `limitRetries` of them in a row for one Job, a Gate opens for it. A Stage that ends otherwise, or an answer at a Gate, starts the count anew. A hit with a window nearly full never counts.
 
-Until a first reading arrives, one subscription Worker runs at a time. A window past its reset counts as 0 %. A stop and its end are logged once each. `pace.json` in the config folder keeps the last reading and the stop with its reason and end, over restarts. A Worker writes what is read, so a reading that cannot be true is left out, and none can hold the Router for longer than its window. Delete `pace.json`, with the Router stopped, to drop what it holds.
+Until a first reading arrives, one subscription Worker runs at a time. A window past its reset counts as 0 %. Of two readings of one window the higher use stays, so that a Worker that is behind cannot lift a stop; otherwise the later window counts. A stop and its end are logged once each. `pace.json` in the config folder keeps the last reading and the stop with its reason and end, over restarts. A Worker writes what is read, so a reading that cannot be true is left out, and none can hold the Router for longer than its window. Delete `pace.json`, with the Router stopped, to drop what it holds.
 
 ### Ledger
 
-`ledger.jsonl` in the config folder (only you can read it) gets one line per Stage attempt: Job, Stage, attempt, outcome (`done`, `failed`, `gate`, `limit` or `killed`), duration and end time; of a Worker also agent, model, tokens (input, output, cache read, cache write) and, for Claude, `costEstimateUsd`, the client's estimate, which is not what your subscription costs. The counts come from the Worker's own transcripts and status line. What could not be read is `null`, not 0, and counts that may be too low are marked `partial`. A Stage that a stop of the Router ends is `killed`. One that was running when the Router was killed is recorded at the next start, with no duration.
+`ledger.jsonl` in the config folder (only you can read it) gets one line per Stage attempt: Job, Stage, attempt, outcome (`done`, `failed`, `gate`, `limit` or `killed`), duration and end time; of a Worker also agent, model, tokens (input, output, cache read, cache write) and, for Claude, `costEstimateUsd`, the client's estimate, which is not what your subscription costs. The counts come from the Worker's own transcripts and status line. What could not be read is `null`, not 0, and counts that may be too low are marked `partial`. A Stage that a stop of the Router ends is `killed`. One that was running when the Router was killed is recorded at the next start, with no duration, after what is left of it has been ended. When the file cannot be written, the log says so once and the Jobs go on without entries.
 
 The Exit notice and a repeated-failure Gate show the Job's total. Nothing of it goes to GitHub.
 
@@ -102,7 +104,7 @@ Claude Code with a model that a server on this machine runs, such as LM Studio. 
 }
 ```
 
-A stage, the `escalation` or an Override may name its `agent`: `claude`, the default, or `claude-local`. maromflow never switches to it by itself. The URL is `http://127.0.0.1:<port>` or `http://localhost:<port>`; `contextTokens` may be left out. Such a Worker runs in the same sandbox, with every model name pointing at the Stage's model. It is given no login, may send only messages to that port, and cannot reach Anthropic's API. While the server does not answer, its Stages wait, and nothing is counted. There is no cost, no Pace reading, and a rate-limit error of the server is an ordinary failure.
+A stage, the `escalation` or an Override may name its `agent`: `claude`, the default, or `claude-local`. maromflow never switches to it by itself. The URL is `http://127.0.0.1:<port>` or `http://localhost:<port>`; `contextTokens` may be left out. Such a Worker runs in the same sandbox, with every model name pointing at the Stage's model. It is given no login, may send only messages to that port, and cannot reach Anthropic's API. While the server does not answer, its Stages wait, and nothing is counted. There is no cost, no Pace reading and no usage limit: a rate-limit error of the server is an ordinary failure.
 
 **Repo config**, `.maromflow.json` in the target repo. It counts only once it is on the base branch. It is looked for on the default branch first; if it names another base branch, the file on that branch counts.
 
@@ -243,7 +245,7 @@ When the base is merged in where needed, CI is green for the very commit that pa
 
 A Gate is where a Job waits for you: it keeps failing, a Worker wants to write a comment or proposes tickets, or a decision is yours. All of them look and behave alike; only their answers differ.
 
-A Job never gives up by itself. It waits at a Gate when a Stage keeps failing, a Worker says it is blocked, GitHub refuses one of its writes or keeps failing for some eight hours, or its worktree cannot be used. A change to CI workflow files opens a Gate at once. A waiting Job takes no Stage: the other Jobs go on.
+A Job never gives up by itself. It waits at a Gate when a Stage keeps failing, a Worker says it is blocked, a usage limit is hit again and again with no window to explain it, GitHub refuses one of its writes or keeps failing for some eight hours, or its worktree cannot be used. A change to CI workflow files opens a Gate at once. A waiting Job takes no Stage: the other Jobs go on.
 
 The Gate is a small program without an LLM in a terminal of the Job's Orca worktree. For a Job that cannot go on it shows the Job, the Stage, why it stopped, what was tried and the end of the last error, and waits for one line, typed on the computer or in Orca mobile:
 

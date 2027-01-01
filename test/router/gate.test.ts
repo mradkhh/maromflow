@@ -721,9 +721,10 @@ fi`);
     w.ticket(2);
     const router = w.start();
     await router.idle();
-    const first = await w.gate(2);
-    const [one, two] = w.gates();
-    expect([one?.title, first.title]).toEqual([
+    await w.gate(2);
+    // The two Jobs start side by side, so either Gate may be the first.
+    const [one, two] = w.gates().sort((a, b) => a.title.localeCompare(b.title));
+    expect([one?.title, two?.title]).toEqual([
       "maromflow gate #1 Build",
       "maromflow gate #2 Build",
     ]);
@@ -739,7 +740,8 @@ fi`);
   });
 
   test("runs answered Jobs in the order of their labels", async () => {
-    const w = await world();
+    // With one Stage at a time, the order of the pull requests is the order of the starts.
+    const w = await world({ policy: { limits: { stages: 1 } } });
     w.script(ASKS);
     w.ticket(1);
     w.ticket(2);
