@@ -227,6 +227,8 @@ export async function startFakeGitHub(
     redirectGitTo: undefined as string | undefined,
     /** Every POST to the repo is refused like this. */
     failWith: undefined as { status: number; headers: Record<string, string> } | undefined,
+    /** An API request waits for what this gives before it is answered. */
+    hold: undefined as ((request: string) => Promise<unknown> | undefined) | undefined,
     /** API requests that match are answered like this and do nothing. */
     outage: undefined as
       | {
@@ -971,6 +973,7 @@ export async function startFakeGitHub(
     const handle = async () => {
       if (!at.pathname.startsWith("/api/")) return serveGit(request, response, at, seen);
       const text = (await read(request)).toString();
+      await settings.hold?.(`${seen.method} ${seen.path}`);
       const answer = rest(
         seen.method,
         at,

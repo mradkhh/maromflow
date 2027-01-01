@@ -1,4 +1,8 @@
-/** Takes one Job as far as it can go now: Stage, then its report, then the next Stage. */
+/**
+ * Takes one Job as far as it can go now: what its last Stage left to send, then, if it may, one
+ * Stage and what that one leaves.
+ */
+import { randomUUID } from "node:crypto";
 import { kindName } from "../gate/text.ts";
 import { OutboxRefusal, UnresolvedThread, UnseenTicket } from "../outbox/index.ts";
 import { orcaRunning } from "../worker/orca.ts";
@@ -7,6 +11,7 @@ import type { Clock } from "./clock.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
 import { dropFolders } from "./folders.ts";
 import { noteTried, openGate, type Stopped, sayWaiting } from "./gate.ts";
+import { type Outcome, record } from "./ledger.ts";
 import { sendOutgoing } from "./outgoing.ts";
 import { type Ended, publicText, STAGES, type StageContext, worktreeOf } from "./stages.ts";
 import { type Gate, type JobState, saveJob } from "./state.ts";
@@ -19,12 +24,36 @@ import { endJob, isIdle, watchPull } from "./watch.ts";
 /** How often a ticket that is not seen is looked for again before the owner is asked. */
 const MAX_LOOKS = 3;
 
-/** "finished": the Job needs no Stage now: it is done or stopped, or waits for the owner. */
+export interface Turn {
+  /** Whether a Stage may be run. Without it only what needs no Stage is done. */
+  run: boolean;
+  /** GitHub has asked to be left alone: nothing is sent now. */
+  held: () => boolean;
+  /** Pauses the subscription. True when a limit window reads nearly full. */
+  limitHit: () => boolean;
+  /** The Ledger cannot be written; the Job goes on without its entry. */
+  ledgerFailed: (error: unknown) => void;
+  /** Whether the Stage's model is on a server of this machine that does not answer. */
+  serverDown: () => Promise<boolean>;
+}
+
+/**
+ * "finished": the Job needs no Stage now: it is done or stopped, or waits for the owner. "ready":
+ * it needs one. "wait": it goes on at a later poll.
+ */
 export async function advanceJob(
-  context: StageContext,
+  given: Omit<StageContext, "onWorker">,
   job: JobState,
   clock: Clock,
-): Promise<"finished" | "wait"> {
+  turn: Turn,
+): Promise<"finished" | "ready" | "wait"> {
+  const context: StageContext = {
+    ...given,
+    onWorker: (worker) => {
+      if (job.running) job.running.worker = worker;
+      saveJob(given.configDir, job);
+    },
+  };
   const { configDir, policy, signal, log } = context;
   const save = () => saveJob(configDir, job);
   const waiting = (gate: Gate, why: string) => {
@@ -59,16 +88,29 @@ export async function advanceJob(
   const passOn = (error: unknown) => {
     if (isRateLimit(error) || isTokenError(error)) throw error;
   };
+  /** The Ledger entry of the attempt that has ended. */
+  const finish = (outcome: Outcome) => {
+    const { running } = job;
+    if (!running) return;
+    const now = clock.now();
+    // What the Stage did is worth more than its entry: it must not run again for want of one.
+    try {
+      record(configDir, job.issue, running, outcome, now - running.startedAt, now);
+    } catch (error) {
+      turn.ledgerFailed(error);
+    }
+    delete job.running;
+    save();
+  };
 
-  let ticketBuilt = false;
+  let ran = false;
   while (!signal.aborted) {
     if (job.status !== "open" || job.gate || job.hold) return "finished";
+    if (turn.held()) return "wait";
     if (job.notBefore !== undefined && clock.now() < job.notBefore) return "wait";
     if (job.report) {
-      const ofTicket = job.stage === "build" && job.spec !== undefined;
       try {
         await sendReport(context, job, job.report);
-        ticketBuilt ||= ofTicket;
       } catch (error) {
         passOn(error);
         if (isTransient(error) && backOff(error)) return "wait";
@@ -162,8 +204,8 @@ export async function advanceJob(
     }
     // Watch is no work: the Router looks at the pull request once each poll.
     if (isIdle(job)) return "finished";
-    // Back to the poll after a ticket: the spec is read anew, and other Jobs' answers are taken.
-    if (ticketBuilt) return "finished";
+    // Back to the poll after a Stage: answers are taken, and the free slot goes to whom it is due.
+    if (ran || !turn.run) return "ready";
     // A Stage starts only while Orca is open. The Router logs that.
     if (!(await orcaRunning(context.orcaBin))) return "wait";
 
@@ -175,6 +217,7 @@ export async function advanceJob(
     delete job.notBefore;
     save();
     log(`#${job.issue}: ${stage.title}, attempt ${job.attempt}`);
+    ran = true;
     let ended: Ended;
     // A pull request that is merged or closed ends the Job, and its Worker with it.
     const closed = job.watch && (await watchPull(context, job));
@@ -182,16 +225,26 @@ export async function advanceJob(
       await endJob(context, job, closed.ended() as "merged" | "closed");
       return "finished";
     }
+    // Saved before the Stage starts, so that no stop of the Router loses the attempt.
+    const { attempt } = job;
+    job.running = { id: randomUUID(), stage: job.stage, attempt, startedAt: clock.now() };
+    save();
     try {
       ended = await stage.run(
         closed ? { ...context, signal: AbortSignal.any([signal, closed.signal]) } : context,
         job,
       );
     } catch (error) {
-      passOn(error);
+      if (isRateLimit(error) || isTokenError(error)) {
+        finish("killed");
+        throw error;
+      }
       const { message } = error as Error;
       if (isTransient(error)) {
-        if (backOff(error)) return "wait";
+        if (backOff(error)) {
+          finish("failed");
+          return "wait";
+        }
         // The report of the stop gets tries of its own.
         job.outages = 0;
         ended = { kind: "stop", why: "GitHub kept failing. maromflow's log has the details." };
@@ -210,6 +263,7 @@ export async function advanceJob(
     }
     const how = closed?.ended();
     if (how) {
+      finish("killed");
       await endJob(context, job, how);
       return "finished";
     }
@@ -218,11 +272,19 @@ export async function advanceJob(
       log(`#${job.issue}: ${stage.title}: ${ended.why}`);
     } else if (ended.kind === "failed" || ended.kind === "rejected") {
       // A signal to the whole process group also ends the commands a Stage runs.
-      if (signal.aborted) return "wait";
+      if (signal.aborted) {
+        finish("killed");
+        return "wait";
+      }
       log(`#${job.issue}: ${stage.title} failed: ${ended.detail ?? ended.why}`);
-      // Orca closing under a Stage is not the Stage's failure.
-      if (!(await orcaRunning(context.orcaBin))) return "wait";
+      // Orca closing under a Stage is not the Stage's failure, nor is a model server that went.
+      if (!(await orcaRunning(context.orcaBin)) || (await turn.serverDown())) {
+        finish("killed");
+        return "wait";
+      }
     }
+    finish(outcomeOf(ended));
+    if (ended.kind !== "limit" && ended.kind !== "interrupted") delete job.limitHits;
 
     if (ended.kind !== "interrupted") {
       const outcome =
@@ -254,7 +316,6 @@ export async function advanceJob(
       case "ask":
         job.outages = 0;
         job.failures = 0;
-        job.limitHits = 0;
         ask(context, job, {
           ...asking(),
           ...(ended.question && { question: ended.question }),
@@ -310,20 +371,42 @@ export async function advanceJob(
         break;
       }
       case "limit":
-        job.limitHits += 1;
-        if (job.limitHits <= policy.limitRetries) {
-          job.notBefore = clock.now() + policy.limitWaitMs;
-          log(`#${job.issue}: usage limit; waiting ${policy.limitWaitMs / 60_000} minutes`);
-          save();
-          return "wait";
+        // No failure: the Stage starts again once the Pace stop that this makes is over.
+        if (!turn.limitHit()) job.limitHits = (job.limitHits ?? 0) + 1;
+        // Only hits that no window explains may go on for ever, so only they end at a Gate.
+        if ((job.limitHits ?? 0) >= policy.limitRetries) {
+          const why =
+            `The Worker hit a usage limit ${job.limitHits} times in a row, while no limit window ` +
+            "read as nearly full. Check your subscription, then answer `retry`.";
+          await stop({ why, noNote: true });
+          break;
         }
-        await stop({ why: `The Worker hit a usage limit ${job.limitHits} times.` });
-        break;
+        log(`#${job.issue}: the Worker hit a usage limit; the Stage starts again later`);
+        save();
+        return "wait";
     }
     if (job.report) job.report.text = publicText(job.report.text, context);
     save();
   }
   return "wait";
+}
+
+function outcomeOf(ended: Ended): Outcome {
+  switch (ended.kind) {
+    case "done":
+      return "done";
+    case "ask":
+      return "gate";
+    case "limit":
+      return "limit";
+    case "interrupted":
+      return "killed";
+    case "stop":
+      return ended.blocked ? "gate" : "failed";
+    default:
+      // A Review that found something has done its work.
+      return ended.kind === "rejected" && ended.verdict ? "done" : "failed";
+  }
 }
 
 /** The tickets the owner approved, on GitHub; then the Job goes on to build them. */
@@ -372,5 +455,4 @@ async function sendReport(
   job.stage = report.next;
   job.attempt = job.runs?.[report.next] ?? 0;
   job.failures = 0;
-  job.limitHits = 0;
 }

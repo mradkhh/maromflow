@@ -475,7 +475,7 @@ ${writes(done({ texts: [text("To nowhere.", 999)] }))}`);
   test("runs a redraft again until it gives a text, and publishes no word of it", async () => {
     const w = await withRepo(
       { verify: "test -f fixed.txt" },
-      { policy: { limits: { attempts: 2, limitRetries: 1, limitWaitMinutes: 1 } } },
+      { policy: { limits: { attempts: 2, limitWaitMinutes: 1 } } },
     );
     const count = join(w.scripts, "redrafts");
     const blocked = { status: "blocked", summary: "You said marzipan." };
@@ -521,11 +521,10 @@ fi`);
     expect(unwrapped((await w.gate(4)).shown())).toContain("The Worker redrafted no text.");
     await w.answer("retry");
     await router.tick(2000);
+    // Two usage limits, which only take time.
     await router.tick(2 * MINUTES);
-    expect((await w.gate(5)).shown()).toContain("usage limit");
-    await w.answer("retry");
-    await router.tick(2000);
-    expect((await w.gate(6)).shown()).toContain("| At last.");
+    await router.tick(2 * MINUTES);
+    expect((await w.gate(5)).shown()).toContain("| At last.");
     await w.answer("approve");
     await router.tick(2000);
     expect(sent(w)).toEqual(["At last."]);

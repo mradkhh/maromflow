@@ -28,7 +28,15 @@ import {
 } from "./brief.ts";
 import { findingsText, publicFindings } from "./findings.ts";
 import { readSkill } from "./skill.ts";
-import { type JobState, jobDir, readJob, type Spec, type StageName, saveJob } from "./state.ts";
+import {
+  type JobState,
+  jobDir,
+  type RunningAttempt,
+  readJob,
+  type Spec,
+  type StageName,
+  saveJob,
+} from "./state.ts";
 import { takeOut } from "./takeout.ts";
 import { numbered, readTickets, type SubIssue, subIssues, type Tickets } from "./tickets.ts";
 import { checkRisk, update } from "./watch-push.ts";
@@ -44,7 +52,15 @@ export interface StageContext {
   base: ReturnType<typeof baseBranches>;
   outbox: JobOutbox;
   issue: Issue;
-  agent: Agent;
+  agents: { claude: Agent; "claude-local"?: Agent };
+  /** What the Worker of this Stage is run as; none for a script. */
+  choice?: Chosen | Stop;
+  /** Takes turns with the other Stages for what changes the main checkout's worktrees. */
+  worktrees: <T>(work: () => Promise<T>) => Promise<T>;
+  /** The Worker is about to start. */
+  onWorker: (worker: NonNullable<RunningAttempt["worker"]>) => void;
+  /** What the Worker's status line says of the subscription's limits. */
+  onStatus: (text: string) => void;
   orcaBin: string;
   workerPollMs: number | undefined;
   scriptLauncher: string | undefined;
@@ -73,7 +89,15 @@ export type Ended =
       redrafted?: true;
     }
   /** The Job cannot go on, and another attempt would not help. */
-  | { kind: "stop"; why: string; public?: string; detail?: string; workflow?: string[] }
+  | {
+      kind: "stop";
+      why: string;
+      public?: string;
+      detail?: string;
+      workflow?: string[];
+      /** A Worker said that it cannot go on. */
+      blocked?: true;
+    }
   /**
    * Another attempt may help. `why` goes to GitHub, `detail` stays here, and `output` is a file
    * that holds more.
@@ -186,7 +210,9 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
   }
   const head = await context.base.fetchBranch(job.base);
   const ref = `refs/heads/${job.branch}`;
-  if ((await worktreeOf(checkout, job.branch)) === undefined) {
+  // One at a time: what Orca made is told by what is new in the list.
+  const made = await context.worktrees(async (): Promise<Ended | undefined> => {
+    if ((await worktreeOf(checkout, job.branch)) !== undefined) return undefined;
     const at = await git(["-C", checkout, "rev-parse", "--verify", "--quiet", ref]);
     if (at.code === 0) {
       // Left by an attempt that stopped midway. Orca would give a new branch another name.
@@ -199,9 +225,9 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
       }
       await gitOk(["-C", checkout, "update-ref", "-d", ref, tip]);
     }
-    const ended = await newWorktree(context, job, head);
-    if (ended) return ended;
-  }
+    return newWorktree(context, job, head);
+  });
+  if (made) return made;
   // Shows a missing skill before a Worker is paid for. A split's is looked for below.
   for (const stage of WORKER_STAGES.filter((stage) => stage !== "split")) {
     const read = await skillOf(context, stage);
@@ -504,44 +530,46 @@ async function stageBrief(context: StageContext, job: JobState, given: Instructi
   });
 }
 
+export type Chosen = Choice & { escalated?: true };
+
+/** The Stages that a Worker does. */
+export const isWorkerStage = (stage: StageName): stage is WorkerStage =>
+  (WORKER_STAGES as readonly string[]).includes(stage);
+
 /**
- * What the Worker of `stage` is run as. An Override label of the issue, read from GitHub now, goes
- * before the Policy and before Escalation.
+ * What the Worker of `stage` is run as. An Override label of the issue, as the poll that starts the
+ * Stage read it, goes before the Policy and before Escalation.
  */
-async function choose(
-  context: StageContext,
+export function choose(
+  policy: Policy,
   job: JobState,
   stage: WorkerStage,
-): Promise<Choice | Extract<Ended, { kind: "stop" }>> {
-  const { github, policy } = context;
-  if (policy.overrides.size > 0) {
-    const { labels = [] } = await github.request<{ labels?: { name: string }[] }>(
-      "GET",
-      `${github.repoPath}/issues/${job.issue}`,
-    );
-    const found = labels.flatMap(({ name }) => {
-      const choice = policy.overrides.get(name.toLowerCase());
-      return choice ? [{ name, choice }] : [];
-    });
-    const [first, ...others] = found;
-    if (first) {
-      const same = ({ choice }: (typeof found)[number]) =>
-        choice.model === first.choice.model && choice.effort === first.choice.effort;
-      if (others.every(same)) return first.choice;
-      const names = found.map(({ name }) => `\`${name}\``).join(", ");
-      return {
-        kind: "stop",
-        why: `The issue has Override labels that disagree: ${names}. Leave one of them.`,
-      };
-    }
+  labels: string[],
+): Chosen | Stop {
+  const found = labels.flatMap((name) => {
+    const choice = policy.overrides.get(name.toLowerCase());
+    return choice ? [{ name, choice }] : [];
+  });
+  const [first, ...others] = found;
+  if (first) {
+    const same = ({ choice }: (typeof found)[number]) =>
+      choice.model === first.choice.model &&
+      choice.effort === first.choice.effort &&
+      choice.agent === first.choice.agent;
+    if (others.every(same)) return first.choice;
+    const names = found.map(({ name }) => `\`${name}\``).join(", ");
+    return {
+      kind: "stop",
+      why: `The issue has Override labels that disagree: ${names}. Leave one of them.`,
+    };
   }
   const { escalation } = policy;
   const other = job.findings ? job.reviewFailures : job.watch?.round && job.watch.failures;
   const failures = (job.failed ? job.verifyFailures : other) ?? 0;
   // A redraft is no attempt of the loop.
   if (stage === "fix" && !job.redraft && escalation && failures >= escalation.after) {
-    context.log(`#${job.issue}: Escalation: the fix Worker is run as ${escalation.model}`);
-    return escalation;
+    const { after: _, ...choice } = escalation;
+    return { ...choice, escalated: true };
   }
   return policy[stage];
 }
@@ -570,8 +598,16 @@ async function runWorker(
     };
   }
   await context.base.fetchBranch(job.base);
-  const choice = await choose(context, job, stage);
+  const choice = context.choice;
+  if (!choice) throw new Error(`no model was chosen for ${stage}`);
   if ("kind" in choice) return { ended: choice };
+  if (choice.escalated) {
+    log(`#${job.issue}: Escalation: the fix Worker is run as ${choice.model}`);
+  }
+  const agent = choice.agent ?? "claude";
+  // Never another agent in its place: the subscription's token would go with it.
+  const program = context.agents[agent];
+  if (!program) throw new Error(`there is no agent ${agent}`);
   // A redraft is not the work of the Stage, so no skill of the Stage is needed for it.
   const skill = job.redraft ? undefined : await skillOf(context, stage);
   if (skill && "kind" in skill) return { ended: skill };
@@ -634,7 +670,15 @@ async function runWorker(
     allowedHosts: config.allowedHosts,
     hidden: secrets(context),
     commitMessage: (message) => neutraliseCommit(publicText(message, context)),
-    agent: context.agent,
+    agent: program,
+    onStart: (stageDir) =>
+      context.onWorker({
+        agent,
+        model: choice.model,
+        ...(choice.escalated && { escalated: true }),
+        stageDir,
+      }),
+    onStatus: context.onStatus,
     orcaBin: context.orcaBin,
     ...(context.workerPollMs !== undefined && { pollMs: context.workerPollMs }),
     signal: context.signal,
@@ -705,7 +749,12 @@ function asked(context: StageContext, job: JobState, result: StageResult) {
       if (question) return { kind: "ask", question: publicQuestion(question, context) };
       // The summary of a redraft may tell of what the owner said: only the Gate shows it.
       const hidden = redraft && { public: "The Worker that was to redraft the texts is blocked." };
-      return { kind: "stop", why: `The Worker is blocked.\n\n${summary}`, ...hidden };
+      return {
+        kind: "stop",
+        why: `The Worker is blocked.\n\n${summary}`,
+        blocked: true,
+        ...hidden,
+      };
     }
     if (redraft && !texts) return { kind: "failed", why: "The Worker redrafted no text." };
     return undefined;

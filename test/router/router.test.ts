@@ -124,8 +124,9 @@ describe.concurrent("the Router", { timeout: 60_000 }, () => {
     expect(await fast.start().idle()).toBe(7000);
   });
 
-  test("starts Jobs one at a time, in the order of their labels, over several pages", async () => {
-    const w = await world();
+  test("starts Jobs in the order of their labels, over several pages", async () => {
+    // With one Stage at a time, the order of the pull requests is the order of the starts.
+    const w = await world({ policy: { limits: { stages: 1 } } });
     w.github.settings.pageSize = 1;
     w.github.addIssue({ number: 1, title: "Ticket 1" });
     w.ticket(3);
@@ -257,8 +258,8 @@ ${result("blocked", "Which colour?")}`);
     expect(w.github.pulls).toEqual([]);
   });
 
-  test("waits out a usage limit, and only so often", async () => {
-    const limits = { attempts: 1, limitRetries: 1, limitWaitMinutes: 30 };
+  test("waits out a usage limit, and counts no failure", async () => {
+    const limits = { attempts: 1, limitWaitMinutes: 30 };
     const w = await world({ policy: { limits } });
     w.script("exit 42");
     w.ticket(1);
@@ -267,14 +268,17 @@ ${result("blocked", "Which colour?")}`);
     await router.tick();
     expect(w.terminals()).toHaveLength(1);
 
+    for (let hit = 2; hit <= 4; hit++) {
+      await router.tick(30 * 60_000);
+      expect(w.terminals()).toHaveLength(hit);
+    }
+    // Nothing of it reaches GitHub, and no Gate opens.
+    expect(w.reports(1)).toEqual([expect.stringContaining("Prepare: done")]);
+    expect(w.gates()).toEqual([]);
+
+    w.script(WORK);
     await router.tick(30 * 60_000);
-    expect(w.terminals()).toHaveLength(2);
-    await router.tick(30 * 60_000);
-    expect(w.terminals()).toHaveLength(2);
-    expect(w.reports(1)).toEqual([
-      expect.stringContaining("Prepare: done"),
-      expect.stringContaining("hit a usage limit 2 times"),
-    ]);
+    expect(w.github.pulls).toHaveLength(1);
   });
 
   test("starts no Stage while Orca is closed, and goes on when it is open", async () => {
@@ -544,7 +548,8 @@ ${result("done", `See ${paths}`)}`);
       await router.stop();
       router = w.start();
       await router.idle();
-      for (let tick = 0; tick < 30 && w.github.pulls.length === 0; tick++) {
+      // Ticket 2 does not wait for the Job that waits for its next try: it has its PR by now.
+      for (let tick = 0; tick < 30 && w.gates().length === 0; tick++) {
         await router.tick(3_600_000);
       }
       expect(w.github.pulls.map((pull) => pull.head)).toEqual(["maromflow/2-ticket-2"]);

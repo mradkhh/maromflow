@@ -52,6 +52,10 @@ _Avoid_: pause, cancel
 A change maromflow reacts to: a label, a CI result, a review or comment, a merge conflict, a Gate answer, or the end of a Stage.
 _Avoid_: trigger, signal, notification
 
+**Slot**:
+One of the places for a running Stage; the Policy says how many there are.
+_Avoid_: worker pool, thread, lane
+
 **Router**:
 The maromflow process, with no LLM, that turns each Event into the next Stage of a Job.
 _Avoid_: coordinator, daemon, engine, orchestrator
@@ -79,6 +83,10 @@ _Avoid_: config, rules
 **Repo config**:
 The facts about the target repo that maromflow needs, kept in that repo and valid only once merged into its base branch.
 _Avoid_: settings, project policy
+
+**claude-local**:
+The second agent: Claude Code with a model that a server on this machine runs, using no subscription.
+_Avoid_: local model, LM Studio
 
 **Override**:
 A label on one Job that replaces a Policy default for that Job only.

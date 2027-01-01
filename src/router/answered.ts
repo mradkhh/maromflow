@@ -30,7 +30,6 @@ function again(job: JobState, stage: StageName): void {
   job.stage = stage;
   job.attempt = job.runs?.[stage] ?? 0;
   job.failures = 0;
-  job.limitHits = 0;
   delete job.notBefore;
 }
 
@@ -142,6 +141,7 @@ export function applyAnswer(taking: Taking): string | undefined {
     report(job, gate, "answer", `**maromflow** Gate: the owner answered ${record}.${tail}`);
   };
 
+  delete job.limitHits;
   if (answer.answer === "hold") {
     say("hold. Put the label back to go on");
     job.hold = { stage: gate.stage, labelledAt: taking.labelledAt };

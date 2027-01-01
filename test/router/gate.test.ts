@@ -709,11 +709,11 @@ fi`);
 
   test("runs an answered Job before one that waits for a later attempt", async () => {
     const w = await world();
-    // Ticket 1 asks, then hits a limit. Ticket 2 asks, then does its work.
+    // Ticket 1 asks, then fails. Ticket 2 asks, then does its work.
     w.script(`if [ ! -f "$BRIEF/owner.md" ]; then
 ${result("blocked", "Which colour?")}
 elif grep -q 'Ticket 1' "$BRIEF/issue.md"; then
-exit 42
+exit 7
 else
 ${WORK}
 fi`);
@@ -721,16 +721,17 @@ fi`);
     w.ticket(2);
     const router = w.start();
     await router.idle();
-    const first = await w.gate(2);
-    const [one, two] = w.gates();
-    expect([one?.title, first.title]).toEqual([
+    await w.gate(2);
+    // The two Jobs start side by side, so either Gate may be the first.
+    const [one, two] = w.gates().sort((a, b) => a.title.localeCompare(b.title));
+    expect([one?.title, two?.title]).toEqual([
       "maromflow gate #1 Build",
       "maromflow gate #2 Build",
     ]);
     one?.type("retry blue");
     await until(() => !one?.alive());
     await router.tick(2000);
-    expect(state(w, 1).notBefore).toBeDefined();
+    expect(state(w, 1).failures).toBe(1);
 
     two?.type("retry blue");
     await until(() => !two?.alive());
@@ -739,7 +740,8 @@ fi`);
   });
 
   test("runs answered Jobs in the order of their labels", async () => {
-    const w = await world();
+    // With one Stage at a time, the order of the pull requests is the order of the starts.
+    const w = await world({ policy: { limits: { stages: 1 } } });
     w.script(ASKS);
     w.ticket(1);
     w.ticket(2);

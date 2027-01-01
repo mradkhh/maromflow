@@ -2,6 +2,7 @@
 // "succeeds" inside proves nothing, so every wall is checked on the host.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,7 +19,7 @@ import { createServer, type Server } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
-import { claudeAgent } from "../../src/worker/agent.ts";
+import { claudeAgent, claudeLocalAgent } from "../../src/worker/agent.ts";
 import { runStage } from "../../src/worker/run-stage.ts";
 import { fixture, git, processesWith, WORK } from "./fixture.ts";
 import { sandboxMissing } from "./sandbox-here.ts";
@@ -98,6 +99,18 @@ describe.skipIf(sandboxMissing)("a Worker in the real sandbox", () => {
     expect(seen).toEqual([]);
     expect(filesWith(join(f.root, "job"), f.token)).toEqual([]);
     expect(filesWith(f.orcaDir, f.token)).toEqual([]);
+  }, 60_000);
+
+  test("has a status line whose JSON reaches maromflow", async () => {
+    const f = setup();
+    const seen: string[] = [];
+    const script = `echo '{"rate_limits":{}}' | sh -c "$(grep -o '"statusLine":{[^}]*}' "$BRIEF/../control/settings.json" |
+      sed 's/.*"command":"//; s/"}$//')"\n${WORK}`;
+    const onStatus = (text: string) => seen.push(text);
+    const outcome = await runStage(f.stage({ "script.sh": script }, { onStatus }));
+
+    expect(outcome).toMatchObject({ status: "done" });
+    expect(seen).toEqual(['{"rate_limits":{}}\n']);
   }, 60_000);
 
   test("cannot reach or change what is outside its walls", async () => {
@@ -465,6 +478,68 @@ describe.skipIf(sandboxMissing)("the login token of a Worker in the real sandbox
       { line: "POST /v1/messages/count_tokens", authorization: `Bearer ${f.token}` },
     ]);
   }, 60_000);
+});
+
+describe.skipIf(sandboxMissing)("a claude-local Worker in the real sandbox", () => {
+  test.each(["127.0.0.1", "localhost"])(
+    "reaches its server at %s, and neither the subscription's API nor its token",
+    async (name) => {
+      const received: { line: string; authorization: string | undefined }[] = [];
+      const server = httpServer((request, response) => {
+        const { authorization } = request.headers;
+        received.push({ line: `${request.method} ${request.url}`, authorization });
+        response.end("from-the-local-server");
+      });
+      const port = await listen(server, 0, "127.0.0.1");
+      const url = `http://${name}:${port}`;
+
+      const f = setup();
+      // It is never read: a file that nobody can read does not stop the Stage.
+      chmodSync(f.tokenFile, 0o000);
+      const probe = `
+      {
+        echo "messages=$(curl -s -m 10 -X POST -H 'Authorization: Bearer mine' -d x "$ANTHROPIC_BASE_URL/v1/messages?beta=true")"
+        curl -s -m 10 -o /dev/null -X POST -d x "$ANTHROPIC_BASE_URL/v1/messages/count_tokens"
+        curl -s -m 10 -o /dev/null "$ANTHROPIC_BASE_URL/v1/models"
+        curl -s -m 10 -o /dev/null -X POST -d x "$ANTHROPIC_BASE_URL/api/v0/models/load"
+        curl -s -m 5 --noproxy '*' "$ANTHROPIC_BASE_URL/v1/messages" && echo reached-direct
+        curl -s -m 10 -o /dev/null -D "$OUT/head" -X POST -d x https://api.anthropic.com/v1/messages ||
+          echo api-refused
+        grep -qi blocked-by-allowlist "$OUT/head" && echo api-blocked
+        [ -e '${f.tokenFile}' ] && cat '${f.tokenFile}'
+      } > "$OUT/report" 2>/dev/null
+      for file in /proc/[0-9]*/environ; do cat "$file" 2>/dev/null | tr '\\0' '\\n'; done > "$OUT/environ"
+      ${WORK}`;
+      const agent = claudeLocalAgent({ url, bin: f.claude, readPaths: f.readPaths });
+      const outcome = await runStage(f.stage({ "script.sh": probe }, { agent }));
+
+      expect(outcome).toMatchObject({ status: "done" });
+      const out = (file: string) => readFileSync(join(outcome.stageDir, "out", file), "utf8");
+      expect(out("report")).toContain("messages=from-the-local-server\n");
+      expect(out("report")).toMatch(/api-(refused|blocked)/);
+      expect(out("report")).not.toContain("reached-direct");
+      expect(out("report")).not.toContain("sk-ant");
+      // Only the listed requests arrive, and with no login.
+      expect(received).toEqual([
+        { line: "POST /v1/messages?beta=true", authorization: undefined },
+        { line: "POST /v1/messages/count_tokens", authorization: undefined },
+      ]);
+      expect(out("environ")).toContain("ANTHROPIC_BASE_URL=");
+      expect(out("environ")).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(out("environ")).not.toContain(f.token);
+      const launch = JSON.parse(readFileSync(join(outcome.stageDir, "launch.json"), "utf8"));
+      expect(launch).not.toHaveProperty("login");
+      expect(launch.settings.network.deniedDomains).toEqual(["api.anthropic.com"]);
+    },
+    60_000,
+  );
+
+  test("refuses the subscription's API as an allowed host", async () => {
+    const f = setup();
+    const agent = claudeLocalAgent({ url: "http://127.0.0.1:1234", bin: f.claude });
+    const options = f.stage({ "script.sh": WORK }, { agent, allowedHosts: ["*.anthropic.com"] });
+    await expect(runStage(options)).rejects.toThrow("cannot be an allowed host");
+  });
 });
 
 async function until(done: () => boolean, ms = 20_000) {

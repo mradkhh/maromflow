@@ -113,9 +113,11 @@ describe.concurrent("the end of a Stage", { timeout: 30_000 }, () => {
     expect(f.terminals()).toMatchObject([{ closed: true }]);
   });
 
-  test("a usage limit is its own ending", async () => {
-    const { f, outcome } = await run({ "script.sh": "exit 42" });
+  test("a usage limit is its own ending, of which no files are kept", async () => {
+    const { f, outcome } = await run({ "script.sh": "echo x > half-done; exit 42" });
     expect(outcome.status).toBe("limit-hit");
+    expect(outcome).not.toHaveProperty("files");
+    expect(existsSync(join(outcome.stageDir, "clone.tar"))).toBe(false);
     expect(f.terminals()).toMatchObject([{ closed: true }]);
   });
 

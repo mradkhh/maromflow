@@ -10,7 +10,7 @@ Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only d
 maromflow run [--config-dir <dir>]   # from source: node src/cli.ts run
 ```
 
-It watches one repository. An open issue with the entry label becomes a Job: Prepare (a branch and an Orca worktree), Build (one Worker in the sandbox), Verify (the repository's own command), [Review](#review) (a second Worker), Publish (a draft PR with `Closes #N`) and [Watch](#watch), with a Stage report on the issue after each. Jobs run one at a time, in the order their issues were labelled; one that only waits in Watch holds up no other. A [spec](#specs) is one Job with one branch and one PR. Child tickets start nothing; an issue with an open `blocked by` waits, and holds up no other.
+It watches one repository. An open issue with the entry label becomes a Job: Prepare (a branch and an Orca worktree), Build (one Worker in the sandbox), Verify (the repository's own command), [Review](#review) (a second Worker), Publish (a draft PR with `Closes #N`) and [Watch](#watch), with a Stage report on the issue after each. A few Stages run [at once](#limits-the-ledger-and-claude-local), Jobs in the order their issues were labelled. A [spec](#specs) is one Job with one branch and one PR. Child tickets start nothing; an issue with an open `blocked by` waits, and holds up no other.
 
 Whoever may set a label can start a Job. The issue's text goes to the Worker as data, and is only as trustworthy as the people who can write it.
 
@@ -42,12 +42,18 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
     "attempts": 3,
     "limitRetries": 5,
     "limitWaitMinutes": 30,
-    "ciWaitMinutes": 10
+    "ciWaitMinutes": 10,
+    "stages": 2,
+    "verifyStages": 1,
+    "claudeLocalStages": 1,
+    "fiveHourStopPercent": 80,
+    "weeklyMarginPoints": 10,
+    "weeklyStopPercent": 90
   }
 }
 ```
 
-`app.keyFile`, `effort`, `stages.split`, `stages.fix`, `stages.review`, `escalation`, `overrides` and `limits` may be left out; the values shown for `app.keyFile`, `limits` and `escalation.after` are the defaults. There is no default model: without `stages.split`, `stages.fix` or `stages.review`, that Worker is run as `stages.build`. `scriptSeconds` is the time limit of one run of the install or verify command; left out, it is `stageMinutes`.
+`app.keyFile`, `effort`, `stages.split`, `stages.fix`, `stages.review`, `escalation`, `overrides`, `limits` and [`claudeLocal`](#claude-local) may be left out; the values shown for `app.keyFile`, `limits` and `escalation.after` are the defaults. There is no default model: without `stages.split`, `stages.fix` or `stages.review`, that Worker is run as `stages.build`. `scriptSeconds` is the time limit of one run of the install or verify command; left out, it is `stageMinutes`.
 
 **Escalation** moves a failing fix loop to a stronger model before the Gate. With `escalation`, a loop [ends](#review) like this: `after` failures, then one more fix Worker run as `escalation`, then the Gate. With the default, 2, that is two failures, one attempt on the stronger model, and the Gate. `limits.attempts` then no longer counts in the two fix loops. Only the fix Worker changes: Build and Review are never escalated, and neither is a redraft.
 
@@ -62,6 +68,43 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
 ```
 
 **Override labels.** A label named under `overrides`, put on a Job's issue, has every Worker of that Job (split, Build, fix and Review) run with its model and effort, in place of the Policy's. Leaving `effort` out means no effort is passed. Escalation does not replace an Override: the loop still ends after the same number of failures, but the last attempt runs on your label's model. The labels are read when each Worker starts, so a change counts from the next Worker on. Two Override labels that disagree stop the Job at a Gate: take one off and answer `retry`. Label names count without regard to case. Whoever may set a label on the issue can set an Override.
+
+## Limits, the Ledger and claude-local
+
+### Stages at once
+
+The Router goes on polling while Stages run, so Gates, answers, new labels and pull requests are seen meanwhile. At most `limits.stages` Stages run at once, of them `limits.verifyStages` Verify and `limits.claudeLocalStages` on claude-local. A free place goes to a Job that is under way before a new one, and among those to the one labelled first. A Job at a Gate, on Hold, in Watch with nothing to do, or waiting, takes none. One Job runs one Stage at a time. A removed label holds the Job when its running Stage ends.
+
+### Pace stop
+
+Each Worker's status line tells the Router how much of the subscription's two limit windows is used, by all your sessions together. While a Pace stop is on, no new Stage that uses the subscription starts. Running Workers finish, and scripts, claude-local Stages, Gates, answers and Watch go on.
+
+- **5 hours:** from `fiveHourStopPercent` used, until the window resets.
+- **Week:** while the use is more than `weeklyMarginPoints` above the Pace line (the share of the week that has passed), until the line catches up; from `weeklyStopPercent`, until the reset.
+- **A Worker that hit a limit** has not failed: no failure is counted, and no subscription Stage of any Job starts until the window that reads nearly full (90 % or more) resets, the first of them if both do, or else for `limitWaitMinutes`. Its clone is not archived.
+- **Hits that no window explains** are bounded: after `limitRetries` of them in a row for one Job, a Gate opens for it. A Stage that ends otherwise, or an answer at a Gate, starts the count anew. A hit with a window nearly full never counts.
+
+Until a first reading arrives, one subscription Worker runs at a time. A window past its reset counts as 0 %. Of two readings of one window the higher use stays, so that a Worker that is behind cannot lift a stop; otherwise the later window counts. A stop and its end are logged once each. `pace.json` in the config folder keeps the last reading and the stop with its reason and end, over restarts. A Worker writes what is read, so a reading that cannot be true is left out, and none can hold the Router for longer than its window. Delete `pace.json`, with the Router stopped, to drop what it holds.
+
+### Ledger
+
+`ledger.jsonl` in the config folder (only you can read it) gets one line per Stage attempt: Job, Stage, attempt, outcome (`done`, `failed`, `gate`, `limit` or `killed`), duration and end time; of a Worker also agent, model, tokens (input, output, cache read, cache write) and, for Claude, `costEstimateUsd`, the client's estimate, which is not what your subscription costs. The counts come from the Worker's own transcripts and status line. What could not be read is `null`, not 0, and counts that may be too low are marked `partial`. A Stage that a stop of the Router ends is `killed`. One that was running when the Router was killed is recorded at the next start, with no duration, after what is left of it has been ended. When the file cannot be written, the log says so once and the Jobs go on without entries.
+
+The Exit notice and a repeated-failure Gate show the Job's total. Nothing of it goes to GitHub.
+
+### claude-local
+
+Claude Code with a model that a server on this machine runs, such as LM Studio. The server must speak Anthropic's `/v1/messages`.
+
+```json
+"claudeLocal": { "url": "http://127.0.0.1:1234", "contextTokens": 32000 },
+"stages": {
+  "build": { "model": "<local model>", "agent": "claude-local" },
+  "review": { "model": "<model>" }
+}
+```
+
+A stage, the `escalation` or an Override may name its `agent`: `claude`, the default, or `claude-local`. maromflow never switches to it by itself. The URL is `http://127.0.0.1:<port>` or `http://localhost:<port>`; `contextTokens` may be left out. Such a Worker runs in the same sandbox, with every model name pointing at the Stage's model. It is given no login, may send only messages to that port, and cannot reach Anthropic's API. While the server does not answer, its Stages wait, and nothing is counted. There is no cost, no Pace reading and no usage limit: a rate-limit error of the server is an ordinary failure.
 
 **Repo config**, `.maromflow.json` in the target repo. It counts only once it is on the base branch. It is looked for on the default branch first; if it names another base branch, the file on that branch counts.
 
@@ -131,7 +174,7 @@ A Gate opens, before any Worker is paid for, when maromflow cannot tell what to 
 
 The tickets are read again before each Build, the Review and Publish. **When one was added, closed or taken out of the spec, a Gate says which**; `retry` goes on with the tickets as they are then. Work that is built stays on the branch; the PR no longer closes a ticket that left the spec. When a Worker left commits for a ticket that then left the spec before it was built, the Gate, the Review and the PR description name it, and the PR does not close it. A built ticket that is closed changes nothing. An edited title or body counts from the next Worker on: a built ticket is not built again, and the Review judges the branch against the new text.
 
-**A failure never repeats a ticket that is built**, also after `retry`, a Hold, a usage limit or a restart. `limits.attempts` and `limits.limitRetries` count anew for each ticket; the two [fix loops](#review) count over the whole Job. A note you answer at a Gate of one ticket's Build goes to that ticket's Workers and to the Review, not to the other tickets. Every such Gate names the ticket. A ticket whose Worker commits nothing has failed: if there is nothing left to do for it, close it on GitHub and answer `retry`, twice (the second Gate says that it was closed).
+**A failure never repeats a ticket that is built**, also after `retry`, a Hold, a usage limit or a restart. `limits.attempts` counts anew for each ticket; the two [fix loops](#review) count over the whole Job. A note you answer at a Gate of one ticket's Build goes to that ticket's Workers and to the Review, not to the other tickets. Every such Gate names the ticket. A ticket whose Worker commits nothing has failed: if there is nothing left to do for it, close it on GitHub and answer `retry`, twice (the second Gate says that it was closed).
 
 Whether a Job is a spec is decided in Prepare: sub-issues added to a standalone ticket later are not read.
 
@@ -160,7 +203,7 @@ The report on the issue holds as many findings as GitHub takes in one comment, a
 
 ## Watch
 
-After Publish the Job stays with its PR until it is merged or closed. The Router looks at the PR once each poll; no Worker runs while nothing is open. Jobs in Watch take no turn from others: a new Job starts and runs meanwhile, and Watch Jobs are looked at between the Jobs, as one Stage runs at a time.
+After Publish the Job stays with its PR until it is merged or closed. The Router looks at the PR once each poll; no Worker runs while nothing is open. Jobs in Watch take no [place](#stages-at-once) from others, and are looked at while other Jobs' Stages run.
 
 **A round** reads the PR once, collects everything that is open, and gives all of it to one fix Worker. Its work must pass [Verify](#install-and-verify) before it is pushed; then the answers are sent. What arrives while it runs waits for the next round. **Review is not run again in Watch**: what a round changes is checked by Verify, CI and you.
 
@@ -202,7 +245,7 @@ When the base is merged in where needed, CI is green for the very commit that pa
 
 A Gate is where a Job waits for you: it keeps failing, a Worker wants to write a comment or proposes tickets, or a decision is yours. All of them look and behave alike; only their answers differ.
 
-A Job never gives up by itself. It waits at a Gate when a Stage keeps failing, a Worker says it is blocked, a usage limit is hit too often, GitHub refuses one of its writes or keeps failing for some eight hours, or its worktree cannot be used. A change to CI workflow files opens a Gate at once. A waiting Job takes no Stage: the other Jobs go on.
+A Job never gives up by itself. It waits at a Gate when a Stage keeps failing, a Worker says it is blocked, a usage limit is hit again and again with no window to explain it, GitHub refuses one of its writes or keeps failing for some eight hours, or its worktree cannot be used. A change to CI workflow files opens a Gate at once. A waiting Job takes no Stage: the other Jobs go on.
 
 The Gate is a small program without an LLM in a terminal of the Job's Orca worktree. For a Job that cannot go on it shows the Job, the Stage, why it stopped, what was tried and the end of the last error, and waits for one line, typed on the computer or in Orca mobile:
 

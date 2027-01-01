@@ -28,15 +28,18 @@ export function readWorkerFile(path: string, maxBytes: number): string | null {
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("it is not a regular file");
-    const buffer = Buffer.alloc(maxBytes + 1);
+    // In pieces, so that a small file does not take a buffer of the greatest size.
+    const pieces: Buffer[] = [];
     let length = 0;
-    let read = -1;
-    while (read !== 0 && length < buffer.length) {
-      read = readSync(fd, buffer, length, buffer.length - length, null);
+    while (length <= maxBytes) {
+      const piece = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - length));
+      const read = readSync(fd, piece, 0, piece.length, null);
+      if (read === 0) break;
+      pieces.push(piece.subarray(0, read));
       length += read;
     }
     if (length > maxBytes) throw new Error(`it is larger than ${maxBytes} bytes`);
-    return buffer.toString("utf8", 0, length);
+    return Buffer.concat(pieces).toString("utf8");
   } finally {
     closeSync(fd);
   }

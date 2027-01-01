@@ -3,13 +3,23 @@ import { git, gitOk, redact, remoteAccess } from "../outbox/git.ts";
 import { type GitHubClient, GitHubError } from "../outbox/github.ts";
 import { SettingsError } from "../settings/fields.ts";
 import { parseRepoConfig, REPO_CONFIG_FILE, type RepoConfig } from "../settings/repo-config.ts";
+import { serial } from "./serial.ts";
 
 /** A ref of maromflow's own, so that no branch and no remote of the human's is moved. */
 export const baseRef = (branch: string) => `refs/maromflow/base/${branch}`;
 
 export function baseBranches(github: GitHubClient, checkout: string, url: string) {
+  /** Two fetches into one ref at once fail on git's lock, so they take turns. */
+  const turns = new Map<string, ReturnType<typeof serial>>();
+
   /** Brings `branch` of GitHub to its ref in the checkout, and returns its commit. */
-  async function fetchBranch(branch: string): Promise<string> {
+  function fetchBranch(branch: string): Promise<string> {
+    const turn = turns.get(branch) ?? serial();
+    turns.set(branch, turn);
+    return turn(() => fetchNow(branch));
+  }
+
+  async function fetchNow(branch: string): Promise<string> {
     const valid = await git(["check-ref-format", `refs/heads/${branch}`]);
     if (valid.code !== 0 || branch.startsWith("-")) {
       throw new Error(`"${branch}" is not a branch name`);

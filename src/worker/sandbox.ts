@@ -38,6 +38,8 @@ export interface Walls {
   readOnly: string[];
   /** Every host that may be reached, for a Worker the agent's API among them. */
   hosts: string[];
+  /** Hosts that stay out of reach whatever `hosts` says. */
+  denied?: string[];
   /**
    * The command may open Unix sockets. `srt` cannot tell one from another on Linux, so those of
    * this machine are kept out by hiding their files.
@@ -69,7 +71,7 @@ export function sandboxSettings(walls: Walls) {
   return {
     network: {
       allowedDomains: walls.hosts,
-      deniedDomains: [],
+      deniedDomains: walls.denied ?? [],
       // Every request must be one the launcher can read and judge.
       tlsTerminate: {},
       refuseOpaqueTunnels: true,
