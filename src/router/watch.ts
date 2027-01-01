@@ -4,17 +4,18 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { removeDrafts } from "../gate/drafts.ts";
+import { removeDrafts, unedited } from "../gate/drafts.ts";
 import { plain } from "../gate/text.ts";
 import { gitAsk, gitOk } from "../outbox/git.ts";
 import { advanceBranch, openRepo } from "../worker/clone.ts";
+import { splitText } from "../worker/split.ts";
 import { baseRef } from "./base.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
 import { dropFolders } from "./folders.ts";
 import { closeGate, openGate, sayWaiting } from "./gate.ts";
 import { closeNotice, openNotice } from "./notice.ts";
 import { publicText, type StageContext, worktreeOf } from "./stages.ts";
-import { draftsOf, type JobState, jobDir, type StageName, saveJob } from "./state.ts";
+import { type Gate, type JobState, jobDir, type StageName, saveJob } from "./state.ts";
 import { checkLog, type FailedCheck, readCi } from "./watch-ci.ts";
 import { readComments } from "./watch-items.ts";
 import { mergeBase } from "./watch-merge.ts";
@@ -85,6 +86,14 @@ async function stop(
   log(`#${job.issue}: Watch stops at a Gate`);
 }
 
+/** The drafts of a Gate, each with the text that was written to it. */
+const written = (gate: Gate) =>
+  gate.kind === "outbound-text"
+    ? gate.texts.map(({ file, text }) => ({ file, text }))
+    : gate.kind === "ticket-split"
+      ? [{ file: gate.file, text: splitText(gate.tickets) }]
+      : [];
+
 /**
  * Ends the Job. What it must still put away is saved with it, and put away after: a Router that is
  * killed in between does the rest at its next start. Nothing of the worktree or branch is touched.
@@ -97,7 +106,12 @@ async function finishJob(
 ): Promise<void> {
   const open = [job.gate, job.hold?.gate].filter((gate) => gate !== undefined);
   job.status = status;
-  job.ending = { ...(job.gate && { gate: job.gate }), drafts: open.flatMap(draftsOf) };
+  // Of a dropped Job, what the owner has edited stays: nothing of it was sent.
+  const drafts = open
+    .flatMap(written)
+    .filter(({ file, text }) => status === "done" || unedited(file, text))
+    .map(({ file }) => file);
+  job.ending = { ...(job.gate && { gate: job.gate }), drafts };
   delete job.gate;
   delete job.hold;
   delete job.report;

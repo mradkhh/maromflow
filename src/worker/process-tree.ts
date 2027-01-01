@@ -125,7 +125,7 @@ export function busyIn(folder: string, terminals: string[]): string | undefined 
   const idle = new Set<number>();
   for (const handle of terminals) {
     const [shell, ...more] = processes.filter((one) => one.terminal === handle);
-    if (!shell) return "it has a terminal whose processes cannot be seen";
+    if (!shell) throw new Error("it has a terminal whose processes cannot be seen");
     const started = processes.filter((one) => one.parent === shell.pid);
     const busy = [shell, ...more, ...started].find((one) => !SHELLS.has(one.command));
     if (busy || more.length > 0 || started.length > 0) {

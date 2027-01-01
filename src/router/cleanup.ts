@@ -6,7 +6,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDraft } from "../gate/drafts.ts";
 import { gitAsk, gitOk } from "../outbox/git.ts";
-import { git, gitBytes } from "../worker/git.ts";
+import { git, gitBytes, gitHeard } from "../worker/git.ts";
 import { orcaTerminals, removeWorktree } from "../worker/orca.ts";
 import { busyIn } from "../worker/process-tree.ts";
 import { type baseBranches, baseRef } from "./base.ts";
@@ -30,13 +30,27 @@ export interface Cleaning {
 /** A reason to keep that no later try changes. */
 class Keep extends Error {}
 
+/** Something runs there. That ends by itself or the human ends it, so it counts as no try. */
+class Busy extends Error {}
+
 export async function cleanUp(cleaning: Cleaning, job: JobState): Promise<void> {
   const { cleanup } = job;
   if (!cleanup || cleanup.kept) return;
   const { configDir, log } = cleaning;
   const path = job.worktree ?? cleaning.checkout;
   try {
-    await cleaning.worktrees(() => remove(cleaning, job, cleanup.head));
+    const before = cleanup.waiting?.why;
+    delete cleanup.waiting;
+    await cleaning
+      .worktrees(() => remove(cleaning, job, cleanup.head))
+      .catch((error) => {
+        if (!(error instanceof Busy)) throw error;
+        cleanup.waiting = { why: error.message, path };
+        if (error.message !== before) {
+          log(`#${job.issue}: the clean-up waits: ${error.message} (${path})`);
+        }
+      });
+    if (cleanup.waiting) return saveJob(configDir, job);
     delete job.cleanup;
     log(`#${job.issue}: the worktree and the local branch are removed`);
   } catch (error) {
@@ -72,6 +86,7 @@ async function remove(cleaning: Cleaning, job: JobState, head: string): Promise<
     if (!(await gitAsk([...repo, "merge-base", "--is-ancestor", tip, head]))) {
       throw new Keep("the branch has commits that were not merged");
     }
+    await checkReflog(checkout, { at: checkout, ref, tip, head });
     return tip;
   };
 
@@ -84,6 +99,9 @@ async function remove(cleaning: Cleaning, job: JobState, head: string): Promise<
     throw new Keep("maromflow has no record that it made the worktree");
   }
   if (own && own.branch !== branch) throw new Keep("its worktree is not on the branch");
+  if (!own && existsSync(job.worktree) && (await mergedTip()) !== undefined) {
+    throw new Keep("its folder is still there, but git no longer knows it as a worktree");
+  }
 
   if (path !== undefined) {
     if (path !== job.worktree || realpathSync(checkout) === path) {
@@ -94,7 +112,7 @@ async function remove(cleaning: Cleaning, job: JobState, head: string): Promise<
     }
     const check = async () => {
       await mergedTip();
-      await checkWorktree(job, path);
+      await checkWorktree(checkout, job, path, head);
     };
     await check();
     const orca = orcaTerminals(orcaBin);
@@ -105,12 +123,12 @@ async function remove(cleaning: Cleaning, job: JobState, head: string): Promise<
     for (const { handle, title } of await orca.live(place)) {
       if (ours.test(title)) await orca.close(handle);
     }
-    const others = (await orca.live(place)).map(({ handle }) => handle);
-    // Orca would stop what runs in them as it removes the worktree.
-    const busy = busyIn(path, others);
-    if (busy) throw new Error(busy);
-    // Right before the deletion, once more.
+    // Once more, after the terminals are closed.
     await check();
+    // Last, right before the removal: Orca would stop what runs in the terminals that are left.
+    const others = (await orca.live(place)).map(({ handle }) => handle);
+    const busy = busyIn(path, others);
+    if (busy) throw new Busy(busy);
     await removeWorktree(orcaBin, path);
     if ((await worktreeOf(checkout, branch)) !== undefined) {
       throw new Error("Orca has not removed the worktree");
@@ -128,11 +146,45 @@ async function remove(cleaning: Cleaning, job: JobState, head: string): Promise<
   await git(checkout, ["config", "--remove-section", `branch.${branch}`]).catch(() => {});
 }
 
+/**
+ * Throws unless every commit that the reflog of `ref` names is kept without it. The reflog goes with
+ * the branch or the worktree, and may be all that names a commit that was amended, reset away or
+ * made on a detached HEAD. Kept are the commits of the merged head and of any branch, tag, remote
+ * ref or ref of maromflow's own. Without a whole reflog this cannot be told, and that keeps too.
+ */
+async function checkReflog(
+  checkout: string,
+  { at, ref, tip, head }: { at: string; ref: string; tip: string; head: string },
+): Promise<void> {
+  const logged = await git(at, ["config", "--type=bool", "core.logAllRefUpdates"]).catch(() => "");
+  const read = await gitHeard(at, ["reflog", "show", "--format=%H", ref, "--"]);
+  const named = read.stdout.split("\n").filter(Boolean);
+  if (logged === "false" || read.stderr !== "" || named[0] !== tip) {
+    throw new Keep(`git has no whole reflog of ${ref}, so commits that only it names may be lost`);
+  }
+  const asked = [...new Set(named), `^${head}`].join("\n");
+  const kept = ["--not", "--branches", "--tags", "--remotes", "--glob=refs/maromflow/"];
+  const list = ["rev-list", "--max-count=1", "--ignore-missing", "--stdin", ...kept];
+  const lost = (await gitBytes(checkout, list, Buffer.from(`${asked}\n`))).toString().trim();
+  if (lost) {
+    throw new Keep(
+      `only the reflog of ${ref} names commit ${lost.slice(0, 7)}, which was not merged`,
+    );
+  }
+}
+
 /** Throws unless the worktree holds nothing that only it holds. */
-async function checkWorktree(job: JobState, path: string): Promise<void> {
+async function checkWorktree(
+  checkout: string,
+  job: JobState,
+  path: string,
+  merged: string,
+): Promise<void> {
   const { branch } = job;
   const head = await git(path, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => "");
   if (head !== `refs/heads/${branch}`) throw new Keep("its worktree is not on the branch");
+  const tip = await git(path, ["rev-parse", "HEAD"]);
+  await checkReflog(checkout, { at: path, ref: "HEAD", tip, head: merged });
   const gitDir = await git(path, ["rev-parse", "--absolute-git-dir"]);
   const underWay = [
     "MERGE_HEAD",
@@ -149,8 +201,7 @@ async function checkWorktree(job: JobState, path: string): Promise<void> {
   if (index.split("\0").some((entry) => entry !== "" && !entry.startsWith("H "))) {
     throw new Keep("git is told to overlook files of its worktree");
   }
-  // Bytes: the first entry may start with a space.
-  const status = await gitBytes(path, [
+  const status = await gitHeard(path, [
     // The branch chooses no filter that runs on this machine.
     `--attr-source=${baseRef(job.base)}`,
     "--no-optional-locks",
@@ -161,7 +212,9 @@ async function checkWorktree(job: JobState, path: string): Promise<void> {
     "--ignored=matching",
     "--ignore-submodules=none",
   ]);
-  for (const entry of status.toString("utf8").split("\0").filter(Boolean)) {
+  // git says on the side what it could not read, and leaves it out of the list.
+  if (status.stderr !== "") throw new Keep(`git cannot see all of its worktree: ${status.stderr}`);
+  for (const entry of status.stdout.split("\0").filter(Boolean)) {
     const file = entry.slice(3);
     if (entry.startsWith("!! ") && (await isDraft(path, file))) continue;
     const what = entry.startsWith("!! ") ? "ignored" : "changed or new";

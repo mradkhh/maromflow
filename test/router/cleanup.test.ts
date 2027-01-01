@@ -3,6 +3,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -13,7 +14,18 @@ import {
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import { commitFile, hostGit } from "../fake-github/server.ts";
-import { BRANCH, LIMITS, notified, type Router, started, state, ticks } from "./watching.ts";
+import { processesWith } from "../worker/fixture.ts";
+import {
+  BRANCH,
+  gated,
+  LIMITS,
+  notified,
+  type Router,
+  started,
+  state,
+  ticks,
+  WRITER,
+} from "./watching.ts";
 import { OWNER, removeWorlds, until, type World } from "./world.ts";
 
 const children: ChildProcess[] = [];
@@ -24,10 +36,9 @@ afterAll(async () => {
 
 const MINUTES = 60_000;
 
-/** A merge-ready Job, its worktree, and what is there of both. */
+/** A Job with its pull request, its worktree, and what is there of both. */
 async function ready() {
   const { w, router, pull } = await started();
-  await ticks(router, notified(w));
   const worktree: string = state(w).worktree;
   expect(existsSync(worktree)).toBe(true);
   return { w, router, pull, worktree };
@@ -165,6 +176,42 @@ describe.concurrent("clean-up after a merge", { timeout: 120_000 }, () => {
       "not on the branch",
     ],
     ["a detached HEAD", (_, at) => hostGit(at, "switch", "-q", "--detach"), "not on the branch"],
+    [
+      "a commit made on a detached HEAD and left",
+      (_, at) => {
+        hostGit(at, "switch", "-q", "--detach");
+        commitFile(at, "aside.txt", "mine");
+        hostGit(at, "switch", "-q", BRANCH);
+      },
+      "only the reflog of HEAD",
+    ],
+    [
+      "a commit that was reset away",
+      (_, at) => {
+        commitFile(at, "aside.txt", "mine");
+        hostGit(at, "reset", "-q", "--hard", "HEAD~1");
+      },
+      "only the reflog",
+    ],
+    [
+      "a commit that was amended and then left",
+      (_, at) => {
+        const pushed = hostGit(at, "rev-parse", "HEAD");
+        hostGit(at, "commit", "-q", "--amend", "-m", "Mine");
+        hostGit(at, "reset", "-q", "--hard", pushed);
+      },
+      "only the reflog",
+    ],
+    [
+      "reflogs that git is told not to write",
+      (w) => hostGit(w.checkout, "config", "core.logAllRefUpdates", "false"),
+      "no whole reflog",
+    ],
+    [
+      "a reflog that is gone",
+      (w) => rmSync(join(w.checkout, ".git", "logs", "refs", "heads", BRANCH)),
+      "no whole reflog",
+    ],
   ];
 
   test.each(dirty)("keeps both for %s", async (_, change, why) => {
@@ -175,6 +222,99 @@ describe.concurrent("clean-up after a merge", { timeout: 120_000 }, () => {
     for (let tick = 0; tick < 8 && !settled(w)(); tick++) await router.tick(2 * MINUTES);
     await expectKept(w, router, why, worktree);
     expect(removals(w)).toEqual([]);
+  });
+
+  test("removes both after fix rounds and a merge of the base", async () => {
+    const { w, router, pull, worktree } = await ready();
+    const start = hostGit(worktree, "rev-parse", "HEAD");
+    w.github.addComment(pull.number, OWNER, "Change it.");
+    await ticks(router, () => w.github.writes.filter((one) => one.startsWith("push")).length === 2);
+    w.github.settings.requireUpToDate = true;
+    w.onGitHub("main", { "base.txt": "new on the base" });
+    await ticks(router, () => w.github.writes.filter((one) => one.startsWith("push")).length === 3);
+    w.github.addComment(pull.number, OWNER, "And this.");
+    await ticks(router, () => w.github.writes.filter((one) => one.startsWith("push")).length === 4);
+    await ticks(router, notified(w));
+    expect(hostGit(worktree, "log", "--merges", "--format=%s", `${start}..HEAD`)).toContain("main");
+    await merged(w, router, pull.number);
+    expect(state(w).cleanup).toBeUndefined();
+    expect(existsSync(worktree)).toBe(false);
+  });
+
+  test("removes both when what only a reflog of the worktree names is on a branch too", async () => {
+    const { w, router, pull, worktree } = await ready();
+    hostGit(worktree, "switch", "-q", "--detach");
+    commitFile(worktree, "aside.txt", "mine");
+    hostGit(worktree, "branch", "kept-elsewhere");
+    hostGit(worktree, "switch", "-q", BRANCH);
+    await merged(w, router, pull.number);
+    expect(existsSync(worktree)).toBe(false);
+  });
+
+  test("keeps the branch whose reflog alone names a commit, with the worktree gone", async () => {
+    const { w, router, pull, worktree } = await ready();
+    commitFile(worktree, "aside.txt", "mine");
+    hostGit(worktree, "reset", "-q", "--hard", "HEAD~1");
+    hostGit(w.checkout, "worktree", "remove", worktree);
+    await merged(w, router, pull.number);
+    expect(state(w).cleanup.kept.why).toContain("only the reflog");
+    expect(branch(w)).toContain(BRANCH);
+  });
+
+  test("keeps both when git cannot read a folder of the worktree", async () => {
+    const { w, router, pull, worktree } = await ready();
+    mkdirSync(join(worktree, "closed"));
+    writeFileSync(join(worktree, "closed", "mine.txt"), "mine");
+    chmodSync(join(worktree, "closed"), 0);
+    try {
+      await merged(w, router, pull.number);
+      await expectKept(w, router, "cannot see all", worktree);
+      expect(removals(w)).toEqual([]);
+    } finally {
+      chmodSync(join(worktree, "closed"), 0o700);
+    }
+  });
+
+  test("keeps the branch when git forgot the worktree and its folder is still there", async () => {
+    const { w, router, pull, worktree } = await ready();
+    rmSync(hostGit(worktree, "rev-parse", "--absolute-git-dir"), { recursive: true });
+    await merged(w, router, pull.number);
+    await expectKept(w, router, "still there", worktree);
+    expect(removals(w)).toEqual([]);
+  });
+
+  test("keeps the owner's files in the drafts folder when the pull request is merged", async () => {
+    const { w, router, pull } = await started();
+    w.github.writers.add(WRITER.login);
+    w.github.addThread(pull.number, WRITER);
+    await ticks(router, gated(w));
+    const draft: string = state(w).gate.texts[0].file;
+    const mine = join(draft, "..", "mine.md");
+    writeFileSync(mine, "notes");
+    const worktree: string = state(w).worktree;
+    await merged(w, router, pull.number);
+    expect(existsSync(draft)).toBe(false);
+    expect(readFileSync(mine, "utf8")).toBe("notes");
+    expect(state(w).cleanup.kept.why).toContain("ignored");
+    expect(existsSync(worktree)).toBe(true);
+  });
+
+  test("keeps an edited draft and the owner's files when the Job is dropped", async () => {
+    const { w, router, pull } = await started();
+    w.github.writers.add(WRITER.login);
+    w.github.addThread(pull.number, WRITER, false, "One.");
+    w.github.addThread(pull.number, WRITER, false, "Two.");
+    await ticks(router, gated(w));
+    const [edited, untouched]: string[] = state(w).gate.texts.map((t: { file: string }) => t.file);
+    writeFileSync(edited as string, "Better words.\n");
+    const mine = join(edited as string, "..", "mine.md");
+    writeFileSync(mine, "notes");
+    w.github.issue(1).state = "closed";
+    await router.tick(2 * MINUTES);
+    await until(() => state(w).status === "stopped" && state(w).ending === undefined);
+    expect(existsSync(untouched as string)).toBe(false);
+    expect(readFileSync(edited as string, "utf8")).toBe("Better words.\n");
+    expect(readFileSync(mine, "utf8")).toBe("notes");
   });
 
   test("removes a worktree whose only extra files are its own drafts", async () => {
@@ -208,25 +348,76 @@ describe.concurrent("clean-up after a merge", { timeout: 120_000 }, () => {
     await until(() => shell.signalCode !== null || shell.exitCode !== null);
   });
 
-  test.each([
-    ["a command in a terminal", "sleep 600", "in use"],
-    ["a shell that went elsewhere and runs something", "cd /; sleep 600", "in use"],
-  ])("keeps both, and ends no process, for %s", async (_, command, why) => {
-    const { w, router, pull, worktree } = await ready();
-    const shell = terminal(w, worktree, command);
-    await new Promise((done) => setTimeout(done, 300));
-    await merged(w, router, pull.number);
-    await expectKept(w, router, why, worktree);
+  /** The clean-up waits for what runs there, and says so once. */
+  async function expectWaiting(w: World, router: Router, why: string, worktree: string) {
+    w.github.merge(100, { squash: true });
+    // More polls than a failed check is given tries.
+    for (let tick = 0; tick < 4; tick++) await router.tick(2 * MINUTES);
+    expect(state(w).cleanup).toMatchObject({ waiting: { path: worktree } });
+    expect(state(w).cleanup.waiting.why).toContain(why);
+    expect(state(w).cleanup.tries).toBeUndefined();
+    expect(existsSync(worktree)).toBe(true);
     expect(removals(w)).toEqual([]);
+    expect(router.log().split("the clean-up waits")).toHaveLength(2);
+    const status = (await w.cli("status")).out.replaceAll("\n", " ");
+    expect(status).toContain("#1: merged. Clean-up waits:");
+  }
+
+  test.each([
+    ["a command in a terminal", "sleep 600"],
+    ["a shell that went elsewhere and runs something", "cd /; sleep 600"],
+  ])("waits, and ends no process, for %s, then removes both", async (_, command) => {
+    const { w, router, worktree } = await ready();
+    const shell = terminal(w, worktree, command);
+    await until(() => processesWith("sleep\u0000600").length > 0);
+    await expectWaiting(w, router, "in use", worktree);
     expect([shell.exitCode, shell.signalCode]).toEqual([null, null]);
+    process.kill(-(shell.pid as number), "SIGKILL");
+    await ticks(router, settled(w));
+    expect(state(w).cleanup).toBeUndefined();
+    expect(existsSync(worktree)).toBe(false);
   });
 
-  test("keeps both while a process of another origin is in the folder", async () => {
-    const { w, router, pull, worktree } = await ready();
+  test("waits for a process of another origin, and tries again at a full poll only", async () => {
+    const { w, router, worktree } = await ready();
     const other = spawn("sleep", ["600"], { cwd: worktree });
     children.push(other);
-    await merged(w, router, pull.number);
-    await expectKept(w, router, "a process runs in it: sleep", worktree);
+    await expectWaiting(w, router, "a process runs in it: sleep", worktree);
+    const gone = new Promise((done) => other.once("exit", done));
+    other.kill("SIGKILL");
+    await gone;
+    // A request for no Job has the Router look at once, which is no full poll.
+    mkdirSync(join(w.configDir, "jobs", "99"));
+    writeFileSync(join(w.configDir, "jobs", "99", "stop-request"), "");
+    await until(() => !existsSync(join(w.configDir, "jobs", "99", "stop-request")));
+    await new Promise((done) => setTimeout(done, 1000));
+    expect(existsSync(worktree)).toBe(true);
+    await ticks(router, settled(w));
+    expect(existsSync(worktree)).toBe(false);
+  });
+
+  test("looks for what runs there last, right before the removal", async () => {
+    const { w, router } = await started();
+    const worktree: string = state(w).worktree;
+    await router.stop();
+    // A `git` that starts something in the worktree at the second look at its files.
+    const bin = join(w.root, "bin");
+    mkdirSync(bin);
+    const shim = `#!/bin/sh
+case "$*" in *" status "*) if [ "$PWD" = '${worktree}' ]; then
+  echo >> '${bin}/looks'
+  if [ "$(wc -l < '${bin}/looks')" -eq 2 ]; then setsid sleep 601 </dev/null >/dev/null 2>&1 & fi
+fi;; esac
+PATH="\${PATH#*:}" exec git "$@"
+`;
+    writeFileSync(join(bin, "git"), shim, { mode: 0o755 });
+    const next = w.start({ PATH: `${bin}:${process.env.PATH}` });
+    await next.idle();
+    w.github.merge(100, { squash: true });
+    await next.tick(2 * MINUTES);
+    expect(state(w).cleanup.waiting.why).toContain("a process runs in it: sleep");
+    expect(existsSync(worktree)).toBe(true);
+    for (const pid of processesWith("sleep\u0000601")) process.kill(pid, "SIGKILL");
   });
 
   test("keeps both when Orca refuses, after a few tries", async () => {

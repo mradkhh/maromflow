@@ -280,7 +280,7 @@ A Worker cannot write to GitHub. It asks, and the Gate shows each text on its ow
 | `drop` (`d`)    | Nothing is sent, and the Job goes on.                                                             |
 | `hold`, `stop`  | As above, for the whole Job. What you have answered is kept over a Hold.                          |
 
-Drafts are in `.maromflow-drafts/` of the Job's worktree. The folder ignores itself, so git does not show it, and it is deleted when the Gate is answered. After each text one line gives its length and target, and says when that is closed or locked. After a new text appears, typing is ignored for two seconds. A redraft Worker that writes no text has failed.
+Drafts are in `.maromflow-drafts/` of the Job's worktree. The folder ignores itself, so git does not show it, and the drafts are deleted when the Gate is answered, with the folder unless you put something else in it. After each text one line gives its length and target, and says when that is closed or locked. After a new text appears, typing is ignored for two seconds. A redraft Worker that writes no text has failed.
 
 When GitHub refuses a comment for good, such as on a locked or moved issue, a Gate asks about that text again, with the reason: `approve` tries again, and `drop`, `edit` and `redo` work as above. The other texts are sent and not asked again. Review comments on lines of a diff cannot be answered yet.
 
@@ -321,14 +321,14 @@ In the file you may change, add or remove tickets. "Blocked by" names the number
 **Hold.** A Job on Hold runs nothing, and goes on where it was once the entry label is put on the issue again. Failure counts stay as they were.
 
 - **Remove the label** on GitHub: the running Stage finishes, then the Job is on Hold. A Gate that is open stays answerable.
-- **`maromflow stop <issue>`** does not wait: the Router ends the Job's Worker or command within about two seconds, also while Orca is closed or a GitHub limit is waited out, removes the label and holds the Job. Other Jobs run on, and a write to GitHub that is under way is finished first. The attempt is `killed` in the Ledger and counts as no failure; the Worker's files are kept as for any interrupted Worker. A Gate that was open is put away and comes back with the Job. The command waits a little and says what happened. Without a Router the request waits, and the next `maromflow run` carries it out before it starts any Stage. Exit code 0: the Job is on Hold, or will be; 1: there is no open Job to stop; 2: wrong call.
+- **`maromflow stop <issue>`** does not wait: the Router ends the processes of the Job's Worker or command within about two seconds, also while Orca hangs or is closed or a GitHub limit is waited out, removes the label and holds the Job. Other Jobs run on. A write to GitHub that is under way is finished and no next one of Publish starts; what is left is sent once when the Job goes on. The attempt is `killed` in the Ledger and counts as no failure; the Worker's files are kept as for any interrupted Worker. A Gate that was open is put away and comes back with the Job. The command waits a little and says what happened; while an `orca` call hangs, the Hold can take longer than that. Without a Router the request waits, and the next `maromflow run` carries it out before it starts any Stage. Exit code 0: the Job is on Hold, or will be; 1: there is no open Job to stop; 2: wrong call.
 - **`hold` at a Gate**: as [above](#gates).
 
 The label counts only when it is put on anew. After a `stop`, wait until the label is off the issue, which takes until GitHub and Orca answer again if either did not.
 
-**Status.** `maromflow status` reads local files only, so it needs no Router, Orca or GitHub, and changes nothing. It shows whether the Router runs, a [Pace stop](#pace-stop), and for each open Job its Stage, attempt, since when, what it waits for and its PR, in 40 columns for a phone. A Job that is over is shown only when its clean-up kept something.
+**Status.** `maromflow status` reads local files only, so it needs no Router, Orca or GitHub, and changes nothing. It shows whether the Router runs, a [Pace stop](#pace-stop), and for each open Job its Stage, attempt, since when, what it waits for and its PR, as the Router last saw them. It is 40 columns wide for a phone, but for the PR's link, which stays on one line. A wait that GitHub asks of the Router is not shown. A Job that is over is shown only when its clean-up kept something or waits.
 
-**A closed issue** drops the Job: its Worker is ended at once, its Gate and notice are closed, and the worktree and the branch stay. A transferred or deleted issue counts as closed; an outage or a refused request does not. A merge closes the issue too, so the PR is asked first. A dropped Job is over: opening the issue or labelling it again does not start it anew.
+**A closed issue** drops the Job: its Worker is ended at the next poll, its Gate and notice are closed, and the worktree and the branch stay. A draft that you have edited stays too. A transferred or deleted issue counts as closed, once GitHub has said so at two polls in a row and still answers for the repository; an outage or a refused request does not. A merge closes the issue too, so the PR is asked first. A dropped Job is over: opening the issue or labelling it again does not start it anew.
 
 ### After a merge
 
@@ -337,14 +337,17 @@ The Job's clones and cache are deleted, then its worktree, through Orca, and its
 Nothing is removed unless it is certain that nothing is lost. **The worktree and the branch are both kept**, and the log and `maromflow status` say why, when:
 
 - the branch has a commit that is not in the head that was merged;
+- the reflog of the branch or of the worktree names a commit that was amended, reset away or made on a detached HEAD, and that is not in the merged head or on a branch, tag, remote ref or `refs/maromflow/` ref; or git keeps no whole reflog to tell by;
 - the worktree is not on the branch, or a merge, rebase, cherry-pick or bisect is under way in it;
-- it has changed, staged, untracked or ignored files, other than maromflow's own drafts, or files that git is told to overlook;
+- it has changed, staged, untracked or ignored files, other than maromflow's own drafts, or files that git is told to overlook, or git warns that it cannot read all of it;
+- git no longer knows the worktree, and its folder is still there;
 - a stash was made on the branch;
-- a terminal in it runs something, or another process works in it. A terminal with a shell at its prompt is closed with the worktree, as Orca makes one for every worktree;
-- Orca refuses, or a check cannot be made, three times in a row;
+- Orca refuses, or a check cannot be made, at three polls;
 - maromflow has no record that it made the worktree, as for a Job from an earlier version.
 
 maromflow does not come back to a worktree it kept: remove it yourself.
+
+**The clean-up waits**, for as long as it takes, while a terminal in the worktree runs something or another process works in it; `status` says what. It looks again once each poll. A terminal with a shell at its prompt is closed with the worktree, as Orca makes one for every worktree.
 
 ## Development
 

@@ -84,6 +84,8 @@ type IssueEvent = { event: string; created_at: string; label?: { name: string } 
 
 /** With these GitHub says that an issue is transferred or deleted. */
 const GONE = [301, 404, 410];
+/** One such answer can be a fault of GitHub's: this many full polls in a row must say it. */
+const GONE_POLLS = 2;
 
 /** Whether anything answers HTTP at `url`. */
 async function answers(url: string): Promise<boolean> {
@@ -362,6 +364,20 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     now: () => clock.now(),
   });
 
+  /** For how many full polls in a row GitHub has said that a Job's issue is gone. */
+  const missed = new Map<number, number>();
+
+  /** Whether an issue that was not found now is to count as gone. */
+  async function isGone(number: number, full: boolean): Promise<boolean> {
+    if (!full) return false;
+    const times = (missed.get(number) ?? 0) + 1;
+    missed.set(number, times);
+    if (times < GONE_POLLS) return false;
+    // A repository that does not answer says nothing about one issue of it.
+    await github.request("GET", github.repoPath);
+    return true;
+  }
+
   /**
    * Of the open Jobs whose issue is not in the list, which costs a request each: one that is closed
    * or gone is dropped, and one whose label was removed is on Hold.
@@ -370,7 +386,9 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     config: RepoConfig,
     jobs: Map<number, Found>,
     labelled: Set<number>,
+    full: boolean,
   ): Promise<void> {
+    for (const number of labelled) missed.delete(number);
     const unlisted = [...jobs]
       .filter(([number, job]) => {
         if (labelled.has(number) || job === "unreadable") return false;
@@ -378,7 +396,12 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       })
       .map(([issue, job]) => ({ issue, job }));
     await forEach(unlisted, async ({ issue: number, job }) => {
-      const issue = await issueNow(number);
+      const issue = await issueNow(number).catch((error) => {
+        missed.delete(number);
+        throw error;
+      });
+      if (issue !== "gone") missed.delete(number);
+      else if (!(await isGone(number, full))) return;
       const over = typeof issue === "string";
       // The Stage ends at once. Its Job is dealt with at the next poll, which its end brings on.
       if (job === "running") {
@@ -391,6 +414,11 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       }
       const label = config.entryLabel.toLowerCase();
       if (issue.labels?.some(({ name }) => name.toLowerCase() === label)) return;
+      // For `status`, also when GitHub has no event of it and so no Hold follows.
+      if (job.unlabelled !== config.entryLabel) {
+        job.unlabelled = config.entryLabel;
+        saveJob(configDir, job);
+      }
       await holdByLabel(job, config);
     });
   }
@@ -410,12 +438,13 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     for (const issue of issues) {
       const job = jobs.get(issue.number);
       const title = issue.title.slice(0, 200);
-      if (typeof job !== "object" || job.title === title) continue;
+      if (typeof job !== "object" || (job.title === title && !job.unlabelled)) continue;
       job.title = title;
+      delete job.unlabelled;
       saveJob(configDir, job);
     }
     await forEach(local, (job) => tidy(watchContext(job, config), job));
-    await lookUnlisted(config, jobs, labelled);
+    await lookUnlisted(config, jobs, labelled, watch);
     // Every answer is taken before anything is sent: a limit that GitHub puts on sending holds up
     // none. The Gates have their terminals by now.
     await forEach(local, (job) => takeAnswer(job, listed(job), config));
@@ -430,8 +459,10 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       });
     }
     await forEach(local, send);
-    const cleaning = { configDir, checkout: policy.checkout, orcaBin, base, worktrees, log };
-    await forEach(local, (job) => cleanUp(cleaning, job));
+    if (watch) {
+      const cleaning = { configDir, checkout: policy.checkout, orcaBin, base, worktrees, log };
+      await forEach(local, (job) => cleanUp(cleaning, job));
+    }
     const open: [JobState, ListedIssue][] = [];
     const ready: ListedIssue[] = [];
     for (const issue of issues) {
@@ -519,6 +550,12 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     const labels = (issue.labels ?? []).map(({ name }) => name);
     const choice = isWorkerStage(stage) ? choose(policy, job, stage, labels) : undefined;
     const agent = choice && !("kind" in choice) ? (choice.agent ?? "claude") : undefined;
+    // For `status`: what the next Stage waits for depends on it.
+    if (job.agent !== agent) {
+      if (agent) job.agent = agent;
+      else delete job.agent;
+      saveJob(configDir, job);
+    }
     const count = (match: (other: Running) => boolean) =>
       [...running.values()].filter(match).length;
     if (stage === "verify" && count((other) => other.stage === stage) >= limits.verifyStages) {
@@ -681,21 +718,26 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         if (!stopRequested(configDir, number)) continue;
         const stage = running.get(number);
         if (stage) stage.end.abort();
-        else wake.abort();
+        else if (!stuck.has(number)) wake.abort();
       }
     } catch (error) {
       note("stop", `${explain(error)}; trying again later`);
     }
   }
 
+  /** Stops that could not be carried out: tried again at the next full poll, and not before. */
+  const stuck = new Set<number>();
+
   async function takeStops(): Promise<void> {
     const stopping = { configDir, orcaBin, checkout: policy.checkout, entryLabel, log };
     for (const number of jobNumbers(configDir)) {
-      if (running.has(number) || !stopRequested(configDir, number)) continue;
+      if (running.has(number) || stuck.has(number) || !stopRequested(configDir, number)) continue;
       try {
         await applyStop(stopping, number);
+        said.delete(`stop ${number}`);
       } catch (error) {
-        note(`job ${number}`, `#${number}: ${explain(error)}; trying again later`);
+        stuck.add(number);
+        note(`stop ${number}`, `#${number}: ${explain(error)}; trying to stop it again later`);
       }
     }
   }
@@ -718,6 +760,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     let full = true;
     while (!signal.aborted) {
       wake = new AbortController();
+      if (full) stuck.clear();
       await takeStops();
       const now = clock.now();
       if (now < heldUntil) {

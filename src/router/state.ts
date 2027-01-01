@@ -192,6 +192,10 @@ export interface JobState {
   issue: number;
   /** The issue's title, as last seen: for `maromflow status`. */
   title?: string;
+  /** The entry label that the open issue was last seen to lack: for `status`. */
+  unlabelled?: string;
+  /** The agent of the Stage that was last to start: for `status`. */
+  agent?: AgentName;
   branch: string;
   base: string;
   status: "open" | "done" | "stopped";
@@ -262,6 +266,8 @@ export interface JobState {
     head: string;
     /** Attempts that did not get through. */
     tries?: number;
+    /** Something runs in the worktree: it is looked at again, as long as that takes. */
+    waiting?: { why: string; path: string };
     /** Why everything is left as it is. */
     kept?: { why: string; path: string };
   };

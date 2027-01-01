@@ -36,6 +36,12 @@ export async function git(cwd: string, args: string[], env: Record<string, strin
   return stdout.trim();
 }
 
+/** `git`, with what it says beside its result: a warning can mean that the result is not whole. */
+export async function gitHeard(cwd: string, args: string[]) {
+  const { stdout, stderr } = await run("git", [...HARDENING, ...args], options(cwd, {}));
+  return { stdout, stderr: stderr.trim() };
+}
+
 /** `git` for objects: bytes in and bytes out, and no replacement object in their place. */
 export async function gitBytes(cwd: string, args: string[], input?: Buffer): Promise<Buffer> {
   const running = run("git", [...HARDENING, ...args], {

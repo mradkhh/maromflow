@@ -211,6 +211,8 @@ export async function advanceJob(
 
     // As the base branch has it now. A wrong one is the Router's to report, not the Stage's.
     context.config = await context.readConfig();
+    // No Stage starts once it is to stop: looked at again right before its work, below.
+    if (signal.aborted) return "wait";
     const stage = STAGES[job.stage];
     job.attempt += 1;
     job.runs = { ...job.runs, [job.stage]: job.attempt };
@@ -230,6 +232,11 @@ export async function advanceJob(
     const { attempt } = job;
     job.running = { id: randomUUID(), stage: job.stage, attempt, startedAt: clock.now() };
     save();
+    if (signal.aborted) {
+      closed?.stop();
+      finish("killed");
+      return "wait";
+    }
     try {
       ended = await stage.run(
         closed ? { ...context, signal: AbortSignal.any([signal, closed.signal]) } : context,

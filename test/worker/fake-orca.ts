@@ -26,6 +26,12 @@ const handles = () =>
 const reply = (body: object) => process.stdout.write(JSON.stringify(body));
 const state = join(dir, `${rest.includes("--terminal") ? flag("--terminal") : ""}.json`);
 
+// An Orca that hangs: the call gets no answer for a long time.
+if (existsSync(join(dir, `hang-${sub}`))) {
+  writeFileSync(join(dir, "hung"), "");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+}
+
 const closed = existsSync(join(dir, "closed"));
 if (group === "status") {
   const result = { app: { running: !closed }, runtime: { reachable: !closed } };

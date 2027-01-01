@@ -337,6 +337,17 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   // Short, and in /tmp: `srt` puts Unix sockets in it, and their paths have a small limit.
   const srtTmp = mkdtempSync("/tmp/mf-");
   const overFile = join(stageDir, "over");
+  const finished = () => {
+    try {
+      writeFileSync(overFile, "");
+    } catch {} // The launcher's own time limit still holds.
+  };
+  // At once, and whatever Orca does: a call to it may hang for long.
+  const kill = () => {
+    finished();
+    void killStage(stageDir);
+  };
+  options.signal?.addEventListener("abort", kill, { once: true });
   let end: End;
   let gone: boolean;
   try {
@@ -385,9 +396,8 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
     end = failed("error", message(error));
   } finally {
     // Whatever happened: nothing of the Stage may start or stay from here on.
-    try {
-      writeFileSync(overFile, "");
-    } catch {} // The launcher's own time limit still holds.
+    options.signal?.removeEventListener("abort", kill);
+    finished();
     gone = await killStage(stageDir);
     rmSync(srtTmp, { recursive: true, force: true });
   }
@@ -523,6 +533,8 @@ async function watchWorker(options: StageOptions, watch: Watch): Promise<End> {
       // Asked first, so that events written just before the end are not missed.
       const closed = await orca.isClosed(handle);
       readStatus();
+      // The stop may have come while Orca answered, and closed the terminal itself.
+      if (options.signal?.aborted) return interrupted();
       let events: string[];
       try {
         events = (readWorkerFile(watch.eventsFile, 64 * 1024) ?? "").split("\n");

@@ -92,19 +92,22 @@ interface Seen {
 
 /** One Job; nothing for one that is over and has left nothing behind. */
 function jobText(job: JobState, seen: Seen): string | undefined {
-  const kept = job.cleanup?.kept;
+  const { kept, waiting: waits } = job.cleanup ?? {};
   if (job.status !== "open") {
-    if (!kept) return undefined;
-    return [
-      `#${job.issue}: merged. Clean-up kept the`,
-      "worktree and the branch:",
-      quoted(kept.why, 300),
-      quoted(kept.path, 1000),
-    ].join("\n");
+    const left = kept ?? waits;
+    if (!left) return undefined;
+    const what = kept
+      ? [`#${job.issue}: merged. Clean-up kept the`, "worktree and the branch:"]
+      : [`#${job.issue}: merged. Clean-up waits:`];
+    return [...what, quoted(left.why, 300), quoted(left.path, 1000)].join("\n");
   }
   const title = job.title ?? job.watch?.title ?? job.gate?.title;
-  const stage = STAGE_TITLES[job.gate?.stage ?? job.hold?.stage ?? job.stage];
-  const attempt = job.running?.attempt ?? job.attempt;
+  // A Gate may be of another Stage than the one that comes next.
+  const gate = job.gate ?? job.hold?.gate;
+  const of = gate?.stage ?? job.hold?.stage ?? job.stage;
+  const stage = STAGE_TITLES[of];
+  const last = of === job.stage ? job.attempt : (job.runs?.[of] ?? 0);
+  const attempt = job.running?.attempt ?? (gate && "attempt" in gate ? gate.attempt : last);
   const since = job.running?.startedAt ?? job.since;
   return [
     `#${job.issue}`,
@@ -113,7 +116,8 @@ function jobText(job: JobState, seen: Seen): string | undefined {
     ...(since === undefined ? [] : [`since ${when(since)}`]),
     ...(seen.stopping ? [wrap("Stop requested.")] : []),
     wrap(waiting(job, seen)),
-    ...(job.watch ? [wrap(plain(job.watch.url, 500))] : []),
+    // Whole on one line, so that it can be tapped.
+    ...(job.watch ? [plain(job.watch.url, 2000).replaceAll("\n", "")] : []),
   ].join("\n");
 }
 
@@ -133,6 +137,9 @@ function waiting(job: JobState, { running, paced, now }: Seen): string {
   if (job.running) {
     return running ? "Running." : "Was running. It starts again with the Router.";
   }
+  if (job.unlabelled !== undefined) {
+    return `The issue lacks the label ${plain(job.unlabelled, 100)}. Put it on again.`;
+  }
   if (!running) return "Waits for the Router.";
   if (job.notBefore !== undefined && job.notBefore > now) {
     return `Waits to retry at ${when(job.notBefore)}.`;
@@ -143,6 +150,8 @@ function waiting(job: JobState, { running, paced, now }: Seen): string {
       : "Watch: the pull request is looked at each poll.";
   }
   const usesLimit = (WORKER_STAGES as readonly string[]).includes(job.stage);
-  if (paced && usesLimit) return "Waits for the usage limit (Pace stop).";
+  if (paced && usesLimit && job.agent !== "claude-local") {
+    return "Waits for the usage limit (Pace stop).";
+  }
   return "Waits for a free slot or the next poll.";
 }

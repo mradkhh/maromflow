@@ -209,6 +209,155 @@ describe.concurrent("maromflow stop", { timeout: 120_000 }, () => {
     await again(w, router, () => w.github.pulls.length === 1);
   });
 
+  test("ends the Worker at once while Orca hangs", async () => {
+    const { w, router } = await building();
+    writeFileSync(join(w.orcaDir, "hang-show"), "");
+    await until(() => existsSync(join(w.orcaDir, "hung")));
+    const asked = Date.now();
+    const said = w.cli("stop", "1");
+    await until(() => left(w).length === 0);
+    expect(Date.now() - asked).toBeLessThan(10_000);
+    await router.stop("SIGKILL");
+    await said;
+  });
+
+  test("starts no work of a Stage once it is to stop", async () => {
+    const w = await world();
+    const repo = `GET /api/repos/${w.github.repository}`;
+    let asked = 0;
+    let answer = () => {};
+    w.github.settings.hold = (request) => {
+      // The poll reads the Repo config first, and then the Stage reads it anew.
+      if (request !== repo || ++asked !== 2) return;
+      return new Promise<void>((done) => {
+        answer = done;
+      });
+    };
+    w.ticket(1);
+    const router = w.start();
+    await until(() => asked === 2);
+    const said = w.cli("stop", "1");
+    await new Promise((done) => setTimeout(done, 1500));
+    answer();
+    expect((await said).out).toContain("#1 is on Hold");
+    await router.idle();
+    expect(w.worktreeCreations()).toEqual([]);
+    expect(existsSync(join(w.configDir, "ledger.jsonl"))).toBe(false);
+  });
+
+  test.each([
+    ["before the push", "GET", "/git/ref/heads/maromflow/", 0],
+    ["between the push and the pull request", "GET", "/pulls?", 1],
+  ])("sends no more of Publish, %s", async (_, method, part, pushed) => {
+    const w = await world();
+    let answer = () => {};
+    let reached = false;
+    const pushes = () => w.github.writes.filter((write) => write.startsWith("push")).length;
+    w.github.settings.hold = (request) => {
+      // The first such request after Review is Publish's.
+      const publishing = w.reports(1).join().includes("Review: done");
+      if (reached || !publishing || !request.startsWith(method) || !request.includes(part)) return;
+      reached = true;
+      return new Promise<void>((done) => {
+        answer = done;
+      });
+    };
+    w.ticket(1);
+    const router = w.start();
+    await polls(router, () => reached);
+    const said = w.cli("stop", "1");
+    await new Promise((done) => setTimeout(done, 1500));
+    answer();
+    expect((await said).out).toContain("#1 is on Hold");
+    await router.tick(2 * MINUTES);
+    expect(pushes()).toBe(pushed);
+    expect(w.github.pulls).toEqual([]);
+
+    await again(w, router, () => w.reports(1).join().includes("Publish: done"));
+    expect(pushes()).toBe(1);
+    expect(w.github.pulls).toHaveLength(1);
+  });
+
+  test.each([
+    ["the first Publish", "work.txt"],
+    ["a Publish of Watch", "fixed.txt"],
+  ])("sets no label after the write under way, in %s", async (_, path) => {
+    const w = await world({
+      repoConfig: { ...CONFIG, risk: { label: "risky", paths: [path] } },
+      policy: { limits: { ciWaitMinutes: 0 } },
+    });
+    w.script(workers());
+    w.github.repoLabels.add("risky");
+    let answer = () => {};
+    let reached = false;
+    const first = path === "work.txt";
+    w.github.settings.hold = (request) => {
+      // What the Outbox reads of the label, right before it sets it.
+      if (reached || !request.endsWith("/labels/risky")) return;
+      reached = true;
+      return new Promise<void>((done) => {
+        answer = done;
+      });
+    };
+    w.ticket(1);
+    const router = w.start();
+    if (!first) {
+      await router.idle();
+      w.github.addComment(w.github.pulls[0]?.number as number, OWNER, "Change it.");
+    }
+    await polls(router, () => reached);
+    const said = w.cli("stop", "1");
+    await new Promise((done) => setTimeout(done, 1500));
+    answer();
+    await said;
+    const labels = () => w.github.pulls[0]?.labels ?? [];
+    expect(labels()).toEqual([]);
+    await again(w, router, () => labels().includes("risky"));
+    expect(w.github.pulls).toHaveLength(1);
+    if (first) await ticks(router, () => w.reports(1).join().includes("Draft pull request:"));
+  });
+
+  test("lets the reply that is under way finish, and starts no next one", async () => {
+    const { w, router, pull } = await started();
+    const threads = [1, 2].map(() => w.github.addThread(pull.number, OWNER));
+    let answer = () => {};
+    let reached = false;
+    w.github.settings.hold = (request) => {
+      if (reached || !request.startsWith("POST") || !request.endsWith("/replies")) return;
+      reached = true;
+      return new Promise<void>((done) => {
+        answer = done;
+      });
+    };
+    await polls(router, () => reached);
+    const said = w.cli("stop", "1");
+    await new Promise((done) => setTimeout(done, 1500));
+    answer();
+    await said;
+    await router.tick(2 * MINUTES);
+    const replies = () => threads.map((thread) => thread.comments.length - 1);
+    expect(replies()).toEqual([1, 0]);
+    await again(w, router, () => threads.every((thread) => thread.resolved));
+    expect(replies()).toEqual([1, 1]);
+  });
+
+  test("waits for a full poll when it cannot be carried out, and says so once", async () => {
+    const w = await world();
+    w.script("exit 42");
+    w.ticket(1);
+    const router = w.start();
+    await router.idle();
+    // A folder in the request's place cannot be removed, so carrying it out fails each time.
+    mkdirSync(join(w.configDir, "jobs", "1", "stop-request"));
+    await until(() => router.log().includes("trying to stop it again later"));
+    const requests = w.github.requests.length;
+    await new Promise((done) => setTimeout(done, 2500));
+    expect(w.github.requests.length - requests).toBeLessThan(10);
+    await router.tick(2 * MINUTES);
+    await router.tick(2 * MINUTES);
+    expect(router.log().split("trying to stop it again later")).toHaveLength(2);
+  });
+
   test("ends the Verify command", async () => {
     const w = await world();
     const file = (name: string) => `'${join(w.scripts, name)}'`;
@@ -409,7 +558,7 @@ describe.concurrent("a closed issue", { timeout: 120_000 }, () => {
     worktrees: hostGit(w.checkout, "worktree", "list"),
   });
 
-  test.each(["closed", 410, 301] as const)(
+  test.each(["closed", 404, 410, 301] as const)(
     "(%s) drops the Job and ends its Worker, and keeps worktree and branch",
     async (how) => {
       const { w, router } = await building();
@@ -426,6 +575,44 @@ describe.concurrent("a closed issue", { timeout: 120_000 }, () => {
       expect(existsSync(join(w.configDir, "jobs", "1", "cache"))).toBe(false);
     },
   );
+
+  test("takes one answer that the issue is gone for none", async () => {
+    const { w, router } = await building();
+    const issue = w.github.issue(1);
+    for (let time = 0; time < 2; time++) {
+      Object.assign(issue, { state: "closed", gone: 404 });
+      await router.poll(2 * MINUTES);
+      expect(left(w)).not.toEqual([]);
+      delete issue.gone;
+      issue.state = "open";
+      await router.poll(2 * MINUTES);
+    }
+    expect(jobOf(w, 1).status).toBe("open");
+    release(w);
+    await polls(router, () => w.github.pulls.length === 1);
+  });
+
+  test("is not taken for gone while the repository does not answer", async () => {
+    const { w, router } = await building();
+    const repo = `/repos/${w.github.repository}`;
+    let asked = 0;
+    let refused = 0;
+    let armed = false;
+    const matches = (request: string) => {
+      if (request.endsWith(`${repo}/issues/1`) && ++asked >= 2) armed = true;
+      if (!request.endsWith(repo) || !armed) return false;
+      armed = false;
+      refused++;
+      return true;
+    };
+    w.github.settings.outage = { status: 404, matches };
+    w.github.unlabel(1, ENTRY);
+    Object.assign(w.github.issue(1), { gone: 404 });
+    for (let poll = 0; poll < 4; poll++) await router.poll(2 * MINUTES);
+    expect(refused).toBeGreaterThan(0);
+    expect(jobOf(w, 1).status).toBe("open");
+    expect(left(w)).not.toEqual([]);
+  });
 
   test("closes the Gate, and the Job stays dropped when the issue opens again", async () => {
     const w = await world({ policy: { limits: { attempts: 1 } } });
@@ -496,7 +683,9 @@ describe.concurrent("a closed issue", { timeout: 120_000 }, () => {
 });
 
 describe.concurrent("maromflow status", { timeout: 120_000 }, () => {
-  const narrow = (text: string) => text.split("\n").every((line) => [...line].length <= 40);
+  /** All but the link of a pull request, which stays whole. */
+  const narrow = (text: string) =>
+    text.split("\n").every((line) => [...line].length <= 40 || line.startsWith("http"));
 
   test("shows the Router, each open Job and what it waits for, on 40 columns", async () => {
     const title = `Make the widget \u001b[31mred\u001b[0m and \u202eblue, ${"very ".repeat(30)}long`;
@@ -546,7 +735,8 @@ describe.concurrent("maromflow status", { timeout: 120_000 }, () => {
     const { out } = await w.cli("status");
     const one = out.replaceAll("\n", " ");
     expect(one).toContain("Pace stop: the 5-hour limit is at 85 % until 2031-03-04 05:06");
-    expect(out.replaceAll("\n", "")).toContain(pull.html_url);
+    expect(pull.html_url.length).toBeGreaterThan(40);
+    expect(out.split("\n")).toContain(pull.html_url);
     expect(one).toContain("Gate: business question. Answer it in Orca.");
     expect(one).toContain(`To end it, put the label ${ENTRY} on the issue again.`);
     expect(one).toContain("Stop requested.");
@@ -555,6 +745,47 @@ describe.concurrent("maromflow status", { timeout: 120_000 }, () => {
     expect(narrow(out)).toBe(true);
     expect(statSync(join(jobs, "1", "state.json")).mtimeMs).toBe(before);
     expect(existsSync(join(jobs, "4", "stop-request"))).toBe(true);
+  });
+
+  test("shows the attempt of the Gate's own Stage, and what claude-local waits for", async () => {
+    const w = await world();
+    // Asleep before there is anything to poll: it is only there to be seen running.
+    const router = w.start();
+    await router.idle();
+    const add = (issue: number, job: object) => {
+      mkdirSync(join(w.configDir, "jobs", String(issue)), { recursive: true });
+      const base = { issue, branch: "b", base: "main", status: "open", failures: 0 };
+      const file = join(w.configDir, "jobs", String(issue), "state.json");
+      writeFileSync(file, JSON.stringify({ ...base, ...job }));
+    };
+    const gate = { kind: "outbound-text", stage: "build", attempt: 3 };
+    add(1, { stage: "verify", attempt: 0, gate });
+    add(2, { stage: "fix", attempt: 0, runs: { verify: 2 }, hold: { stage: "verify" } });
+    add(3, { stage: "build", attempt: 0, agent: "claude-local" });
+    add(4, { stage: "build", attempt: 0, agent: "claude" });
+    const stop = { reason: "the 5-hour limit is at 85 %", until: Date.now() + 60 * MINUTES };
+    writeFileSync(join(w.configDir, "pace.json"), JSON.stringify({ stop }));
+    const { out } = await w.cli("status");
+    const job = (issue: number) =>
+      out
+        .split("\n\n")
+        .find((part) => part.startsWith(`#${issue}\n`))
+        ?.replaceAll("\n", " ") ?? "";
+    expect(job(1)).toContain("Build, attempt 3");
+    expect(job(2)).toContain("Verify, attempt 2");
+    expect(job(3)).not.toContain("usage limit");
+    expect(job(4)).toContain("usage limit");
+  });
+
+  test("says that the issue lacks the label when GitHub has no event of it", async () => {
+    const { w, router } = await started();
+    w.github.issue(1).labels = [];
+    await router.tick(2 * MINUTES);
+    const said = `lacks the label ${ENTRY}. Put it on again.`;
+    expect((await w.cli("status")).out.replaceAll("\n", " ")).toContain(said);
+    w.github.label(1, ENTRY);
+    await router.tick(2 * MINUTES);
+    expect((await w.cli("status")).out.replaceAll("\n", " ")).not.toContain("lacks");
   });
 
   test("needs no config folder to say that there is nothing", async () => {
