@@ -137,14 +137,15 @@ export function fixture(
   };
 }
 
-/** The host's processes whose command line or environment holds `text`. */
-export function processesWith(text: string): number[] {
+/** The host's processes whose command line or environment holds one of `texts`. */
+export function processesWith(...texts: string[]): number[] {
   return readdirSync("/proc")
     .filter((pid) => /^\d+$/.test(pid) && Number(pid) !== process.pid)
     .filter((pid) =>
       ["cmdline", "environ"].some((file) => {
         try {
-          return readFileSync(`/proc/${pid}/${file}`, "utf8").includes(text);
+          const found = readFileSync(`/proc/${pid}/${file}`, "utf8");
+          return texts.some((text) => found.includes(text));
         } catch {
           return false;
         }

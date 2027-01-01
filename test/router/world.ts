@@ -18,6 +18,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -79,9 +80,17 @@ export interface WorldOptions {
 
 export type World = Awaited<ReturnType<typeof world>>;
 
-const worlds: { remove(): Promise<void> }[] = [];
+const worlds: { root: string; kill(): void; remove(): Promise<void> }[] = [];
+/** All at once, with one look through `/proc`: one world after another takes too long for a hook. */
 export async function removeWorlds(): Promise<void> {
-  for (const made of worlds.splice(0)) await made.remove();
+  const made = worlds.splice(0);
+  for (const world of made) world.kill();
+  for (const pid of processesWith(...made.map((world) => world.root))) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+  }
+  await Promise.all(made.map((world) => world.remove()));
 }
 
 export async function world(options: WorldOptions = {}) {
@@ -413,16 +422,16 @@ export async function world(options: WorldOptions = {}) {
       if (closed) writeFileSync(flag, "");
       else rmSync(flag, { force: true });
     },
-    async remove(): Promise<void> {
+    /** The Routers, before what they started: they would start more. */
+    kill(): void {
       for (const router of routers) router.kill("SIGKILL");
-      for (const pid of processesWith(root)) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {}
-      }
+    },
+    /** Of a world whose processes are gone. */
+    async remove(): Promise<void> {
       await github.close();
-      rmSync(root, { recursive: true, force: true });
-      rmSync(configDir, { recursive: true, force: true });
+      await Promise.all(
+        [root, configDir].map((path) => rm(path, { recursive: true, force: true })),
+      );
     },
   };
   worlds.push(made);

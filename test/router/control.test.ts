@@ -362,6 +362,8 @@ describe.concurrent("maromflow stop", { timeout: 120_000 }, () => {
     // A folder in the request's place cannot be removed, so carrying it out fails each time.
     mkdirSync(join(w.configDir, "jobs", "1", "stop-request"));
     await until(() => router.log().includes("trying to stop it again later"));
+    // The poll that follows the first try ends first.
+    await new Promise((done) => setTimeout(done, 2000));
     const requests = w.github.requests.length;
     await new Promise((done) => setTimeout(done, 2500));
     expect(w.github.requests.length - requests).toBeLessThan(10);
