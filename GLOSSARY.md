@@ -24,6 +24,10 @@ _Avoid_: handoff note, summary
 The file a Worker writes at the end of its Stage; the Outbox turns it into the Stage report.
 _Avoid_: output, handoff file
 
+**Finding**:
+One thing a Review wants changed before the Job may be published; the Job's branch is published only when none is open.
+_Avoid_: issue, comment, remark
+
 **Hold**:
 A Job whose entry label was removed: it stops at the next Stage boundary and resumes there when the label returns.
 _Avoid_: pause, cancel

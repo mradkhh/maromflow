@@ -42,9 +42,11 @@ describe.concurrent("the Router", { timeout: 60_000 }, () => {
       expect.stringMatching(/stage=prepare attempt=1 [\s\S]*Prepare: done/),
       expect.stringMatching(/stage=build attempt=1 [\s\S]*Build: done[\s\S]*Commits: 1/),
       expect.stringMatching(/stage=verify attempt=1 [\s\S]*Verify: done[\s\S]*No verify command/),
+      expect.stringMatching(/stage=review attempt=1 [\s\S]*Review: done[\s\S]*No open findings/),
       expect.stringMatching(/stage=publish attempt=1 [\s\S]*Publish: done[\s\S]*\/pull\/100/),
     ]);
     expect(w.github.writes).toEqual([
+      "comment #1",
       "comment #1",
       "comment #1",
       "comment #1",
@@ -90,7 +92,7 @@ describe.concurrent("the Router", { timeout: 60_000 }, () => {
     await again.idle();
     await again.tick();
     expect(w.github.writes).toHaveLength(writes);
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
   });
 
   test("polls at the interval of the Policy, and with ETags", async () => {
@@ -335,7 +337,7 @@ ${result("blocked", "Which colour?")}`);
     await next.tick(3_600_000);
     await next.tick(3_600_000);
     expect(w.github.pulls).toHaveLength(1);
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
     expect(w.reports(1).at(-1)).toContain("Publish: done");
   });
 
@@ -365,7 +367,7 @@ ${result("done", "Changed CI.")}`);
     await router.tick();
     expect(w.reports(1).at(-1)).toMatch(/Publish: waiting for you at a Gate[\s\S]*workflow files/);
     expect(w.github.pulls).toEqual([]);
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
   });
 
   test("makes the Worker's commit messages inert, and keeps the rest of its commits", async () => {
@@ -506,7 +508,7 @@ ${result("done", `See ${paths}`)}`);
     await router.tick();
     expect(w.github.pulls.map((pull) => pull.head)).toEqual(["maromflow/2-ticket-2"]);
     expect(router.log()).toContain("#1: the Stage report cannot be sent");
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
   });
 
   test.each([

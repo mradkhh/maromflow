@@ -40,6 +40,11 @@ git commit -qm "Add work.txt"
 echo '{"status":"done","summary":"Added work.txt."}' > "$RESULT"
 `;
 
+/** A script of the fake agent for a Review that finds nothing. */
+export const CLEAN = `
+echo '{"status":"done","summary":"Nothing open.","findings":[]}' > "$RESULT"
+`;
+
 export const PROMPT = "Your answer:\n";
 
 /** What the terminal shows, without the signals, which the program may send at any time. */
@@ -132,8 +137,16 @@ export async function world(options: WorldOptions = {}) {
     bin,
     readPaths: [here("../worker/fake-claude.ts"), process.execPath, scripts],
   };
-  const script = (content: string) => writeFileSync(join(scripts, "script.sh"), content);
+  // One script for the Workers that change the branch, and one for the Review, which `diff.md`
+  // of its brief tells apart. Sourced, so that `exit` means the same in both.
+  const script = (content: string) => writeFileSync(join(scripts, "work.sh"), content);
+  const review = (content: string) => writeFileSync(join(scripts, "review.sh"), content);
+  writeFileSync(
+    join(scripts, "script.sh"),
+    'if [ -f "$BRIEF/diff.md" ]; then . "$FAKE_SCRIPTS/review.sh"; else . "$FAKE_SCRIPTS/work.sh"; fi\n',
+  );
   script(WORK);
+  review(CLEAN);
 
   const routers: ChildProcess[] = [];
 
@@ -330,6 +343,7 @@ export async function world(options: WorldOptions = {}) {
     orcaDir,
     scripts,
     script,
+    review,
     onGitHub,
     start,
     terminals,

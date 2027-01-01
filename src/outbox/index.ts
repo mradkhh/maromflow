@@ -74,6 +74,18 @@ type ApiPull = {
 };
 type ApiComment = { html_url: string; body?: string; user: { login: string } | null };
 
+/** GitHub takes a description of 65536 characters at most. */
+const MAX_BODY_CHARS = 65_000;
+const CUT = "\n\n(Cut here: the description was too long for GitHub.)";
+
+/** The description of a pull request, under `head`, cut so that GitHub takes it. */
+function description(head: string, body: string): string {
+  const room = MAX_BODY_CHARS - head.length - 2;
+  const fits =
+    body.length <= room ? body : `${body.slice(0, room - CUT.length).toWellFormed()}${CUT}`;
+  return `${head}\n\n${fits}`;
+}
+
 const THREADS = `query Threads($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -329,7 +341,7 @@ export function createOutbox(settings: OutboxSettings) {
             title: neutralise(title, settings.repository),
             head: branch,
             base,
-            body: `${head}\n\n${neutralise(body, settings.repository)}`,
+            body: description(head, neutralise(body, settings.repository)),
             draft: true,
           });
           return answer(made, true);

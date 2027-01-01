@@ -21,6 +21,7 @@ const STAGE_TITLES = {
   prepare: "Prepare",
   build: "Build",
   verify: "Verify",
+  review: "Review",
   fix: "Fix",
   publish: "Publish",
 } as const;
@@ -102,7 +103,9 @@ export function failureText(job: JobState, gate: FailureGate): string {
   ];
   if (gate.error) {
     parts.push(
-      `Last error, its end:\n${quoted(gate.error.text, 700, "end")}\n` +
+      (gate.error.fromStart
+        ? `Findings, the first ones:\n${quoted(gate.error.text, 700)}\n`
+        : `Last error, its end:\n${quoted(gate.error.text, 700, "end")}\n`) +
         `Full output:\n${wrap(plain(gate.error.file, 1000), MARK)}`,
     );
   }

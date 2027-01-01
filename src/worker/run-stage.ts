@@ -68,6 +68,11 @@ export interface StageOptions {
    * command shares, is then a copy of `cache`.
    */
   install?: { command: string; cache: string; timeLimitMs: number; launcher?: string };
+  /**
+   * A Review: the Worker changes nothing. No commit of it reaches the branch, and a Stage whose
+   * Worker made one has failed. With "findings" the result must hold them.
+   */
+  review?: "findings" | "texts";
   agent?: Agent;
   orcaBin?: string;
   pollMs?: number;
@@ -90,9 +95,12 @@ export type FailureReason =
   | "interrupted"
   /** The clone or its commits cannot be taken onto the Job's branch. */
   | "import"
+  /** A Worker that may not change the branch committed. */
+  | "committed"
   /** Something on the host did not work: git, Orca, the disk. */
   | "error";
 
+/** `start`, of a Stage that is done, is the commit the Worker was given. */
 export type StageOutcome = {
   stageDir: string;
   /**
@@ -107,7 +115,7 @@ export type StageOutcome = {
   /** Why the clone is still in `stageDir`. A human should delete it. */
   notDeleted?: string;
 } & (
-  | { status: "done"; result: StageResult; commits: string[] }
+  | { status: "done"; result: StageResult; commits: string[]; start: string }
   | { status: "failed"; reason: FailureReason; detail: string }
   | { status: "limit-hit" }
 );
@@ -122,16 +130,29 @@ const failed = (reason: FailureReason, detail: string) =>
 
 const message = (error: unknown) => (error as Error).message;
 
-const CONTRACT = (result: string) => `# Stage contract
+const COMMIT_RULE = `- Commit your work on that branch. Only its commits leave this folder, and the folder is then
+  deleted. Do not amend or rebase a commit that was there when you started.`;
+
+const REVIEW_RULE = `- Do not commit and do not change the branch. A Review that commits has failed, and nothing of
+  it is taken.`;
+
+const FINDINGS_RULE = `
+- When you are "done", add "findings" to it, also when there is none:
+  "findings": [{"problem": "<what is wrong and why>", "file": "<path>", "line": <number>}]
+  At most 20, the worst first. "file" and "line" may be left out. An empty list says that the
+  branch may be merged as it is. The findings are public.`;
+
+const CONTRACT = (result: string, review: StageOptions["review"]) => `# Stage contract
 
 - Read every file of the folder this one is in before you start.
 - Work only in your current folder, a clone of the repository, on the branch you were given.
-- Commit your work on that branch. Only its commits leave this folder, and the folder is then
-  deleted. Do not amend or rebase a commit that was there when you started.
+${review ? REVIEW_RULE : COMMIT_RULE}
 - Write nothing to the outside world: no push, no pull request, no comment.
 - Do not ask questions or wait for an answer. If you cannot go on, end with "blocked".
 - As your last step, write this JSON to ${result} and then stop:
-  {"status": "done" or "blocked", "summary": "<what you did, or what blocks you>"}
+  {"status": "done" or "blocked", "summary": "<what you did, or what blocks you>"}${
+    review === "findings" ? FINDINGS_RULE : ""
+  }
 - To have a comment written on an issue or pull request of this repository, add "texts" to it:
   "texts": [{"target": <its number>, "text": "<the comment>", "reason": "<why>", "replyTo": <id>}]
   At most 10. "replyTo" is the id of the comment the text answers, and may be left out. The owner of
@@ -220,6 +241,8 @@ interface Stage {
 async function runInClone(stage: Stage): Promise<StageOutcome> {
   const { options, agent, repo, tokenFile, jobDir, stageDir, clone, ref } = stage;
   await makeClone(clone, repo);
+  // Read before anything has run in the clone.
+  const start = await git(clone, ["rev-parse", "HEAD"]);
   const metadata = gitMetadata(clone);
 
   const dir = (name: string) => {
@@ -246,7 +269,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   const resultFile = join(out, "result.json");
   const eventsFile = join(out, "events");
   writeFileSync(eventsFile, "");
-  writeFileSync(join(brief, "contract.md"), CONTRACT(resultFile));
+  writeFileSync(join(brief, "contract.md"), CONTRACT(resultFile, options.review));
   for (const file of options.brief) {
     writeFileSync(join(brief, file.name), file.content, { flag: "wx" });
   }
@@ -324,7 +347,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   // The Worker is gone, so what is read from here on can no longer change.
   let result: StageResult | undefined;
   if (end.status === "done") {
-    const read = readStageResult(resultFile);
+    const read = readStageResult(resultFile, options.review === "findings");
     if ("problem" in read) end = failed("no-result", read.problem);
     else result = read.result;
   }
@@ -332,7 +355,8 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   let tip: string | null;
   try {
     inspectClone(clone, metadata);
-    if (result && !onBranch(clone, repo)) {
+    // Of a Review nothing is taken, so where it left the clone does not matter.
+    if (result && !options.review && !onBranch(clone, repo)) {
       end = failed("import", `the clone is not on the branch "${repo.branch}"`);
       result = undefined;
     }
@@ -345,6 +369,10 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   if (end.status !== "done" || !result) {
     return { ...(end as Exclude<End, { status: "done" }>), ...kept, stageDir };
   }
+  if (options.review && tip !== null) {
+    const why = "the Review committed, which it may not";
+    return { ...failed("committed", why), ...kept, stageDir };
+  }
 
   try {
     let take = tip;
@@ -355,7 +383,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
     }
     const commits = take === null ? [] : await advanceBranch(repo, take);
     if (tip !== null) await git(repo.worktree, ["update-ref", "-d", ref]);
-    return { status: "done", result, commits, stageDir };
+    return { status: "done", result, commits, start, stageDir };
   } catch (error) {
     return { ...failed("import", message(error)), ...kept, stageDir };
   }
@@ -439,7 +467,7 @@ async function watchWorker(options: StageOptions, watch: Watch): Promise<End> {
       const turns = events.filter((line) => line === "turn-end" || line === "turn-error").length;
       if (turns > turnsSeen) {
         turnsSeen = turns;
-        const read = readStageResult(watch.resultFile);
+        const read = readStageResult(watch.resultFile, options.review === "findings");
         if ("result" in read) return { status: "done" };
         if (reminded) return failed("no-result", read.problem);
         reminded = true;

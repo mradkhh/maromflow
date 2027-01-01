@@ -70,10 +70,10 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     await run(w, published(w), 0);
 
     expect(w.github.pulls).toHaveLength(1);
-    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "publish 1"]);
+    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "review 1", "publish 1"]);
     const head = w.github.branchHead(BRANCH) as string;
     expect(w.reports(1)[2]).toContain(`Commit \`${head.slice(0, 7)}\` passed.`);
-    expect(w.terminals()).toHaveLength(1);
+    expect(w.terminals()).toHaveLength(2);
   });
 
   test("gives a fix Worker the failure, and runs again before anything is pushed", async () => {
@@ -92,6 +92,7 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
       "verify 1",
       "fix 1",
       "verify 2",
+      "review 1",
       "publish 1",
     ]);
     expect(w.reports(1)[2]).toContain("Verify: failed");
@@ -234,11 +235,11 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     await run(w, published(w), 0);
 
     expect(rounds(w)).toContain("publish 1");
-    expect(w.terminals()).toHaveLength(2);
+    expect(w.terminals()).toHaveLength(3);
     expect(w.brief(0)["install.md"]).toBeUndefined();
-    // One folder for Prepare, and one for each of Build, Verify, Fix and Verify.
+    // One folder for Prepare, and one for each of Build, Verify, Fix, Verify and Review.
     const homes = [...new Set(w.runs(1).map((run) => run.launch.env.HOME))];
-    expect(homes).toHaveLength(5);
+    expect(homes).toHaveLength(6);
     expect(homes[0]).toBe(join(w.configDir, "jobs", "1", "cache"));
     // The Job is done: neither the cache nor a copy of it is left.
     expect(homes.filter((home) => existsSync(home))).toEqual([]);
@@ -265,6 +266,7 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
       "verify 1",
       "fix 1",
       "verify 2",
+      "review 1",
       "publish 1",
     ]);
   });
@@ -299,7 +301,7 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     });
     w.ticket(1);
     await run(w, published(w), 0);
-    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "publish 1"]);
+    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "review 1", "publish 1"]);
   });
 
   test("does not give an install that hangs its time twice", async () => {
@@ -324,8 +326,8 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     await run(w, published(w), 0);
 
     expect(existsSync(flag)).toBe(true);
-    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "publish 1"]);
-    expect(w.terminals()).toHaveLength(1);
+    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "review 1", "publish 1"]);
+    expect(w.terminals()).toHaveLength(2);
   });
 
   test("hides the config folder, the token and the App's key from every command", async () => {
@@ -341,7 +343,14 @@ describe.concurrent("Verify", { timeout: 90_000 }, () => {
     await run(w, published(w), 0);
 
     const runs = w.runs(1);
-    expect(runs.map((run) => run.step)).toEqual(["install", "install", "install", "verify"]);
+    // Prepare, Build, Verify with its command, and Review.
+    expect(runs.map((run) => run.step)).toEqual([
+      "install",
+      "install",
+      "install",
+      "verify",
+      "install",
+    ]);
     for (const run of runs) {
       expect(run.launch.settings.filesystem.denyRead).toEqual(
         expect.arrayContaining([w.configDir, join(w.configDir, "claude-token"), key]),
@@ -438,9 +447,10 @@ echo '{"status":"done","summary":"Changed."}' > "$RESULT"`),
       "verify 1",
       "fix 1",
       "verify 2",
+      "review 1",
       "publish 1",
     ]);
-    expect(w.terminals()).toHaveLength(2);
+    expect(w.terminals()).toHaveLength(3);
     expect(w.runs(1)).toHaveLength(2);
   });
 
@@ -479,7 +489,7 @@ echo '{"status":"done","summary":"Changed."}' > "$RESULT"`),
     await w.start().idle();
     expect(processesWith(left)).toEqual([]);
     expect(existsSync(srtTmp)).toBe(false);
-    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 3", "publish 1"]);
+    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 3", "review 1", "publish 1"]);
     for (const part of ["clone", "home"]) expect(existsSync(join(left, "..", part))).toBe(false);
   });
 
@@ -494,12 +504,15 @@ echo '{"status":"done","summary":"Changed."}' > "$RESULT"`),
     expect(readFileSync(log, "utf8")).toBe("start\nend\nstart\nend\n");
   });
 
-  test("publishes no commit that Verify has not passed", async () => {
+  test.each([
+    ["Verify", ["verify 1", "review 1", "verify 2", "review 2", "publish 1"]],
+    ["Review", ["verify 1", "review 1", "publish 1", "verify 2", "review 2", "publish 2"]],
+  ])("publishes no commit that was added after the %s", async (stage, after) => {
     const w = await withRepo({ verify: "true" });
-    // The human adds a commit just as the report of Verify is posted.
+    // The human adds a commit just as the report of the Stage is posted.
     let added = false;
     const matches = (request: string, body: Record<string, unknown>) => {
-      if (!added && request.endsWith("/comments") && String(body.body).includes("Verify: done")) {
+      if (!added && request.endsWith("/comments") && String(body.body).includes(`${stage}: done`)) {
         added = true;
         const [, worktree] = hostGit(w.checkout, "worktree", "list", "--porcelain").match(
           /worktree (.*maromflow-widgets-1)\n/,
@@ -514,14 +527,7 @@ echo '{"status":"done","summary":"Changed."}' > "$RESULT"`),
     w.ticket(1);
     await run(w, published(w), 0);
 
-    expect(rounds(w)).toEqual([
-      "prepare 1",
-      "build 1",
-      "verify 1",
-      "publish 1",
-      "verify 2",
-      "publish 2",
-    ]);
+    expect(rounds(w)).toEqual(["prepare 1", "build 1", ...after]);
     expect(hostGit(w.github.bare, "show", `${BRANCH}:mine.txt`)).toBe("mine");
   });
 

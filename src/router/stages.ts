@@ -7,16 +7,18 @@ import { type GitHubClient, GitHubError } from "../outbox/github.ts";
 import type { JobOutbox } from "../outbox/index.ts";
 import { readMarker } from "../outbox/marker.ts";
 import { neutraliseCommit } from "../outbox/neutralise.ts";
-import type { Policy } from "../settings/policy.ts";
-import type { RepoConfig } from "../settings/repo-config.ts";
+import type { Choice, Policy } from "../settings/policy.ts";
+import { type RepoConfig, WORKER_STAGES, type WorkerStage } from "../settings/repo-config.ts";
 import type { Agent } from "../worker/agent.ts";
 import { checkBranch } from "../worker/check.ts";
 import { createWorktree } from "../worker/orca.ts";
 import { outputTail } from "../worker/output.ts";
 import { runStage } from "../worker/run-stage.ts";
-import type { OutboundText, Question } from "../worker/stage-result.ts";
+import type { OutboundText, Question, StageResult } from "../worker/stage-result.ts";
 import { type baseBranches, baseRef } from "./base.ts";
-import { brief, type Failure, type Issue } from "./brief.ts";
+import { brief, type Failure, type Issue, type Skill } from "./brief.ts";
+import { findingsText, publicFindings } from "./findings.ts";
+import { readSkill } from "./skill.ts";
 import { type JobState, jobDir, type StageName } from "./state.ts";
 import { takeOut } from "./takeout.ts";
 
@@ -63,10 +65,23 @@ export type Ended =
    */
   | { kind: "failed"; why: string; detail?: string; output?: string }
   /**
-   * The Job's code did not pass, or could not be fixed. Counted over all rounds. With a `report`
-   * a fix Worker is next; without one the Stage runs again.
+   * The Job's code did not pass, or could not be fixed. Counted for its `loop` over all rounds.
+   * With a `report` a fix Worker is next; without one the Stage runs again.
    */
-  | { kind: "rejected"; why: string; detail?: string; output?: string; report?: string }
+  | {
+      kind: "rejected";
+      loop: "verify" | "review";
+      /** A Review gave it: it is kept also when Orca or the Router is going away. */
+      verdict?: true;
+      why: string;
+      /** What the issue says when the Job stops at a Gate over it. */
+      public?: string;
+      detail?: string;
+      output?: string;
+      report?: string;
+      texts?: OutboundText[];
+      redrafted?: true;
+    }
   | { kind: "limit" }
   | { kind: "interrupted" };
 
@@ -172,6 +187,11 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
     const ended = await newWorktree(context, job, head);
     if (ended) return ended;
   }
+  // Shows a missing skill before a Worker is paid for.
+  for (const stage of WORKER_STAGES) {
+    const read = await skillOf(context, stage);
+    if (read && "kind" in read) return read;
+  }
   if (context.config.install !== undefined) {
     // Shows a broken install before a Worker is paid for, and fills the cache.
     const { install } = context.config;
@@ -228,7 +248,36 @@ async function check(
   return checked;
 }
 
-async function stageBrief(context: StageContext, job: JobState, failure?: Failure) {
+/** The skill the Repo config names for `stage`; a Stage that cannot read it stops the Job. */
+async function skillOf(
+  context: StageContext,
+  stage: WorkerStage,
+): Promise<Skill | Extract<Ended, { kind: "stop" }> | undefined> {
+  const { config, policy } = context;
+  const path = config.skills[stage];
+  if (path === undefined) return undefined;
+  await context.base.fetchBranch(config.baseBranch);
+  const ref = baseRef(config.baseBranch);
+  const commit = (await gitOk(["-C", policy.checkout, "rev-parse", ref])).trim();
+  const read = await readSkill(policy.checkout, commit, path);
+  if ("problem" in read) {
+    return {
+      kind: "stop",
+      why:
+        `The Repo config on \`${config.baseBranch}\` names the skill \`${path}\` for ` +
+        `\`${stage}\`, which ${read.problem} there.`,
+    };
+  }
+  return { title: STAGES[stage].title, content: read.content, commit };
+}
+
+type Instructions = {
+  failure?: Failure;
+  review?: { base: string };
+  skill?: Skill;
+};
+
+async function stageBrief(context: StageContext, job: JobState, given: Instructions) {
   const { github, issue, policy } = context;
   const bot = await github.botLogin();
   const comments = await github.list<Comment>(
@@ -250,34 +299,98 @@ async function stageBrief(context: StageContext, job: JobState, failure?: Failur
     .map(({ id, user, body }) => ({ id, author: user?.login ?? "", body: body ?? "" }));
   const owner = job.note && { note: job.note, fix: job.stage === "fix" };
   return brief(issue, owners, report?.body, context.config, {
-    ...(failure && { failure }),
+    ...given,
+    ...(job.stage === "fix" && job.findings && { findings: job.findings }),
     ...(owner && { owner }),
     ...(job.redraft && { redraft: job.redraft }),
     ...(job.decisions && { decisions: job.decisions }),
   });
 }
 
-/** Runs the Worker of Build or of Fix, and says how it ended. */
-async function work(
+/**
+ * What the Worker of `stage` is run as. An Override label of the issue, read from GitHub now, goes
+ * before the Policy and before Escalation.
+ */
+async function choose(
   context: StageContext,
   job: JobState,
-  choice: Policy["build"],
-  failure?: Failure,
-): Promise<Ended> {
+  stage: WorkerStage,
+): Promise<Choice | Extract<Ended, { kind: "stop" }>> {
+  const { github, policy } = context;
+  if (policy.overrides.size > 0) {
+    const { labels = [] } = await github.request<{ labels?: { name: string }[] }>(
+      "GET",
+      `${github.repoPath}/issues/${job.issue}`,
+    );
+    const found = labels.flatMap(({ name }) => {
+      const choice = policy.overrides.get(name.toLowerCase());
+      return choice ? [{ name, choice }] : [];
+    });
+    const [first, ...others] = found;
+    if (first) {
+      const same = ({ choice }: (typeof found)[number]) =>
+        choice.model === first.choice.model && choice.effort === first.choice.effort;
+      if (others.every(same)) return first.choice;
+      const names = found.map(({ name }) => `\`${name}\``).join(", ");
+      return {
+        kind: "stop",
+        why: `The issue has Override labels that disagree: ${names}. Leave one of them.`,
+      };
+    }
+  }
+  const { escalation } = policy;
+  const failures = (job.failed ? job.verifyFailures : job.findings && job.reviewFailures) ?? 0;
+  // A redraft is no attempt of the loop.
+  if (stage === "fix" && !job.redraft && escalation && failures >= escalation.after) {
+    context.log(`#${job.issue}: Escalation: the fix Worker is run as ${escalation.model}`);
+    return escalation;
+  }
+  return policy[stage];
+}
+
+type Worked = Extract<Ended, { kind: "failed" | "rejected" | "stop" | "limit" | "interrupted" }>;
+
+/** Runs one Worker. What it did not end as "done" or "blocked" is how the Stage ended. */
+async function runWorker(
+  context: StageContext,
+  job: JobState,
+  stage: WorkerStage,
+  given: { failure?: Failure; review?: "findings" | "texts" } = {},
+): Promise<{ ended: Worked } | { result: StageResult; commits: string[]; start: string }> {
   const { policy, config, log, scriptLauncher } = context;
   const worktree = await worktreeOf(policy.checkout, job.branch);
   if (worktree === undefined) {
-    return { kind: "stop", why: `The worktree of the branch \`${job.branch}\` is gone.` };
+    return {
+      ended: { kind: "stop", why: `The worktree of the branch \`${job.branch}\` is gone.` },
+    };
   }
   await context.base.fetchBranch(job.base);
+  const choice = await choose(context, job, stage);
+  if ("kind" in choice) return { ended: choice };
+  // A redraft is not the work of the Stage, so no skill of the Stage is needed for it.
+  const skill = job.redraft ? undefined : await skillOf(context, stage);
+  if (skill && "kind" in skill) return { ended: skill };
+  const { failure } = given;
+  let review: Instructions["review"];
+  if (given.review) {
+    const base = baseRef(job.base);
+    const branch = `refs/heads/${job.branch}`;
+    const found = await gitOk(["-C", policy.checkout, "merge-base", base, branch]);
+    review = { base: found.trim() };
+  }
   const outcome = await runStage({
     jobDir: jobDir(context.configDir, job.issue),
     worktree,
     branch: job.branch,
     baseBranch: baseRef(job.base),
-    brief: await stageBrief(context, job, failure),
+    brief: await stageBrief(context, job, {
+      ...(failure && { failure }),
+      ...(review && { review }),
+      ...(skill && { skill }),
+    }),
     model: choice.model,
     ...(choice.effort !== undefined && { effort: choice.effort }),
+    ...(given.review && { review: given.review }),
     ...(config.install !== undefined && {
       install: {
         command: config.install,
@@ -300,49 +413,151 @@ async function work(
   if (outcome.status !== "done" && outcome.ref) {
     log(`#${job.issue}: its commits are kept at ${outcome.ref}`);
   }
-  if (outcome.status === "limit-hit") return { kind: "limit" };
+  if (outcome.status === "limit-hit") return { ended: { kind: "limit" } };
   if (outcome.status === "failed") {
     if (outcome.files) log(`#${job.issue}: its files are kept in ${outcome.files}`);
-    if (outcome.reason === "interrupted") return { kind: "interrupted" };
-    // A fix Worker that fails counts against the Job's code, unless the host did not work.
-    const kind = failure && outcome.reason !== "error" ? "rejected" : "failed";
+    if (outcome.reason === "interrupted") return { ended: { kind: "interrupted" } };
     const why = `The Worker failed: ${outcome.reason}.`;
-    return { kind, why, detail: outcome.detail };
+    const { detail } = outcome;
+    // A fix Worker that fails counts against its loop, unless it could not run at all, or it was
+    // only to redraft texts.
+    const ran = outcome.reason !== "error" && outcome.reason !== "launch";
+    const fixing = stage === "fix" && !job.redraft && (failure || job.findings) && ran;
+    if (!fixing) return { ended: { kind: "failed", why, detail } };
+    return { ended: { kind: "rejected", loop: failure ? "verify" : "review", why, detail } };
   }
-  const { status, summary, question } = outcome.result;
-  const texts = outcome.result.texts?.map((asked) => ({
-    ...asked,
-    text: publicText(asked.text, context),
+  const { result, commits, start } = outcome;
+  return { result, commits, start };
+}
+
+/**
+ * What a Worker asks for, which every Stage with one treats alike: its texts and its question. A
+ * result, when "blocked", is how the Stage ended.
+ */
+function asked(context: StageContext, job: JobState, result: StageResult) {
+  const { status, summary, question } = result;
+  const texts = result.texts?.map((text) => ({
+    ...text,
+    text: publicText(text.text, context),
   }));
   // A redraft is over once the Worker has ended with texts. A question keeps it, and a failure.
   const redraft = job.redraft;
   const redrafted = redraft && { redrafted: true as const };
-  if (status === "blocked") {
-    if (texts) {
-      delete job.redraft;
-      return { kind: "ask", texts, blocked: summary, ...redrafted };
+  const ended = ((): Ended | undefined => {
+    if (status === "blocked") {
+      if (texts) {
+        delete job.redraft;
+        return { kind: "ask", texts, blocked: summary, ...redrafted };
+      }
+      if (question) return { kind: "ask", question: publicQuestion(question, context) };
+      // The summary of a redraft may tell of what the owner said: only the Gate shows it.
+      const hidden = redraft && { public: "The Worker that was to redraft the texts is blocked." };
+      return { kind: "stop", why: `The Worker is blocked.\n\n${summary}`, ...hidden };
     }
-    if (question) return { kind: "ask", question: publicQuestion(question, context) };
-    // The summary of a redraft may tell of what the owner said: only the Gate shows it.
-    const hidden = redraft && { public: "The Worker that was to redraft the texts is blocked." };
-    return { kind: "stop", why: `The Worker is blocked.\n\n${summary}`, ...hidden };
+    if (redraft && !texts) return { kind: "failed", why: "The Worker redrafted no text." };
+    return undefined;
+  })();
+  return { ended, texts, redraft, redrafted };
+}
+
+/** Runs the Worker of Build or of Fix, and says how it ended. */
+async function work(
+  context: StageContext,
+  job: JobState,
+  stage: "build" | "fix",
+  failure?: Failure,
+): Promise<Ended> {
+  const ran = await runWorker(context, job, stage, { ...(failure && { failure }) });
+  if ("ended" in ran) return ran.ended;
+  const { result, commits } = ran;
+  const { summary } = result;
+  const { ended, texts, redraft, redrafted } = asked(context, job, result);
+  if (ended) {
+    // The next fix Worker still has its work to do, past what this one committed before it asked.
+    if (stage === "fix" && commits.length > 0) job.rejectedAt = await tip(context, job);
+    return ended;
   }
-  if (redraft && !texts) return { kind: "failed", why: "The Worker redrafted no text." };
-  // With the workflow changes taken out there may be nothing left to do, and a redraft needs none.
-  if (outcome.commits.length === 0 && !job.note?.tookOut && !redraft) {
+  // Once, a fix Worker with the owner's note may find nothing to change: the note may dismiss what
+  // did not pass, or what there was to do is done already.
+  const dismissed = stage === "fix" && job.note !== undefined && !job.note.had;
+  const unchanged = commits.length === 0;
+  if (unchanged && !dismissed && !redraft) {
     const why = "The Worker ended without a commit.";
-    return { kind: failure ? "rejected" : "failed", why };
+    if (stage !== "fix" || !(failure || job.findings)) return { kind: "failed", why };
+    return { kind: "rejected", loop: failure ? "verify" : "review", why };
   }
   delete job.redraft;
   if (redraft?.blocked !== undefined) {
     return { kind: "ask", ...(texts && { texts }), blocked: redraft.blocked, ...redrafted };
   }
-  delete job.note;
-  const asked = texts && { texts };
+  // The next Review says whether the findings are fixed.
+  if (stage === "fix" && !redraft) delete job.findings;
+  const tookOut = job.note?.tookOut;
+  if (job.note && !redraft) job.note.had = true;
+  const sent = texts && { texts };
   // Its summary may tell of the texts the owner sent back, so it is not published.
-  if (redraft) return { kind: "done", report: "The texts were redrafted.", ...asked, ...redrafted };
-  const report = `${summary}\n\nCommits: ${outcome.commits.length}`;
-  return { kind: "done", summary, report, ...asked };
+  if (redraft) return { kind: "done", report: "The texts were redrafted.", ...sent, ...redrafted };
+  const report = `${summary}\n\nCommits: ${commits.length}`;
+  // A Worker that changed nothing adds nothing to the description of the pull request.
+  return { kind: "done", ...((!unchanged || tookOut) && { summary }), report, ...sent };
+}
+
+/** A fresh Worker reads the whole change of the Job. Only of a commit that passed Verify. */
+async function review(context: StageContext, job: JobState): Promise<Ended> {
+  const redrafting = job.redraft !== undefined;
+  if (!redrafting && (job.verified === undefined || (await tip(context, job)) !== job.verified)) {
+    const report = "The branch is not at a commit that passed Verify, so Verify runs again.";
+    return { kind: "done", report, next: "verify" };
+  }
+  // What an earlier round found is not what this Review finds.
+  if (!redrafting) delete job.findings;
+  const ran = await runWorker(context, job, "review", {
+    review: redrafting ? "texts" : "findings",
+  });
+  if ("ended" in ran) return ran.ended;
+  const { result, start } = ran;
+  const { ended, texts, redraft, redrafted } = asked(context, job, result);
+  if (ended) return ended;
+  const sent = texts && { texts };
+  if (redraft) {
+    delete job.redraft;
+    if (redraft.blocked !== undefined) {
+      return { kind: "ask", ...sent, blocked: redraft.blocked, ...redrafted };
+    }
+    // The Review that asked for the texts is done: what it found still holds.
+    const next = job.findings ? "fix" : job.reviewed === undefined ? "review" : "publish";
+    return { kind: "done", report: "The texts were redrafted.", next, ...sent, ...redrafted };
+  }
+  // Published here and given to the fix Worker: without the folders of this machine.
+  const findings = (result.findings ?? []).map(({ problem, file, line }) => ({
+    problem: publicText(problem, context),
+    ...(file !== undefined && { file: publicText(file, context) }),
+    ...(line !== undefined && { line }),
+  }));
+  const commit = `\`${start.slice(0, 7)}\``;
+  // The verdict ends what the owner's note was for, and any failure of Verify before it.
+  delete job.note;
+  delete job.failed;
+  if (findings.length === 0) {
+    job.reviewed = start;
+    return { kind: "done", report: `No open findings on commit ${commit}.`, ...sent };
+  }
+  delete job.reviewed;
+  job.findings = findings;
+  job.rejectedAt = start;
+  const count = findings.length === 1 ? "1 open finding" : `${findings.length} open findings`;
+  const why = `The Review has ${count} on commit ${commit}.`;
+  const list = publicFindings(findings, context.policy.repository);
+  return {
+    kind: "rejected",
+    loop: "review",
+    verdict: true,
+    why,
+    public: `${why}\n\n${list}`,
+    detail: findingsText(findings),
+    report: `${why}\n\n${list}`,
+    ...sent,
+  };
 }
 
 const publicQuestion = (asked: Question, context: StageContext): Question => ({
@@ -352,16 +567,23 @@ const publicQuestion = (asked: Question, context: StageContext): Question => ({
   why: publicText(asked.why, context),
 });
 
-const build = (context: StageContext, job: JobState) => work(context, job, context.policy.build);
+const build = (context: StageContext, job: JobState) => work(context, job, "build");
 
 /** How much of a command's output the fix Worker is given. */
 const OUTPUT_FOR_FIX = 32 * 1024;
 
 async function fix(context: StageContext, job: JobState): Promise<Ended> {
   // Only texts are asked of it; a failure on record is for the Verify that follows.
-  if (job.redraft) return work(context, job, context.policy.fix);
-  if (!job.failed && !job.note) {
+  if (job.redraft) return work(context, job, "fix");
+  const noteWaits = job.note !== undefined && !job.note.had;
+  if (!job.failed && !job.findings && !noteWaits) {
     return { kind: "done", report: "No failure is on record.", next: "verify" };
+  }
+  // A fix Worker's commits can be on the branch although maromflow stopped before it saved that.
+  if (!noteWaits && (await movedOn(context, job))) {
+    delete job.findings;
+    const report = "The branch has commits after the one that did not pass, so Verify runs.";
+    return { kind: "done", report, next: "verify" };
   }
   if (job.note?.takeOut) await takeOutWorkflows(context, job, job.note.takeOut);
   let failure: Failure | undefined;
@@ -373,13 +595,26 @@ async function fix(context: StageContext, job: JobState): Promise<Ended> {
     } catch {}
     failure = { command, how, output: text };
   }
-  const why = failure ? "after a failed check" : "at the owner's request";
-  const ended = await work(context, job, context.policy.fix, failure);
+  const why = failure
+    ? "after a failed check"
+    : job.findings
+      ? "after the Review"
+      : "at the owner's request";
+  const ended = await work(context, job, "fix", failure);
   // The description of the pull request starts with Build's, which is no longer the whole truth.
   if (ended.kind === "done" && ended.summary !== undefined) {
     ended.summary = `${job.summary ?? ""}\n\n**Changed ${why}:** ${ended.summary}`;
   }
   return ended;
+}
+
+/** Whether the branch is past the commit that last did not pass. */
+async function movedOn(context: StageContext, job: JobState): Promise<boolean> {
+  const { rejectedAt } = job;
+  if (rejectedAt === undefined) return false;
+  const now = await tip(context, job);
+  const args = ["-C", context.policy.checkout, "merge-base", "--is-ancestor", rejectedAt, now];
+  return now !== rejectedAt && (await gitAsk(args));
 }
 
 /** Unless GitHub already has the branch: the owner has then pushed it, and it stays as it is. */
@@ -406,6 +641,7 @@ async function verify(context: StageContext, job: JobState): Promise<Ended> {
   const { install, verify: command, localPorts } = context.config;
   if (install === undefined && command === undefined) {
     job.verified = await tip(context, job);
+    delete job.failed;
     return { kind: "done", report: "No verify command." };
   }
   const checked = await check(context, job, {
@@ -415,10 +651,11 @@ async function verify(context: StageContext, job: JobState): Promise<Ended> {
   if (checked.ended === "interrupted") return { kind: "interrupted" };
   if (checked.failed) {
     job.failed = checked.failed;
+    job.rejectedAt = checked.commit;
     const { step, how, output } = checked.failed;
     // The output stays here: it can hold what must not be public.
     const why = `The ${step} command ${how}.`;
-    return { kind: "rejected", why, detail: `see ${output}`, output, report: why };
+    return { kind: "rejected", loop: "verify", why, detail: `see ${output}`, output, report: why };
   }
   job.verified = checked.commit;
   delete job.failed;
@@ -437,7 +674,29 @@ async function publish(context: StageContext, job: JobState): Promise<Ended> {
     const report = "The branch is not at a commit that passed Verify, so Verify runs again.";
     return { kind: "done", report, next: "verify" };
   }
+  if (job.reviewed !== job.verified) {
+    return { kind: "done", report: "The commit has no Review yet.", next: "review" };
+  }
   await context.outbox.push(job.verified);
+  // A push sends nothing when the branch on GitHub is ahead of the commit.
+  const { github } = context;
+  const path = job.branch.split("/").map(encodeURIComponent).join("/");
+  const found = await github.request<{ object: { sha: string } }>(
+    "GET",
+    `${github.repoPath}/git/ref/heads/${path}`,
+  );
+  if (found.object.sha !== job.verified) {
+    const [there, here] = [found.object.sha, job.verified].map((sha) => `\`${sha.slice(0, 7)}\``);
+    return {
+      kind: "stop",
+      why:
+        `The branch \`${job.branch}\` on GitHub is at commit ${there}, not at ${here}, which ` +
+        "passed Verify and the Review. It holds commits that maromflow has not checked, and " +
+        "maromflow takes none of them in and never force-pushes. Set the branch on GitHub back " +
+        `to ${here}, or merge those commits into the branch in the Job's worktree so that they ` +
+        "are verified and reviewed. Then answer `retry`.",
+    };
+  }
   const pull = await context.outbox.openDraftPullRequest({
     stage: "publish",
     attempt: job.attempt,
@@ -459,7 +718,8 @@ export const STAGES: Record<
 > = {
   prepare: { title: "Prepare", run: prepare, next: "build" },
   build: { title: "Build", run: build, next: "verify" },
-  verify: { title: "Verify", run: verify, next: "publish" },
+  verify: { title: "Verify", run: verify, next: "review" },
+  review: { title: "Review", run: review, next: "publish" },
   fix: { title: "Fix", run: fix, next: "verify" },
   publish: { title: "Publish", run: publish, next: "done" },
 };

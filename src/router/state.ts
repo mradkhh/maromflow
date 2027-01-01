@@ -1,8 +1,8 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { OutboundText, Question } from "../worker/stage-result.ts";
+import type { Finding, OutboundText, Question } from "../worker/stage-result.ts";
 
-const STAGE_NAMES = ["prepare", "build", "verify", "fix", "publish"] as const;
+const STAGE_NAMES = ["prepare", "build", "verify", "review", "fix", "publish"] as const;
 
 export type StageName = (typeof STAGE_NAMES)[number];
 
@@ -26,7 +26,8 @@ export interface FailureGate extends GateBase {
   why: string;
   /** The Job's attempts so far, each with its outcome. */
   tried: string[];
-  error?: { text: string; file: string };
+  /** `fromStart`: its start says the most, not its end. */
+  error?: { text: string; file: string; fromStart?: true };
   /** The CI workflow files of a refused push; empty when GitHub did not name them. */
   workflow?: string[];
   /** The checkout, where the owner can push such a branch. */
@@ -110,7 +111,7 @@ export type Unsent = ({ stage: string; attempt: number; text: string } | { unlab
   notBefore?: number;
 };
 
-/** What the owner sent the Job back with, until a Worker that had it has ended "done". */
+/** What the owner sent the Job back with, until a Review has given its verdict. */
 export interface Note {
   text: string;
   /** Why maromflow had asked. */
@@ -118,6 +119,8 @@ export interface Note {
   /** CI workflow files whose changes are to leave the branch before the next Worker. */
   takeOut?: string[];
   tookOut?: string[];
+  /** A Worker that had it has ended "done". The note stays until a Review has given its verdict. */
+  had?: true;
 }
 
 /** What the Router keeps of one Job, in the Job's folder under the config folder. */
@@ -132,11 +135,19 @@ export interface JobState {
   /** The latest attempt of each Stage, so that a Stage that runs again does not reuse a number. */
   runs?: Partial<Record<StageName, number>>;
   failures: number;
-  /** Failures of the Job's code, in Verify and in fixing it, over all rounds. */
+  /** Failures of the Verify loop: a failed Verify, or a failed fix of one. Over all rounds. */
   verifyFailures?: number;
+  /** The same of the Review loop: a Review with findings, or a failed fix of them. */
+  reviewFailures?: number;
+  /** The open findings of the last Review, for the fix Worker. */
+  findings?: Finding[];
+  /** The commit that last failed Verify or got findings. A fix Worker's commits lead past it. */
+  rejectedAt?: string;
+  /** The commit that a Review left no finding open on. Only this one is published. */
+  reviewed?: string;
   /** The last failure of Verify, for the fix Worker. */
   failed?: { step: "install" | "verify"; command: string; how: string; output: string };
-  /** The commit that passed Verify. Only this one is published. */
+  /** The commit that passed Verify. */
   verified?: string;
   limitHits: number;
   /** Outages that this Job's work met, since it last got through. */

@@ -4,7 +4,7 @@ import type { JobState } from "./state.ts";
 export type Decided = NonNullable<JobState["decisions"]>[number];
 
 /** Each line marked, so that no words of a Worker can pass for the owner's or for maromflow's. */
-const quoted = (text: string) =>
+export const quoted = (text: string) =>
   text
     .split("\n")
     .map((line) => `> ${line}`.trimEnd())

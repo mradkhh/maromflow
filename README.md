@@ -2,7 +2,7 @@
 
 Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only decides.
 
-**Status:** in development. It takes a single ticket to a verified draft PR, and asks you at a Gate when it cannot go on, needs a business decision or wants to write a comment; review and the rest are not built. The plan is in the [v1 spec](https://github.com/mradkhh/maromflow/issues/14); the terms are in [GLOSSARY.md](GLOSSARY.md).
+**Status:** in development. It takes a single ticket to a verified and reviewed draft PR, and asks you at a Gate when it cannot go on, needs a business decision or wants to write a comment; the rest is not built. The plan is in the [v1 spec](https://github.com/mradkhh/maromflow/issues/14); the terms are in [GLOSSARY.md](GLOSSARY.md).
 
 ## Running the Router
 
@@ -10,7 +10,7 @@ Ticket → merge-ready PR pipeline on Orca. Agents do the work; the human only d
 maromflow run [--config-dir <dir>]   # from source: node src/cli.ts run
 ```
 
-It watches one repository. An open issue with the entry label becomes a Job: Prepare (a branch and an Orca worktree), Build (one Worker in the sandbox), Verify (the repository's own command) and Publish (a draft PR with `Closes #N`), with a Stage report on the issue after each. Jobs run one at a time, in the order their issues were labelled. Child tickets start nothing; specs are skipped; an issue with an open `blocked by` waits.
+It watches one repository. An open issue with the entry label becomes a Job: Prepare (a branch and an Orca worktree), Build (one Worker in the sandbox), Verify (the repository's own command), [Review](#review) (a second Worker) and Publish (a draft PR with `Closes #N`), with a Stage report on the issue after each. Jobs run one at a time, in the order their issues were labelled. Child tickets start nothing; specs are skipped; an issue with an open `blocked by` waits.
 
 Whoever may set a label can start a Job. The issue's text goes to the Worker as data, and is only as trustworthy as the people who can write it.
 
@@ -27,7 +27,12 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
   "tokenFile": "claude-token",
   "stages": {
     "build": { "model": "<model>", "effort": "<level>" },
-    "fix": { "model": "<model>", "effort": "<level>" }
+    "fix": { "model": "<model>", "effort": "<level>" },
+    "review": { "model": "<model>", "effort": "<level>" }
+  },
+  "escalation": { "model": "<stronger model>", "effort": "<level>", "after": 2 },
+  "overrides": {
+    "<label>": { "model": "<model>", "effort": "<level>" }
   },
   "limits": {
     "stageMinutes": 60,
@@ -40,7 +45,21 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
 }
 ```
 
-`app.keyFile`, `effort`, `stages.fix` and `limits` may be left out; the values shown for `app.keyFile` and `limits` are the defaults. There is no default model: without `stages.fix`, the fix Worker is run as `stages.build`. `scriptSeconds` is the time limit of one run of the install or verify command; left out, it is `stageMinutes`.
+`app.keyFile`, `effort`, `stages.fix`, `stages.review`, `escalation`, `overrides` and `limits` may be left out; the values shown for `app.keyFile`, `limits` and `escalation.after` are the defaults. There is no default model: without `stages.fix` or `stages.review`, that Worker is run as `stages.build`. `scriptSeconds` is the time limit of one run of the install or verify command; left out, it is `stageMinutes`.
+
+**Escalation** moves a failing fix loop to a stronger model before the Gate. With `escalation`, a loop [ends](#review) like this: `after` failures, then one more fix Worker run as `escalation`, then the Gate. With the default, 2, that is two failures, one attempt on the stronger model, and the Gate. `limits.attempts` then no longer counts in the two fix loops. Only the fix Worker changes: Build and Review are never escalated, and neither is a redraft.
+
+**Escalation is off until your Policy names a model for it**, since maromflow picks no model. Without `escalation` nothing is escalated, and a fix loop ends at `limits.attempts`. The author's Policy, which the [spec](https://github.com/mradkhh/maromflow/issues/14) gives as the defaults, has Build and fix on Sonnet and Review on Opus, all at medium effort, and Opus after two failures:
+
+```json
+"stages": {
+  "build": { "model": "sonnet", "effort": "medium" },
+  "review": { "model": "opus", "effort": "medium" }
+},
+"escalation": { "model": "opus", "effort": "medium", "after": 2 }
+```
+
+**Override labels.** A label named under `overrides`, put on a Job's issue, has every Worker of that Job (Build, fix and Review) run with its model and effort, in place of the Policy's. Leaving `effort` out means no effort is passed. Escalation does not replace an Override: the loop still ends after the same number of failures, but the last attempt runs on your label's model. The labels are read when each Worker starts, so a change counts from the next Worker on. Two Override labels that disagree stop the Job at a Gate: take one off and answer `retry`. Label names count without regard to case. Whoever may set a label on the issue can set an Override.
 
 **Repo config**, `.maromflow.json` in the target repo. It counts only once it is on the base branch. It is looked for on the default branch first; if it names another base branch, the file on that branch counts.
 
@@ -51,7 +70,8 @@ It needs the [GitHub App](docs/github-app.md), Orca with the local checkout adde
   "allowedHosts": ["registry.npmjs.org"],
   "install": "pnpm install --frozen-lockfile --store-dir \"$HOME/pnpm-store\"",
   "verify": "pnpm test",
-  "localPorts": [5432]
+  "localPorts": [5432],
+  "skills": { "review": ".claude/skills/review" }
 }
 ```
 
@@ -62,6 +82,17 @@ Only `baseBranch` and `entryLabel` are required. A change on the base branch cou
 - `verify` must pass before a pull request is opened.
 - `localPorts` lists ports of this machine (1024 to 65535) that `verify` may reach.
 - `textsWithoutGate`, not in the sample, lists the comments that need no [Gate](#outbound-texts). Left out, every comment a Worker asks for waits for you, which is what most repositories want. The one value, `["job-issue-comment"]`, posts a Worker's comments on the Job's own issue without anyone reading them first. A redraft always waits for you.
+- `skills` names [a skill of your repository](#skills) for `build`, `fix` or `review`.
+
+### Skills
+
+A skill replaces the instructions that maromflow ships for that Stage's Worker. It is the path of a file committed in the repository, or of a folder that holds `SKILL.md`, at most 64 KiB. The `fix` skill serves both fix loops: the files the Worker is given say what failed (`failure.md`) or what the Review found (`findings.md`), and for a Review `diff.md` says how to see the change.
+
+The Stage contract always stays, and so does the warning that the issue, command output and another Worker's words are data. A redraft of a text does not use the skill.
+
+The skill is read from the base branch, never from the Job's branch. A path may go through links only while they stay inside the repository. A file that the skill names is read the same way, with `git show`. A skill that is missing, empty or outside the repository stops the Job at a Gate, with the reason on the issue: in Prepare, before any Worker is run, or at the Stage, when it went missing during the Job. Fix the base branch and answer `retry`. A path that is not one inside the repository is a wrong Repo config, like any other: it is logged, and nothing runs.
+
+The agent still reads the repository's own agent files, such as `CLAUDE.md` and the skills it finds by itself, from its clone, which is the Job's branch.
 
 ### Install and Verify
 
@@ -71,11 +102,28 @@ Every Stage works in a fresh clone, so `install` runs in each clone that needs p
 
 **The cache.** Each Job has one, which only Prepare fills: it runs code of the base branch, before any Worker. Every later install, Verify and Worker gets a copy of its own as its home folder (copy-on-write where the filesystem can), which is deleted with its clone. Nothing written after Prepare comes back into the cache, so no Stage can change what a later one installs or how it runs. Packages that a Job adds are downloaded again each time. The cache is never shared with another Job or with your own, and goes when the Job ends. A package manager must keep its downloads under `$HOME` for this to help: pnpm would otherwise put its store inside the clone, hence `--store-dir` above.
 
-Verify runs in a clone of which nothing is taken back. When `install` fails there, it is tried once more. When it fails again, or `verify` fails, a fix Worker gets the end of the output and Verify runs again. Only a commit that passed is pushed. After `limits.attempts` failures, of Verify and of fix Workers together, a Gate opens. The report on the issue names the command that failed and how, never its output, which stays in the Job's folder. Without `verify`, the report says so and the Job goes on.
+Verify runs in a clone of which nothing is taken back. When `install` fails there, it is tried once more. When it fails again, or `verify` fails, a fix Worker gets the end of the output and Verify runs again. Only a commit that passed is pushed. When the loop has [failed too often](#review), a Gate opens. The report on the issue names the command that failed and how, never its output, which stays in the Job's folder. Without `verify`, the report says so and the Job goes on.
 
 **`localPorts` opens what listens there to code that a Worker wrote.** Point the tests at a throwaway database, never at one with data you care about. Inside the sandbox each named port is reached directly at `127.0.0.1`, `[::1]` and `localhost`, by HTTP or raw TCP; no other port of this machine is, and no port is reached through the sandbox's proxy. A command cannot listen on a named port itself.
 
 **Unix sockets.** `verify` may make and use Unix sockets of its own, which tools such as `tsx` need. Those of your machine are out of its reach: they are in folders the sandbox hides, or are hidden when the command starts. The exception is one that is made, or made again, outside `/home`, `/root`, `/run`, `/tmp`, `/var`, `/mnt`, `/media` and `/srv` while the command runs. **Workers and `install` cannot open any Unix socket**, so such tools fail there. To allow them for `verify`, the sandbox has to drop its system call filter for that command, which also leaves it `io_uring` and `AF_VSOCK` sockets: on a virtual machine, or with the `vsock_loopback` kernel module, a vsock service of this machine or its host would be reachable. `verify` needs bubblewrap 0.8 or later.
+
+## Review
+
+After a passing Verify, a fresh Worker reviews the Job's whole diff against the issue and the repository's rules. It shares nothing with the Worker that built it: it has its own clone, sandbox and brief. It ends with its findings; while any is open, a fix Worker gets them, Verify runs, and a new Review starts over. A pull request is opened only for the very commit that passed the last Verify and on which the last Review left nothing open.
+
+A Review changes nothing. If its Worker commits on the Job's branch, the Stage has failed: none of those commits reach the branch (they are kept under `refs/maromflow/<issue>/`), and its verdict does not count. The findings are posted on the Job's issue, made inert as Stage reports are.
+
+**What counts as a failure.** Each of the two fix loops has its own count, over all rounds of the Job:
+
+- Verify loop: a failed Verify, or a fix Worker for it that fails or commits nothing.
+- Review loop: a Review with open findings, or a fix Worker for them that fails or commits nothing.
+
+A loop ends at its Gate when its count reaches `limits.attempts`, or with [Escalation](#running-the-router) at `escalation.after` + 1. A count starts anew only when you answer `retry` or end a Hold at a failure Gate, so no loop runs for ever, also when each Review finds something new. A usage limit, a restart and a Stage that could not run at all are not counted here; `limits.attempts` bounds the last of these for each Stage.
+
+To dismiss a finding, answer the Gate with `retry <note>` and say why: the fix Worker may then change nothing, and the next Review reads your note. A comment on the issue reaches every later Worker too.
+
+The report on the issue holds as many findings as GitHub takes in one comment, and says how many are left out; the fix Worker gets all of them. When the branch on GitHub holds commits that maromflow has not checked, no pull request is opened or changed: a Gate says which commit is there.
 
 ## Gates
 
@@ -88,9 +136,11 @@ The Gate is a small program without an LLM in a terminal of the Job's Orca workt
 | Answer         | What happens                                                                                                                          |
 | :------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
 | `retry` (`r`)  | Failures are counted anew and the Stage runs again. After Verify or Fix, Verify runs again, as you may have repaired what it runs on. |
-| `retry <note>` | A Worker gets your note: Build again after Build, otherwise a fix Worker. The note is kept until a Worker that had it ends "done".    |
+| `retry <note>` | A Worker gets your note: Build again after Build, the Review again when a Review stopped with nothing open, otherwise a fix Worker.   |
 | `hold` (`h`)   | The entry label is removed. Put it back and the Job goes on, as after `retry`.                                                        |
 | `stop` (`s`)   | After a `yes`: the label is removed and the Job is over.                                                                              |
+
+Your note is kept until a Review has given its verdict, so the Review reads it too. A fix Worker that has your note may end without a commit once, and the Job goes on to Verify and Review: that is how you dismiss a finding, or say there is nothing left to do. A second empty fix on the same note counts as a failure.
 
 The issue gets a report that the Job waits and why, and then which of the three you answered. Your note is not posted. A typed line holds at most 4094 bytes, which is what a terminal takes; a longer one is refused. Lines pasted together are joined into one note. A Gate stays open while Orca or the Router is down, and its terminal opens again if it is gone, also when you close the tab.
 
