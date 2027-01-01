@@ -2,8 +2,7 @@
 
 import { clean } from "../gate/clean.ts";
 import type { GitHubClient } from "../outbox/github.ts";
-import { GitHubError } from "../outbox/github.ts";
-import { isOwner, mayWrite, readThreads } from "../outbox/threads.ts";
+import { canWrite, changedByOthers, isOwner, readThreads } from "../outbox/threads.ts";
 import type { Policy } from "../settings/policy.ts";
 import type { Item, Message, WatchState } from "./watch-state.ts";
 
@@ -17,13 +16,15 @@ type Rest = {
   body: string | null;
   html_url: string;
   user: { login: string; type: string } | null;
-  author_association: string;
+  node_id: string;
   state?: string;
 };
 
+const isLong = (text: string | null) => (text ?? "").length > MAX_BODY_CHARS;
+
 const body = (text: string | null) => {
   const cut = clean((text ?? "").slice(0, MAX_BODY_CHARS));
-  return (text ?? "").length > MAX_BODY_CHARS ? `${cut} […]` : cut;
+  return isLong(text) ? `${cut} […]` : cut;
 };
 
 export interface Comments {
@@ -42,33 +43,16 @@ export async function readComments(
   const self = bot.replace("[bot]", "");
   let ignored = 0;
 
-  const permissions = new Map<string, boolean>();
-  async function canWrite(login: string): Promise<boolean> {
-    let found = permissions.get(login);
-    if (found === undefined) {
-      const path = `${repoPath}/collaborators/${encodeURIComponent(login)}/permission`;
-      try {
-        const { permission } = await github.poll<{ permission: string }>(path);
-        found = permission === "admin" || permission === "write";
-      } catch (error) {
-        if (!(error instanceof GitHubError && error.status === 404)) throw error;
-        found = false;
-      }
-      permissions.set(login, found);
-    }
-    return found;
-  }
-
   /** Whose words these are; undefined when they are nobody's to act on. */
   async function role(
     author: { login: string; type: string } | undefined,
-    association: string,
+    changed: boolean,
     text: string,
   ): Promise<Message["role"] | undefined> {
     // GraphQL names a bot without the suffix that REST has.
     if (author?.type === "Bot" && (author.login === bot || author.login === self)) return "self";
-    if (isOwner(author, policy.owner)) return "owner";
-    if (author && mayWrite(author, association) && (await canWrite(author.login))) return "writer";
+    if (isOwner(author, policy.owner)) return changed ? "changed" : "owner";
+    if (await canWrite(github, author)) return "writer";
     if (text.trim()) ignored += 1;
     return undefined;
   }
@@ -78,27 +62,37 @@ export async function readComments(
     `${repoPath}/issues/${pull}/comments?per_page=100`,
   );
   const reviews = await github.pollList<Rest>(`${repoPath}/pulls/${pull}/reviews?per_page=100`);
-  for (const [kind, list] of [
-    ["comment", conversation],
-    ["review", reviews],
-  ] as const) {
-    for (const found of list) {
-      if (found.state === "PENDING" || found.state === "DISMISSED") continue;
-      const text = body(found.body);
-      const who = await role(found.user ?? undefined, found.author_association, text);
-      const key = `${kind}:${found.id}`;
-      if (!who || who === "self" || !text || handled[key] !== undefined) continue;
-      items.push({
-        id: "",
-        key,
-        kind,
-        upTo: found.id,
-        url: found.html_url,
-        owners: who === "owner",
-        fromOwner: who === "owner",
-        messages: [{ author: found.user?.login ?? "", role: who, body: text }],
-      });
-    }
+  const listed = [
+    ...conversation.map((found) => ({ kind: "comment" as const, found })),
+    ...reviews.map((found) => ({ kind: "review" as const, found })),
+  ].filter(({ found }) => found.state !== "PENDING" && found.state !== "DISMISSED");
+  // REST does not say who edited. Only what would count as the owner's word is asked about.
+  const owners = listed.filter(
+    ({ kind, found }) =>
+      isOwner(found.user ?? undefined, policy.owner) &&
+      handled[`${kind}:${found.id}`] === undefined &&
+      body(found.body) !== "",
+  );
+  const edited = await changedByOthers(
+    github,
+    owners.map(({ found }) => found.node_id),
+  );
+  for (const { kind, found } of listed) {
+    const text = body(found.body);
+    const who = await role(found.user ?? undefined, edited.has(found.id), text);
+    const key = `${kind}:${found.id}`;
+    if (!who || who === "self" || !text || handled[key] !== undefined) continue;
+    items.push({
+      id: "",
+      key,
+      kind,
+      upTo: found.id,
+      url: found.html_url,
+      owners: who === "owner",
+      fromOwner: who === "owner",
+      ...(isLong(found.body) && { cut: true as const }),
+      messages: [{ author: found.user?.login ?? "", role: who, body: text }],
+    });
   }
 
   // Only a pull request with review comments has threads; so one without costs no GraphQL call.
@@ -110,7 +104,7 @@ export async function readComments(
       const done = handled[key] ?? 0;
       const messages: (Message & { id: number })[] = [];
       for (const comment of thread.comments) {
-        const who = await role(comment.author, comment.association, comment.body);
+        const who = await role(comment.author, comment.changed, comment.body);
         const text = body(comment.body);
         if (who) {
           const author = comment.author?.login ?? "";
@@ -129,6 +123,9 @@ export async function readComments(
         kind: "thread",
         upTo: Math.max(...fresh.map((one) => one.id)),
         thread: thread.id,
+        ...((thread.total > MAX_MESSAGES || thread.comments.some((one) => isLong(one.body))) && {
+          cut: true as const,
+        }),
         // A file name can hold a line break, which would start a line of its own in the brief.
         path: clean(thread.path).replace(/[\n`]/g, " ").slice(0, 500),
         ...(thread.line !== undefined && { line: thread.line }),

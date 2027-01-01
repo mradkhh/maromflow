@@ -3,15 +3,15 @@
  * GitHub App key and tokens. It runs on the host, never inside a Worker's sandbox.
  */
 import type { SplitTicket } from "../worker/split.ts";
-import { OutboxRefusal, UnseenTicket } from "./errors.ts";
+import { OutboxRefusal, UnresolvedThread, UnseenTicket } from "./errors.ts";
 import { gitAsk } from "./git.ts";
 import { createGitHubClient, GitHubError, readPrivateKey } from "./github.ts";
 import { formatMarker, isMarkerWord, type Marker, readMarker } from "./marker.ts";
 import { neutralise } from "./neutralise.ts";
 import { type Pushed, pushBranch } from "./push.ts";
-import { isOwner, mayWrite, readThreads } from "./threads.ts";
+import { canWrite, isOwner, readThreads } from "./threads.ts";
 
-export { OutboxRefusal, type RefusalReason, UnseenTicket } from "./errors.ts";
+export { OutboxRefusal, type RefusalReason, UnresolvedThread, UnseenTicket } from "./errors.ts";
 export { GitHubError } from "./github.ts";
 export type { Pushed } from "./push.ts";
 
@@ -319,12 +319,18 @@ export function createOutbox(settings: OutboxSettings) {
           body: `${mark}\n\n${body}`,
         });
       }
-      const newer = thread.comments.some(
-        (comment) =>
-          comment.id > item.upTo &&
-          (isOwner(comment.author, owner) || mayWrite(comment.author, comment.association)),
-      );
-      if (!thread.resolved && !newer) await github.graphql(RESOLVE, { id: thread.id });
+      let newer = false;
+      for (const comment of thread.comments) {
+        if (comment.id <= item.upTo || newer) continue;
+        newer = isOwner(comment.author, owner) || (await canWrite(github, comment.author));
+      }
+      if (!thread.resolved && !newer) {
+        try {
+          await github.graphql(RESOLVE, { id: thread.id });
+        } catch (error) {
+          throw new UnresolvedThread(pull.html_url, error);
+        }
+      }
       return { sent: !sent, url: pull.html_url };
     }
 
@@ -534,11 +540,12 @@ export function createOutbox(settings: OutboxSettings) {
           if (item.kind === "thread") {
             return answerThread(pull, item, marker, approved ? text : unread, approved);
           }
-          if (approved) return postOnce(pull.number, marker, text);
-          if (!(await ownersComment(pull, item))) throw needsGate(`an answer to ${item.key}`);
+          // A comment on the pull request does not say by itself what it answers.
           const to = item.url
             ? `In answer to ${neutralise(item.url, settings.repository)}\n\n`
             : "";
+          if (approved) return postOnce(pull.number, marker, `${to}${text}`);
+          if (!(await ownersComment(pull, item))) throw needsGate(`an answer to ${item.key}`);
           return postOnce(pull.number, marker, `${to}${unread}`);
         });
       },

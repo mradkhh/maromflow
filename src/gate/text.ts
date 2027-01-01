@@ -195,6 +195,9 @@ export function textItem(
         ]
       : []),
     ...(item.item?.kind === "thread" ? [wrap("Approving also resolves the thread.")] : []),
+    ...(item.item && item.item.kind !== "thread" && item.item.url
+      ? [wrap(`Sent with a first line that links what it answers: ${plain(item.item.url, 500)}`)]
+      : []),
     ...(item.problem ? [wrap(`NOTE: ${item.problem}`)] : []),
     "text" in draft
       ? `The text to send:\n${exact(draft.text)}\n${closing(item, index, draft.text)}`
@@ -308,14 +311,23 @@ export function noticeText(issue: number, watch: WatchState, summary: string | u
           ? [wrap("The repository has no such label, so it is not on the pull request. Create it.")]
           : []),
       ].join("\n")
-    : "Risk: nothing of the risk rule matched.";
+    : watch.ruled
+      ? "Risk: nothing of the risk rule matched."
+      : undefined;
   return `\n${[
     `EXIT NOTICE\nJob #${issue}\n${quoted(watch.title, 200)}`,
     // One line, so that it can be opened or copied.
     `The pull request is merge-ready:\n${plain(watch.url, 500)}`,
     `What was done:\n${quoted(summary ?? "", 3000)}`,
-    risky,
+    ...(risky ? [risky] : []),
     `Comments of others, ignored: ${ignored}`,
+    ...(watch.cut
+      ? [
+          wrap(
+            `Long comments or threads that a Worker saw only in part: ${watch.cut.length}. Read them yourself.`,
+          ),
+        ]
+      : []),
     // The Ledger is to give this.
     "Job total: not recorded yet",
     wrap("Nothing to answer. Review and merge it. Closing this changes nothing."),

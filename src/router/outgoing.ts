@@ -1,5 +1,5 @@
 /** Sends the comments a Job waits to have sent: those a Gate approved, and those that need none. */
-import type { JobOutbox } from "../outbox/index.ts";
+import { type JobOutbox, UnresolvedThread } from "../outbox/index.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
 import { type JobState, type Outgoing, saveJob } from "./state.ts";
 
@@ -34,7 +34,10 @@ export async function sendOutgoing(
         );
       }
     } catch (error) {
-      if (isRateLimit(error) || isTokenError(error) || isTransient(error)) throw error;
+      // The reply is out: what is left is to resolve, which is no reason to say it was not sent.
+      const cause = error instanceof UnresolvedThread ? error.cause : error;
+      if (isRateLimit(cause) || isTokenError(cause) || isTransient(cause)) throw cause;
+      if (error instanceof UnresolvedThread) throw error;
       refused = explain(error);
       reasons.push(`The comment on #${target} was not sent: ${refused}`);
     }

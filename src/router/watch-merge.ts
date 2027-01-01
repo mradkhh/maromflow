@@ -21,8 +21,14 @@ export interface Merge {
   message: string;
 }
 
-/** False when the merge has conflicts; nothing is changed then. */
-export async function mergeBase({ checkout, worktree, branch, base, message }: Merge) {
+/** The files that conflict, and nothing changed then; undefined when the merge was made. */
+export async function mergeBase({
+  checkout,
+  worktree,
+  branch,
+  base,
+  message,
+}: Merge): Promise<string[] | undefined> {
   const at = async (ref: string) => (await gitOk(["-C", checkout, "rev-parse", ref])).trim();
   const head = await at(`refs/heads/${branch}`);
   const other = await at(`${base}^{commit}`);
@@ -33,16 +39,19 @@ export async function mergeBase({ checkout, worktree, branch, base, message }: M
     "merge-tree",
     "--write-tree",
     "--no-messages",
+    "--name-only",
+    "-z",
     head,
     other,
   ]);
-  if (merged.code === 1) return false;
+  // The tree of the result, and then the files that conflict.
+  const [tree = "", ...files] = merged.stdout.split("\0").filter(Boolean);
+  if (merged.code === 1) return files;
   if (merged.code !== 0) throw new Error(`git merge-tree failed: ${merged.stderr.trim()}`);
-  const tree = merged.stdout.split("\n", 1)[0] as string;
   const commit = await gitOk(
     ["-C", checkout, "commit-tree", tree, "-p", head, "-p", other, "-m", message],
     IDENTITY,
   );
   await advanceBranch(await openRepo(worktree, branch, base), commit.trim());
-  return true;
+  return undefined;
 }

@@ -31,9 +31,11 @@ export async function openNotice(context: Place, job: JobState): Promise<boolean
   saveJob(configDir, job);
   const cli = join(import.meta.dirname, "..", `cli${import.meta.filename.slice(-3)}`);
   const words = [process.execPath, cli, "notice", "--config-dir", configDir];
-  words.push("--job", String(job.issue), "--id", id, "--alert");
+  words.push("--job", String(job.issue), "--id", id);
+  if (!watch.quiet) words.push("--alert");
   const command = `exec ${words.map(quote).join(" ")}`;
   watch.notice.terminal = await orca.create(place, title, command);
+  delete watch.quiet;
   saveJob(configDir, job);
   return true;
 }

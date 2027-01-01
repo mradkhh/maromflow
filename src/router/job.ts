@@ -1,6 +1,6 @@
 /** Takes one Job as far as it can go now: Stage, then its report, then the next Stage. */
 import { kindName } from "../gate/text.ts";
-import { OutboxRefusal, UnseenTicket } from "../outbox/index.ts";
+import { OutboxRefusal, UnresolvedThread, UnseenTicket } from "../outbox/index.ts";
 import { orcaRunning } from "../worker/orca.ts";
 import { ask, openPendingGate } from "./ask.ts";
 import type { Clock } from "./clock.ts";
@@ -126,7 +126,10 @@ export async function advanceJob(
         passOn(error);
         if (isTransient(error) && backOff(error)) return "wait";
         // Whether it arrived is not known, so it is kept as it is, and sent again after a "retry".
-        const why = `GitHub kept failing: ${explain(error)}`;
+        const why =
+          error instanceof UnresolvedThread
+            ? `${error.message}\n\nResolve it on GitHub, then answer \`retry\`.`
+            : `GitHub kept failing: ${explain(error)}`;
         noteTried(job, why);
         await stop({ why, detail: why });
       }

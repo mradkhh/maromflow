@@ -18,12 +18,16 @@ import { type JobState, jobDir, type StageName, saveJob } from "./state.ts";
 import { checkLog, type FailedCheck, readCi } from "./watch-ci.ts";
 import { readComments } from "./watch-items.ts";
 import { mergeBase } from "./watch-merge.ts";
+import { moveHead } from "./watch-push.ts";
 import type { Item, WatchState } from "./watch-state.ts";
 
 export type WatchContext = Pick<
   StageContext,
   "configDir" | "policy" | "config" | "github" | "base" | "outbox" | "orcaBin" | "log" | "now"
 >;
+
+/** How long CI may take before the owner is asked to look. */
+const LATE_MS = 24 * 60 * 60_000;
 
 /** At most as many logs as a fix Worker can work through. */
 const MAX_LOGS = 10;
@@ -69,6 +73,7 @@ async function stop(
 ): Promise<void> {
   const { configDir, policy, log } = context;
   await closeNotice(context, job);
+  delete job.watch?.quiet;
   toStage(job, "watch");
   const gate = openGate(configDir, job, {
     ...more,
@@ -205,12 +210,10 @@ async function act(
     if (!arrived) {
       // Only who may write to the repository can push to it.
       await advanceBranch(await openRepo(worktree, job.branch, baseRef(job.base)), remote);
-      delete watch.failures;
-      watch.tried = [];
+      // The counts stay: a bot that pushes after each fix would else make the loop endless.
+      delete watch.quiet;
     }
-    watch.head = remote;
-    watch.since = context.now();
-    delete watch.green;
+    moveHead(context, watch, remote);
     if (!arrived) return work("verify");
   }
   // Commits that are not pushed, or a commit that has not passed Verify.
@@ -224,24 +227,31 @@ async function act(
   // GitHub has not seen the push yet.
   if (pull.head.sha !== watch.head) return;
 
-  // The base: merged only on a conflict, or when GitHub says that a branch must be up to date.
+  const found = await readCi(github, watch.head, job.base);
+  // Checks can appear some time after a push.
+  const early = found.none && context.now() - watch.since < policy.ciWaitMs;
+  // The base: merged on a conflict, or when GitHub says that a branch must be up to date. The
+  // latter only once CI has ended, or a busy base would never let it end.
+  const behind = pull.mergeable_state === "behind";
   let conflict: string | undefined;
+  let conflictFiles: string[] = [];
   let merged = false;
-  if (pull.mergeable === false || pull.mergeable_state === "behind") {
+  if (pull.mergeable === false || (behind && !found.pending && !early)) {
     const head = await base.fetchBranch(job.base);
     if (!(await isAncestor(head, tip))) {
-      merged = await mergeBase({
+      const files = await mergeBase({
         checkout,
         worktree,
         branch: job.branch,
         base: baseRef(job.base),
         message: `Merge branch '${job.base}' into ${job.branch}`,
       });
-      if (!merged) conflict = head;
+      if (files) [conflict, conflictFiles] = [head, files];
+      else merged = true;
     }
   }
 
-  const ci = merged ? undefined : await readCi(github, watch.head);
+  const ci = merged ? undefined : found;
   const { items, ignored } = await readComments(context, watch);
   watch.ignored = ignored;
   const done = ci && !ci.pending;
@@ -252,12 +262,25 @@ async function act(
   // A failed check waits for the others, so that one fix Worker gets them all.
   if (items.length > 0 || conflict !== undefined || (done && ci.failed.length > 0)) {
     await closeNotice(context, job);
-    return startRound(context, job, watch, { items, checks: ci?.failed ?? [], conflict });
+    const open = { items, checks: ci?.failed ?? [], conflict, conflictFiles };
+    return startRound(context, job, watch, open);
   }
-  if (merged) return work("verify");
+  if (merged) {
+    // The notice that follows says nothing new.
+    if (watch.notice) watch.quiet = true;
+    return work("verify");
+  }
   if (!ci || ci.pending || ci.failed.length > 0) {
     delete watch.green;
     if (ci?.failed.length) await closeNotice(context, job);
+    if (ci?.pending && !watch.late && context.now() - watch.since > LATE_MS) {
+      watch.late = true;
+      const why =
+        `CI has not ended a day after the commit was pushed. Waiting for: ${ci.waiting.join("; ")}. ` +
+        "Look at it on GitHub, then answer `retry`: maromflow goes on waiting, and does not ask " +
+        "again for this commit.";
+      return stop(context, job, why, { noNote: true });
+    }
     return;
   }
   if (ci.stuck.length > 0) {
@@ -266,9 +289,7 @@ async function act(
       "approve it on GitHub, then answer `retry`.";
     return stop(context, job, why, { noNote: true });
   }
-  if (pull.mergeable !== true) return;
-  // Checks can appear some time after a push.
-  if (ci.none && context.now() - watch.since < policy.ciWaitMs) return;
+  if (pull.mergeable !== true || behind || early) return;
   // Some appear only when others have ended, so green counts when it is seen twice.
   if (watch.green !== ci.seen) {
     watch.green = ci.seen;
@@ -295,7 +316,12 @@ async function startRound(
   context: WatchContext,
   job: JobState,
   watch: WatchState,
-  open: { items: Item[]; checks: FailedCheck[]; conflict: string | undefined },
+  open: {
+    items: Item[];
+    checks: FailedCheck[];
+    conflict: string | undefined;
+    conflictFiles: string[];
+  },
 ): Promise<void> {
   const { configDir, policy, github } = context;
   const { items, conflict } = open;
@@ -312,11 +338,21 @@ async function startRound(
     watch.tried = [];
   }
   // An answer that the owner sent back is no failure.
-  const answerable = items.filter((item) => !watch.redo?.[item.key]).map(named);
+  // It is exempt for one round: a Worker that never answers it would else run for ever.
+  const exempt = (item: Item) =>
+    watch.redo?.[item.key]?.exempted === undefined && watch.redo?.[item.key] !== undefined;
+  const answerable = items.filter((item) => !exempt(item)).map(named);
   if ([...keys, ...answerable].some((key) => watch.tried.includes(key))) {
     watch.failures = (watch.failures ?? 0) + 1;
   }
   watch.tried = [...new Set([...watch.tried, ...keys, ...answerable])];
+  for (const item of items) {
+    const back = watch.redo?.[item.key];
+    if (back) back.exempted = true;
+  }
+  const cut = items.filter((item) => item.cut).map((item) => item.key);
+  if (cut.length > 0) watch.cut = [...new Set([...(watch.cut ?? []), ...cut])];
+  delete watch.quiet;
 
   const folder = join(jobDir(configDir, job.issue), "watch");
   mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -326,7 +362,12 @@ async function startRound(
     writeFileSync(log, await checkLog(github, check), { mode: 0o600 });
     logs.push({ name: check.name, log });
   }
-  watch.round = { items, checks: logs, ...(conflict !== undefined && { conflict }) };
+  const { conflictFiles } = open;
+  watch.round = {
+    items,
+    checks: logs,
+    ...(conflict !== undefined && { conflict, conflictFiles }),
+  };
   delete watch.answers;
   delete watch.landing;
   delete watch.green;

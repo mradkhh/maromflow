@@ -1,108 +1,39 @@
 // Watch and the Exit notice, through the main seam.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import { matchesPath } from "../../src/router/risk.ts";
 import { parseRepoConfig } from "../../src/settings/repo-config.ts";
 import { hostGit } from "../fake-github/server.ts";
 import {
-  CONFIG,
-  ENTRY,
-  OWNER,
-  removeWorlds,
-  STRANGER,
-  until,
-  WORK,
-  type World,
-  type WorldOptions,
-  world,
-} from "./world.ts";
+  BOT,
+  BRANCH,
+  FIX,
+  files,
+  gated,
+  head,
+  LIMITS,
+  log,
+  noticeText,
+  notified,
+  plain,
+  prComments,
+  pushes,
+  READER,
+  REPLY,
+  result,
+  SAY,
+  started,
+  state,
+  ticks,
+  WRITER,
+  watchBrief,
+  workerCount,
+  workers,
+} from "./watching.ts";
+import { CONFIG, ENTRY, OWNER, removeWorlds, STRANGER, until, type World, world } from "./world.ts";
 
 afterAll(removeWorlds);
-
-const BRANCH = "maromflow/1-ticket-1";
-const WRITER = { login: "team-mate", type: "User" } as const;
-const READER = { login: "onlooker", type: "User" } as const;
-const BOT = { login: "some-app[bot]", type: "Bot" } as const;
-
-const result = (value: object) => `cat > "$RESULT" <<'END'\n${JSON.stringify(value)}\nEND`;
-
-/** Whether the Worker is one of Watch, by what its brief holds. */
-const IN_WATCH = `[ -f "$BRIEF/items.md" ] || [ -f "$BRIEF/ci-1.md" ] || grep -q 'The conflict' "$BRIEF/instructions.md"`;
-
-/** A JSON list of answers to every item of the brief. */
-const ANSWERS = `answers=$(grep -o '^## [TCR][0-9]*' "$BRIEF/items.md" 2>/dev/null | cut -c4- |
-  sed 's/.*/{"item":"&","reply":"Done with &."}/' | paste -sd,)`;
-
-const SAY = `echo "{\\"status\\":\\"done\\",\\"summary\\":\\"Dealt with it.\\",\\"answers\\":[$answers]}" > "$RESULT"`;
-
-/** Commits one line and answers all. */
-const FIX = `
-set -e
-echo x >> fixed.txt && git add -A && git commit -qm "Fix what is open"
-${ANSWERS}
-${SAY}`;
-
-/** Changes nothing and answers all. */
-const REPLY = `${ANSWERS}\n${SAY}`;
-
-const workers = (inWatch = FIX, build = WORK) => `
-if ${IN_WATCH}; then
-${inWatch}
-else
-${build}
-fi`;
-
-const LIMITS = { ciWaitMinutes: 0 };
-
-async function started(
-  options: WorldOptions & { repo?: object; fix?: string; build?: string } = {},
-) {
-  const w = await world({
-    ...options,
-    repoConfig: { ...CONFIG, ...options.repo },
-    policy: { limits: LIMITS, ...options.policy },
-  });
-  w.script(workers(options.fix, options.build));
-  w.ticket(1);
-  const router = w.start();
-  await router.idle();
-  const pull = w.github.pulls[0] as World["github"]["pulls"][number];
-  expect(pull).toBeDefined();
-  return { w, router, pull };
-}
-
-type Router = ReturnType<World["start"]>;
-
-async function ticks(router: Router, done: () => boolean | undefined, most = 25) {
-  for (let tick = 0; tick < most && !done(); tick++) await router.tick();
-  expect(done()).toBeTruthy();
-}
-
-const state = (w: World) =>
-  JSON.parse(readFileSync(join(w.configDir, "jobs", "1", "state.json"), "utf8"));
-
-const notified = (w: World) => () => w.notices().some((notice) => !notice.closed());
-const gated = (w: World) => () => state(w).gate !== undefined;
-
-/** The text of the latest Exit notice, once it is there. */
-async function noticeText(w: World, count = 1): Promise<string> {
-  await until(
-    () => w.notices().length >= count && w.notices()[count - 1]?.shown().includes("Job total"),
-  );
-  return w.notices()[count - 1]?.shown() as string;
-}
-
-const head = (w: World) => w.github.branchHead(BRANCH) as string;
-const files = (w: World) => hostGit(w.github.bare, "ls-tree", "-r", "--name-only", BRANCH);
-const log = (w: World) => hostGit(w.github.bare, "log", "--format=%s", `main..${BRANCH}`);
-const pushes = (w: World) => w.github.writes.filter((write) => write.startsWith("push"));
-const prComments = (w: World, pull: number) =>
-  w.github.comments(pull).filter((comment) => comment.user.type === "Bot");
-/** What the Worker of Watch was given, by the order of all Workers. */
-const workerCount = (w: World) => w.terminals().length;
-const watchBrief = (w: World, nth = 0) => w.brief(2 + nth);
-const plain = (text = "") => text.replaceAll("\u200B", "");
 
 describe.concurrent("Watch", { timeout: 120_000 }, () => {
   test("marks a green pull request ready and opens one Exit notice with an alert", async () => {
@@ -346,6 +277,8 @@ fi`;
     expect(state(w).verified).toBe(head(w));
     await ticks(router, () => w.notices().length === 2 && notified(w)());
     expect(w.notices()[0]?.closed()).toBe(true);
+    // A clean merge of the base is no news, so the new notice does not ring.
+    expect(w.notices()[1]?.command).not.toContain("'--alert'");
     expect(pull.draft).toBe(false);
   });
 
@@ -643,6 +576,7 @@ fi`;
     await ticks(router, () => thread.comments.length === 4);
     expect(first?.closed()).toBe(true);
     await ticks(router, () => w.notices().length === 2 && notified(w)());
+    expect(w.notices()[1]?.command).toContain("'--alert'");
     await until(() => w.notices()[1]?.shown().includes("state=blocked"));
   });
 

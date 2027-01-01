@@ -1,10 +1,10 @@
 /** The push of a round of Watch: the verified commit, the risk label and the answers. */
-import { gitAsk, gitOk } from "../outbox/git.ts";
+import { gitAsk, gitOk, git as gitRun } from "../outbox/git.ts";
 import { baseRef } from "./base.ts";
 import { matchesPath } from "./risk.ts";
 import { type Ended, publicText, type StageContext } from "./stages.ts";
 import type { JobState, Outgoing } from "./state.ts";
-import type { Item, WatchState } from "./watch-state.ts";
+import type { Item, Round, WatchState } from "./watch-state.ts";
 
 const MAX_RISK_FILES = 50;
 
@@ -17,7 +17,9 @@ export async function checkRisk(
   const { config, policy, outbox } = context;
   const { risk } = config;
   delete watch.risk;
+  delete watch.ruled;
   if (!risk) return "";
+  watch.ruled = true;
   await context.base.fetchBranch(job.base);
   // Against where the branch left the base, so that what a merge brought is not the Job's change.
   const range = `${baseRef(job.base)}...${watch.head}`;
@@ -34,6 +36,47 @@ export async function checkRisk(
   return missing
     ? `\n\nRisky change. The repository has no label \`${risk.label}\`, so none was set.`
     : `\n\nRisky change: labelled \`${risk.label}\`.`;
+}
+
+/** Where GitHub's branch is now; what was known of the commit before holds no more. */
+export function moveHead(
+  { github, now }: Pick<StageContext, "github" | "now">,
+  watch: WatchState,
+  head: string,
+): void {
+  // The answers kept for the old commit are not asked for again.
+  github.forget(watch.head);
+  watch.head = head;
+  watch.since = now();
+  delete watch.green;
+  delete watch.late;
+}
+
+const MARKER = /^(<{7}|>{7}|\|{7})( |$)/gm;
+
+/**
+ * The conflicting files of the round that hold more lines of conflict markers at `commit` than
+ * on either side of the merge, as a file may hold such lines by itself.
+ */
+async function markers(
+  { policy }: StageContext,
+  watch: WatchState,
+  commit: string,
+): Promise<string[]> {
+  const { conflict, conflictFiles = [] } = watch.round ?? {};
+  const count = async (at: string, file: string) => {
+    const read = await gitRun(["-C", policy.checkout, "cat-file", "blob", `${at}:${file}`]);
+    return read.code === 0 ? (read.stdout.match(MARKER)?.length ?? 0) : 0;
+  };
+  if (conflict === undefined) return [];
+  const found = [];
+  for (const file of conflictFiles) {
+    const now = await count(commit, file);
+    if (now === 0) continue;
+    const before = Math.max(await count(conflict, file), await count(watch.head, file));
+    if (now > before) found.push(file);
+  }
+  return found;
 }
 
 /** Queues what the fix Worker answered: the owner's at once, the rest for a Gate. */
@@ -70,17 +113,23 @@ export async function update(context: StageContext, job: JobState): Promise<Ende
     const report = "The branch is not at a commit that passed Verify, so Verify runs again.";
     return { kind: "done", report, next: "verify" };
   }
+  const marked = await markers(context, watch, verified);
+  if (marked.length > 0) {
+    const round = watch.round as Round;
+    round.markers = marked;
+    delete round.worked;
+    delete job.rejectedAt;
+    const names = marked.map((file) => `\`${publicText(file, context)}\``).join(", ");
+    const why = `Conflict markers are still in ${names}.`;
+    return { kind: "rejected", loop: "watch", why, report: `${why} Nothing was pushed.` };
+  }
   const remote = await context.base.fetchBranch(job.branch);
   if (!(await gitAsk([...git, "merge-base", "--is-ancestor", remote, verified]))) {
     const report = "The branch on GitHub has commits that this one lacks, so nothing was pushed.";
     return { kind: "done", report, next: "watch" };
   }
   const { sent } = await outbox.push(verified);
-  if (watch.head !== verified) {
-    watch.head = verified;
-    watch.since = context.now();
-    delete watch.green;
-  }
+  if (watch.head !== verified) moveHead(context, watch, verified);
   const risk = await checkRisk(context, job, watch);
   const count = queueAnswers(context, job, watch);
   delete watch.round;

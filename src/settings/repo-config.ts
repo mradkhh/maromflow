@@ -118,8 +118,20 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
     const paths = (given.paths as unknown[]).map((one, index) => {
       const field = `risk.paths[${index}]`;
       const pattern = f.text(one, field);
-      // More stars than any pattern needs, which would take long to match.
-      if (pattern.length > 200 || pattern.split("*").length > 9) f.fail(field, "is too long");
+      if (pattern.length > 200) f.fail(field, "is over 200 characters");
+      // Each of these would match no file, which would look like a change without risk.
+      if (/^\.?\//.test(pattern)) {
+        f.fail(
+          field,
+          'cannot start with "/" or "./": write the path from the root of the repository',
+        );
+      }
+      if (pattern.endsWith("/")) {
+        f.fail(field, 'cannot end with "/": write "folder/**" for all in a folder');
+      }
+      if (/[{}[\]!?]/.test(pattern)) {
+        f.fail(field, 'cannot hold {}[]!?: only "*" and "**" stand for other characters');
+      }
       return pattern;
     });
     risk = { label: f.text(given.label, "risk.label"), paths };

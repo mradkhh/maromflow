@@ -4,9 +4,6 @@ import { OutboxRefusal } from "./errors.ts";
 
 const API_VERSION = "2026-03-10";
 
-/** No log is read past this. */
-const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
-
 /** Never a Workflows permission, even if the App was given one by mistake. */
 const TOKEN_PERMISSIONS: Record<string, "read" | "write"> = {
   contents: "write",
@@ -183,7 +180,7 @@ export function createGitHubClient(
    * The end of a file that the API answers with a redirect to another host, such as a job's log.
    * That one redirect is followed, without the token, and no further one.
    */
-  async function download(path: string, tail: number): Promise<string> {
+  async function download(path: string, tail: number): Promise<{ text: string; cut: boolean }> {
     const used = await token();
     const headers = {
       authorization: `Bearer ${used}`,
@@ -211,14 +208,15 @@ export function createGitHubClient(
       // Not a `GitHubError`, and without the address, which is a signed one.
       throw new Error(`the download answered ${file.status}`);
     }
+    // Of any size, as only the end is kept; the time limit ends one that never does.
     let end = Buffer.alloc(0);
-    let read = 0;
-    for await (const chunk of file.body) {
-      read += chunk.length;
-      if (read > MAX_DOWNLOAD_BYTES) break;
-      end = Buffer.concat([end, chunk]).subarray(-tail);
+    let cut = false;
+    try {
+      for await (const chunk of file.body) end = Buffer.concat([end, chunk]).subarray(-tail);
+    } catch {
+      cut = true;
     }
-    return end.toString("utf8");
+    return { text: end.toString("utf8"), cut };
   }
 
   return {
@@ -226,6 +224,11 @@ export function createGitHubClient(
     request,
     repoPath,
     download,
+
+    /** Drops the answers kept for GETs whose address holds `part`, which is not asked again. */
+    forget(part: string): void {
+      for (const url of seen.keys()) if (url.includes(part)) seen.delete(url);
+    },
 
     /** `pollList` for an answer that holds its list in the field `key`. */
     async pollItems<T>(path: string, key: string): Promise<T[]> {
@@ -278,10 +281,16 @@ export function createGitHubClient(
 
     async graphql<T>(query: string, variables: object): Promise<T> {
       const { data, headers } = await authed("POST", `${apiUrl}/graphql`, { query, variables });
-      const result = data as { data?: T; errors?: { message: string }[] };
+      const result = data as { data?: T; errors?: { message: string; type?: string }[] };
       if (result.errors?.length || result.data === undefined) {
-        const reasons = result.errors?.map((error) => error.message).join("; ");
-        throw new GitHubError(200, `GitHub GraphQL failed: ${reasons}`, headers);
+        const reasons = result.errors?.map((error) => error.message).join("; ") ?? "no data";
+        // GraphQL says with a 200 what REST says with a status.
+        const limited =
+          result.errors?.some((error) => error.type === "RATE_LIMITED") ||
+          headers.get("x-ratelimit-remaining") === "0" ||
+          /rate limit/i.test(reasons);
+        const status = limited ? 429 : /something went wrong/i.test(reasons) ? 502 : 200;
+        throw new GitHubError(status, `GitHub GraphQL failed: ${reasons}`, headers);
       }
       return result.data;
     },

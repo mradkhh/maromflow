@@ -679,7 +679,8 @@ function watchBrief(job: JobState, round: Round): BriefWatch {
     const back = job.watch?.redo?.[item.key];
     return back ? [{ id: item.id, ...back }] : [];
   });
-  return { items: round.items, logs, redo, conflict: round.conflict };
+  const { items, conflict, markers } = round;
+  return { items, logs, redo, conflict, markers };
 }
 
 /**
@@ -1006,6 +1007,8 @@ async function takeOutWorkflows(context: StageContext, job: JobState, files: str
 async function verify(context: StageContext, job: JobState): Promise<Ended> {
   const ended = await runVerify(context, job);
   // Of a Job in Watch only Verify stands before the push: its Review is over.
+  // A fix is more than a merge of the base, so its notice rings again.
+  if (ended.kind === "rejected") delete job.watch?.quiet;
   return ended.kind === "done" && job.watch ? { ...ended, next: "publish" } : ended;
 }
 
