@@ -8,6 +8,7 @@ import { explain, isTransient } from "./errors.ts";
 import { ticketOf } from "./gate.ts";
 import { type StageContext, worktreeOf } from "./stages.ts";
 import type { GateText, JobState, Pending } from "./state.ts";
+import type { Item } from "./watch-state.ts";
 
 /**
  * Has the Job wait for what the Worker asked, unless the Repo config allows it without that. What
@@ -72,7 +73,7 @@ async function describe(
 }
 
 async function lookUp(context: StageContext, asked: OutboundText): Promise<Omit<GateText, "file">> {
-  const { target, replyTo } = asked;
+  const { target, replyTo, item } = asked as OutboundText & { item?: Item };
   const issue = await look<Found>(context, `/issues/${target}`);
   if ("missing" in issue) {
     const problem = `#${target} is not there to write on. ${issue.missing}`;
@@ -84,6 +85,11 @@ async function lookUp(context: StageContext, asked: OutboundText): Promise<Omit<
     ...(issue.state === "closed" && { closed: true as const }),
     ...(issue.locked && { locked: true as const }),
   };
+  if (item) {
+    // What it answers is what the fix Worker was given, which the item holds.
+    const last = item.messages.findLast((message) => message.role !== "self");
+    return { ...asked, to, ...(last && { answers: { author: last.author, body: last.body } }) };
+  }
   if (replyTo === undefined) return { ...asked, to };
   const comment = await look<Comment>(context, `/issues/comments/${replyTo}`);
   if ("missing" in comment || !comment.issue_url.endsWith(`/issues/${target}`)) {

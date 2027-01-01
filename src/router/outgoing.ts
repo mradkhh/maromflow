@@ -19,7 +19,14 @@ export async function sendOutgoing(
     const { target, text, stage, attempt, allowed } = item;
     let refused: string | undefined;
     try {
-      if (allowed) await outbox.stageReport({ stage, attempt, text: `${UNREAD}\n\n${text}` });
+      const { item: answered, approved } = item;
+      if (answered) {
+        await outbox.answer(
+          { stage, attempt, item: answered, text },
+          approved ? { send: "answer", key: answered.key, text } : undefined,
+        );
+      } else if (allowed)
+        await outbox.stageReport({ stage, attempt, text: `${UNREAD}\n\n${text}` });
       else {
         await outbox.comment(
           { stage, attempt, issue: target, text },
@@ -41,7 +48,15 @@ export async function sendOutgoing(
 /** Puts a refused text among those whose Gate opens next. */
 function askAgain(job: JobState, item: Outgoing, refused: string): void {
   const { from, attempt, target, text, reason, replyTo } = item;
-  const asked = { target, text, reason, ...(replyTo !== undefined && { replyTo }), refused };
+  const answered = item.item;
+  const asked = {
+    target,
+    text,
+    reason,
+    ...(replyTo !== undefined && { replyTo }),
+    ...(answered && { item: answered }),
+    refused,
+  };
   const pending = job.pending ?? { stage: from, attempt };
   job.pending = { ...pending, texts: [...(pending.texts ?? []), asked] };
 }

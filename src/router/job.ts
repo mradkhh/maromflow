@@ -1,21 +1,20 @@
 /** Takes one Job as far as it can go now: Stage, then its report, then the next Stage. */
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
 import { kindName } from "../gate/text.ts";
 import { OutboxRefusal, UnseenTicket } from "../outbox/index.ts";
-import { removeTree } from "../worker/clone.ts";
 import { orcaRunning } from "../worker/orca.ts";
 import { ask, openPendingGate } from "./ask.ts";
 import type { Clock } from "./clock.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
-import { noteTried, openGate, type Stopped } from "./gate.ts";
+import { dropFolders } from "./folders.ts";
+import { noteTried, openGate, type Stopped, sayWaiting } from "./gate.ts";
 import { sendOutgoing } from "./outgoing.ts";
 import { type Ended, publicText, STAGES, type StageContext, worktreeOf } from "./stages.ts";
-import { type Gate, type JobState, jobDir, saveJob } from "./state.ts";
+import { type Gate, type JobState, saveJob } from "./state.ts";
 import { numbered } from "./tickets.ts";
 // One Job's work may meet an outage this often while polling still works, before the Job stops at a
 // Gate. With the growing waits that is some eight hours.
 import { MAX_OUTAGE_WAIT_MS, MAX_OUTAGES } from "./unsent.ts";
+import { endJob, isIdle, watchPull } from "./watch.ts";
 
 /** How often a ticket that is not seen is looked for again before the owner is asked. */
 const MAX_LOOKS = 3;
@@ -28,19 +27,9 @@ export async function advanceJob(
 ): Promise<"finished" | "wait"> {
   const { configDir, policy, signal, log } = context;
   const save = () => saveJob(configDir, job);
-  /** Says on the issue that the Job waits at its Gate. */
   const waiting = (gate: Gate, why: string) => {
-    const { title } = STAGES[gate.stage];
-    const text =
-      `**maromflow** ${title}: waiting for you at a Gate\n\n${why}\n\n` +
-      "Answer in the Gate terminal in Orca.";
-    const report = {
-      stage: `${gate.stage}.gate-${gate.id.slice(0, 8)}`,
-      attempt: Math.max(job.attempt, 1),
-      text: publicText(text, context),
-    };
-    job.unsent = [...(job.unsent ?? []), report];
-    log(`#${job.issue}: ${title} stops at a Gate`);
+    sayWaiting(job, gate, why, (text) => publicText(text, context));
+    log(`#${job.issue}: ${STAGES[gate.stage].title} stops at a Gate`);
   };
   /** Where the Job would end by itself, it waits for the owner instead. */
   const stop = async (stopped: Omit<Stopped, "title" | "worktree" | "checkout">) => {
@@ -50,6 +39,8 @@ export async function advanceJob(
       title: context.issue.title,
       worktree,
       checkout: policy.checkout,
+      // Once the branch is on GitHub, taking changes off it would take a force push.
+      ...(job.watch && stopped.workflow && { noNote: true as const }),
     });
     waiting(gate, stopped.public ?? stopped.why);
   };
@@ -166,6 +157,8 @@ export async function advanceJob(
       save();
       continue;
     }
+    // Watch is no work: the Router looks at the pull request once each poll.
+    if (isIdle(job)) return "finished";
     // Back to the poll after a ticket: the spec is read anew, and other Jobs' answers are taken.
     if (ticketBuilt) return "finished";
     // A Stage starts only while Orca is open. The Router logs that.
@@ -180,8 +173,17 @@ export async function advanceJob(
     save();
     log(`#${job.issue}: ${stage.title}, attempt ${job.attempt}`);
     let ended: Ended;
+    // A pull request that is merged or closed ends the Job, and its Worker with it.
+    const closed = job.watch && (await watchPull(context, job));
+    if (closed?.ended()) {
+      await endJob(context, job, closed.ended() as "merged" | "closed");
+      return "finished";
+    }
     try {
-      ended = await stage.run(context, job);
+      ended = await stage.run(
+        closed ? { ...context, signal: AbortSignal.any([signal, closed.signal]) } : context,
+        job,
+      );
     } catch (error) {
       passOn(error);
       const { message } = error as Error;
@@ -200,6 +202,13 @@ export async function advanceJob(
               }
             : { kind: "failed", why: "maromflow met an error.", detail: explain(error) };
       }
+    } finally {
+      closed?.stop();
+    }
+    const how = closed?.ended();
+    if (how) {
+      await endJob(context, job, how);
+      return "finished";
     }
     const verdict = ended.kind === "rejected" && ended.verdict;
     if (ended.kind === "rejected" && verdict) {
@@ -268,8 +277,10 @@ export async function advanceJob(
         break;
       case "rejected": {
         const counter = ended.loop === "verify" ? "verifyFailures" : "reviewFailures";
-        const count = (job[counter] ?? 0) + 1;
-        job[counter] = count;
+        const { watch } = job;
+        const count = (ended.loop === "watch" ? (watch?.failures ?? 0) : (job[counter] ?? 0)) + 1;
+        if (ended.loop !== "watch") job[counter] = count;
+        else if (watch) watch.failures = count;
         // With Escalation: the failures before it, one attempt on its model, and the Gate.
         const limit = policy.escalation ? policy.escalation.after + 1 : policy.attempts;
         if (ended.texts) {
@@ -353,24 +364,10 @@ async function sendReport(
     context.log(`#${job.issue}: the Job is ${report.next}`);
     return;
   }
+  // Nothing of the Stages that led to the pull request is needed any more, but what they cached.
+  if (report.next === "watch") await dropFolders(context, job, true);
   job.stage = report.next;
   job.attempt = job.runs?.[report.next] ?? 0;
   job.failures = 0;
   job.limitHits = 0;
-}
-
-/** Deletes what a finished Job needs no more, and what a killed maromflow left of its Stages. */
-export async function dropFolders(
-  { configDir, log }: Pick<StageContext, "configDir" | "log">,
-  job: JobState,
-): Promise<void> {
-  const folder = jobDir(configDir, job.issue);
-  const stages = join(folder, "stages");
-  const names = existsSync(stages) ? readdirSync(stages) : [];
-  const left = names.flatMap((name) =>
-    ["clone", "home", "tmp"].map((part) => join(stages, name, part)),
-  );
-  for (const path of [join(folder, "cache"), ...left]) {
-    await removeTree(path).catch((error: Error) => log(`#${job.issue}: ${path}: ${error.message}`));
-  }
 }

@@ -14,13 +14,14 @@ import type {
   SplitGate,
   StageName,
 } from "../router/state.ts";
+import type { WatchState } from "../router/watch-state.ts";
 import { type SplitTicket, splitText } from "../worker/split.ts";
 
 /** Below the width of a phone, so that the terminal wraps no line by itself. */
 const WIDTH = 40;
 const MARK = "| ";
 
-const STAGE_TITLES = {
+export const STAGE_TITLES = {
   prepare: "Prepare",
   split: "Split",
   build: "Build",
@@ -28,6 +29,7 @@ const STAGE_TITLES = {
   review: "Review",
   fix: "Fix",
   publish: "Publish",
+  watch: "Watch",
 } as const;
 
 const KINDS = {
@@ -139,8 +141,10 @@ export function failureText(job: JobState, gate: FailureGate): string {
         wrap("(--no-verify: no git hook should run a Worker's files.)"),
         "",
         wrap(
-          "Or answer retry <note> to send the work back. The changes to these files are then " +
-            "taken out of the branch.",
+          gate.noNote
+            ? "Or drop those commits in the Job's worktree, then answer retry."
+            : "Or answer retry <note> to send the work back. The changes to these files are then " +
+                "taken out of the branch.",
         ),
       ].join("\n"),
     );
@@ -190,6 +194,7 @@ export function textItem(
             `which says:\n${quoted(item.answers.body, 4000)}`,
         ]
       : []),
+    ...(item.item?.kind === "thread" ? [wrap("Approving also resolves the thread.")] : []),
     ...(item.problem ? [wrap(`NOTE: ${item.problem}`)] : []),
     "text" in draft
       ? `The text to send:\n${exact(draft.text)}\n${closing(item, index, draft.text)}`
@@ -278,13 +283,48 @@ export const titleSignal = (job: JobState, gate: Gate) =>
  * and then `blocked`, which the alert is for.
  */
 export function statusSignals(job: JobState, gate: Gate): [string, string] {
-  const report = (body: string) => `\x1b]7501;${body}:app=maromflow\x1b\\`;
-  const title = encoded(`#${job.issue} ${gate.title}`, 192);
-  const msg = encoded(
+  return signals(
+    `#${job.issue} ${gate.title}`,
     `${STAGE_TITLES[gate.stage]} ${KINDS[gate.kind].push}. Answer the Gate.`,
-    2048,
   );
-  return [report("state=working"), report(`state=blocked:kind=question:title=${title}:msg=${msg}`)];
+}
+
+function signals(title: string, message: string): [string, string] {
+  const report = (body: string) => `\x1b]7501;${body}:app=maromflow\x1b\\`;
+  const blocked = `state=blocked:kind=question:title=${encoded(title, 192)}:msg=${encoded(message, 2048)}`;
+  return [report("state=working"), report(blocked)];
+}
+
+export const noticeTitle = (issue: number) => `maromflow exit #${issue}`;
+
+export function noticeText(issue: number, watch: WatchState, summary: string | undefined): string {
+  const { risk, ignored = 0 } = watch;
+  const risky = risk
+    ? [
+        wrap(`This change is RISKY (label ${plain(risk.label, 100)}). It changes:`),
+        ...risk.files.slice(0, 10).map((file) => quoted(file, 200)),
+        ...(risk.files.length > 10 ? [`and ${risk.files.length - 10} more`] : []),
+        ...(risk.missing
+          ? [wrap("The repository has no such label, so it is not on the pull request. Create it.")]
+          : []),
+      ].join("\n")
+    : "Risk: nothing of the risk rule matched.";
+  return `\n${[
+    `EXIT NOTICE\nJob #${issue}\n${quoted(watch.title, 200)}`,
+    // One line, so that it can be opened or copied.
+    `The pull request is merge-ready:\n${plain(watch.url, 500)}`,
+    `What was done:\n${quoted(summary ?? "", 3000)}`,
+    risky,
+    `Comments of others, ignored: ${ignored}`,
+    // The Ledger is to give this.
+    "Job total: not recorded yet",
+    wrap("Nothing to answer. Review and merge it. Closing this changes nothing."),
+  ].join("\n\n")}\n`;
+}
+
+/** As `statusSignals`, for an Exit notice. */
+export function noticeSignals(issue: number, title: string): [string, string] {
+  return signals(`#${issue} ${title}`, "The pull request is merge-ready.");
 }
 
 export const BELL = "\x07";

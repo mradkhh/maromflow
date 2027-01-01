@@ -1,0 +1,354 @@
+/**
+ * Watch: looks at a Job's pull request once each poll, collects all that is open, and sets the Job
+ * to what that takes. It runs no Worker itself.
+ */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { removeDrafts } from "../gate/drafts.ts";
+import { plain } from "../gate/text.ts";
+import { gitAsk, gitOk } from "../outbox/git.ts";
+import { advanceBranch, openRepo } from "../worker/clone.ts";
+import { baseRef } from "./base.ts";
+import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
+import { dropFolders } from "./folders.ts";
+import { closeGate, openGate, sayWaiting } from "./gate.ts";
+import { closeNotice, openNotice } from "./notice.ts";
+import { publicText, type StageContext, worktreeOf } from "./stages.ts";
+import { type JobState, jobDir, type StageName, saveJob } from "./state.ts";
+import { checkLog, type FailedCheck, readCi } from "./watch-ci.ts";
+import { readComments } from "./watch-items.ts";
+import { mergeBase } from "./watch-merge.ts";
+import type { Item, WatchState } from "./watch-state.ts";
+
+export type WatchContext = Pick<
+  StageContext,
+  "configDir" | "policy" | "config" | "github" | "base" | "outbox" | "orcaBin" | "log" | "now"
+>;
+
+/** At most as many logs as a fix Worker can work through. */
+const MAX_LOGS = 10;
+
+type Pull = {
+  state: "open" | "closed";
+  merged: boolean;
+  draft: boolean;
+  /** Null while GitHub has not worked it out. */
+  mergeable: boolean | null;
+  mergeable_state: string;
+  head: { sha: string };
+  base: { ref: string };
+};
+
+const readPull = ({ github }: Pick<StageContext, "github">, number: number) =>
+  github.poll<Pull>(`${github.repoPath}/pulls/${number}`);
+
+/** Whether the Job is in Watch with nothing to do but to be looked at. */
+export const isIdle = (job: JobState) =>
+  job.stage === "watch" &&
+  !job.report &&
+  !job.outgoing?.length &&
+  !job.pending &&
+  !job.blocked &&
+  !job.redraft &&
+  !job.creating;
+
+/** Sets the Job to work on, with fresh counts for the Stage. */
+function toStage(job: JobState, stage: StageName): void {
+  job.stage = stage;
+  job.attempt = job.runs?.[stage] ?? 0;
+  job.failures = 0;
+  job.limitHits = 0;
+  delete job.notBefore;
+}
+
+async function stop(
+  context: WatchContext,
+  job: JobState,
+  why: string,
+  more: { detail?: string; noNote?: true } = {},
+): Promise<void> {
+  const { configDir, policy, log } = context;
+  await closeNotice(context, job);
+  toStage(job, "watch");
+  const gate = openGate(configDir, job, {
+    ...more,
+    why,
+    title: job.watch?.title ?? "",
+    worktree: await worktreeOf(policy.checkout, job.branch),
+    checkout: policy.checkout,
+  });
+  sayWaiting(job, gate, why, (text) => publicText(text, context));
+  log(`#${job.issue}: Watch stops at a Gate`);
+}
+
+/** The Job is over: its pull request is merged or closed. Its worktree and branch stay. */
+export async function endJob(
+  context: WatchContext,
+  job: JobState,
+  how: "merged" | "closed",
+): Promise<void> {
+  const { configDir, orcaBin, policy, log } = context;
+  const watch = job.watch as WatchState;
+  const gate = job.gate;
+  const held = job.hold?.gate;
+  watch.ended = how;
+  job.status = "done";
+  delete job.gate;
+  delete job.hold;
+  delete job.report;
+  delete job.pending;
+  delete job.outgoing;
+  delete job.blocked;
+  delete job.redraft;
+  const text = `**maromflow** Watch: the pull request was ${how}. The Job is over.`;
+  job.unsent = [...(job.unsent ?? []), { stage: "watch.end", attempt: 1, text }];
+  saveJob(configDir, job);
+  await closeNotice(context, job);
+  if (gate) await closeGate(orcaBin, configDir, policy.checkout, job.issue, gate);
+  for (const closed of [gate, held]) {
+    if (closed?.kind === "outbound-text") await removeDrafts(closed.texts.map(({ file }) => file));
+  }
+  await dropFolders(context, job);
+  log(`#${job.issue}: the pull request is ${how}; the Job is done`);
+}
+
+/** Tells a running Stage when the pull request is merged or closed. */
+export async function watchPull(context: StageContext, job: JobState) {
+  const { pull } = job.watch as WatchState;
+  const stopped = new AbortController();
+  let how: "merged" | "closed" | undefined;
+  const ask = async () => {
+    const found = await readPull(context, pull);
+    if (found.state !== "closed") return;
+    how = found.merged ? "merged" : "closed";
+    stopped.abort();
+  };
+  // What fails here is met by the Stage itself, or by the next poll.
+  await ask().catch(() => {});
+  const timer = setInterval(() => ask().catch(() => {}), context.policy.pollMs);
+  return { signal: stopped.signal, ended: () => how, stop: () => clearInterval(timer) };
+}
+
+/** One look at the pull request. `listed`: the issue is open with the entry label. */
+export async function look(context: WatchContext, job: JobState, listed: boolean): Promise<void> {
+  const watch = job.watch as WatchState;
+  const { configDir, policy } = context;
+  try {
+    const pull = await readPull(context, watch.pull);
+    if (pull.state === "closed") {
+      return await endJob(context, job, pull.merged ? "merged" : "closed");
+    }
+    // Without its label, or at a Gate, nothing of the Job runs.
+    if (!listed || job.gate || job.hold || !isIdle(job)) return;
+    await act(context, job, watch, pull);
+    delete watch.errors;
+  } catch (error) {
+    // About GitHub as a whole: the next poll tries again, and nothing is counted.
+    if (isRateLimit(error) || isTokenError(error) || isTransient(error)) throw error;
+    watch.errors = (watch.errors ?? 0) + 1;
+    context.log(`#${job.issue}: Watch: ${explain(error)}`);
+    if (watch.errors >= policy.attempts && !job.gate && job.status === "open") {
+      delete watch.errors;
+      await stop(context, job, "maromflow could not watch the pull request.", {
+        detail: explain(error),
+        noNote: true,
+      });
+    }
+  }
+  saveJob(configDir, job);
+}
+
+async function act(
+  context: WatchContext,
+  job: JobState,
+  watch: WatchState,
+  pull: Pull,
+): Promise<void> {
+  const { policy, github, base } = context;
+  const { checkout } = policy;
+  const isAncestor = (ancestor: string, of: string) =>
+    gitAsk(["-C", checkout, "merge-base", "--is-ancestor", ancestor, of]);
+  /** To work: what the notice says no longer holds. */
+  const work = async (stage: StageName) => {
+    await closeNotice(context, job);
+    delete watch.green;
+    toStage(job, stage);
+  };
+  const short = (sha: string) => `\`${sha.slice(0, 7)}\``;
+
+  if (pull.base.ref !== job.base) {
+    const why =
+      `The pull request now goes into another branch than \`${job.base}\`. ` +
+      "Set its base back, then answer `retry`.";
+    return stop(context, job, why, { noNote: true });
+  }
+  const worktree = await worktreeOf(checkout, job.branch);
+  if (worktree === undefined) {
+    const why = `The worktree of the branch \`${job.branch}\` is gone.`;
+    return stop(context, job, why, { noNote: true });
+  }
+
+  // The branch: what others pushed is taken in when it only adds to what maromflow has.
+  const remote = await base.fetchBranch(job.branch);
+  const tip = (await gitOk(["-C", checkout, "rev-parse", `refs/heads/${job.branch}`])).trim();
+  if (remote !== watch.head) {
+    const onTop = await isAncestor(watch.head, remote);
+    const arrived = onTop && (await isAncestor(remote, tip));
+    if (!arrived && !(onTop && (await isAncestor(tip, remote)))) {
+      const why =
+        `The branch \`${job.branch}\` on GitHub is at commit ${short(remote)}, which does not ` +
+        `follow ${short(tip)} of the Job: it was rewritten, or both have new commits. maromflow ` +
+        "never force-pushes. Bring the two together in the Job's worktree, or set the branch on " +
+        "GitHub back, then answer `retry`.";
+      return stop(context, job, why, { noNote: true });
+    }
+    if (!arrived) {
+      // Only who may write to the repository can push to it.
+      await advanceBranch(await openRepo(worktree, job.branch, baseRef(job.base)), remote);
+      delete watch.failures;
+      watch.tried = [];
+    }
+    watch.head = remote;
+    watch.since = context.now();
+    delete watch.green;
+    if (!arrived) return work("verify");
+  }
+  // Commits that are not pushed, or a commit that has not passed Verify.
+  if (tip !== watch.head || job.verified !== tip) {
+    if (await isAncestor(watch.head, tip)) return work("verify");
+    const why =
+      `The branch \`${job.branch}\` in the Job's worktree no longer holds the commit ` +
+      `${short(watch.head)} that is on GitHub. Put it back, then answer \`retry\`.`;
+    return stop(context, job, why, { noNote: true });
+  }
+  // GitHub has not seen the push yet.
+  if (pull.head.sha !== watch.head) return;
+
+  // The base: merged only on a conflict, or when GitHub says that a branch must be up to date.
+  let conflict: string | undefined;
+  let merged = false;
+  if (pull.mergeable === false || pull.mergeable_state === "behind") {
+    const head = await base.fetchBranch(job.base);
+    if (!(await isAncestor(head, tip))) {
+      merged = await mergeBase({
+        checkout,
+        worktree,
+        branch: job.branch,
+        base: baseRef(job.base),
+        message: `Merge branch '${job.base}' into ${job.branch}`,
+      });
+      if (!merged) conflict = head;
+    }
+  }
+
+  const ci = merged ? undefined : await readCi(github, watch.head);
+  const { items, ignored } = await readComments(context, watch);
+  watch.ignored = ignored;
+  const done = ci && !ci.pending;
+  // All green: what failed before is fixed.
+  if (done && ci.failed.length === 0) {
+    watch.tried = watch.tried.filter((key) => !key.startsWith("check:"));
+  }
+  // A failed check waits for the others, so that one fix Worker gets them all.
+  if (items.length > 0 || conflict !== undefined || (done && ci.failed.length > 0)) {
+    await closeNotice(context, job);
+    return startRound(context, job, watch, { items, checks: ci?.failed ?? [], conflict });
+  }
+  if (merged) return work("verify");
+  if (!ci || ci.pending || ci.failed.length > 0) {
+    delete watch.green;
+    if (ci?.failed.length) await closeNotice(context, job);
+    return;
+  }
+  if (ci.stuck.length > 0) {
+    const why =
+      `CI ended in a way that no Worker can fix: ${ci.stuck.join("; ")}. Run the check again or ` +
+      "approve it on GitHub, then answer `retry`.";
+    return stop(context, job, why, { noNote: true });
+  }
+  if (pull.mergeable !== true) return;
+  // Checks can appear some time after a push.
+  if (ci.none && context.now() - watch.since < policy.ciWaitMs) return;
+  // Some appear only when others have ended, so green counts when it is seen twice.
+  if (watch.green !== ci.seen) {
+    watch.green = ci.seen;
+    return;
+  }
+
+  delete watch.failures;
+  watch.tried = [];
+  job.verifyFailures = 0;
+  if (pull.draft) {
+    // Turned back into a draft by the owner: it is left so, and no notice says it is ready.
+    if (watch.marked) return closeNotice(context, job);
+    await context.outbox.markReady();
+    watch.marked = true;
+    return;
+  }
+  watch.marked = true;
+  if (await openNotice(context, job)) {
+    context.log(`#${job.issue}: the pull request is merge-ready`);
+  }
+}
+
+async function startRound(
+  context: WatchContext,
+  job: JobState,
+  watch: WatchState,
+  open: { items: Item[]; checks: FailedCheck[]; conflict: string | undefined },
+): Promise<void> {
+  const { configDir, policy, github } = context;
+  const { items, conflict } = open;
+  const checks = open.checks.slice(0, MAX_LOGS);
+  const named = (item: Item) => `${item.key}@${item.upTo}`;
+  const keys = [
+    ...checks.map(({ name }) => `check:${name}`),
+    ...(conflict === undefined ? [] : [`conflict:${conflict}`]),
+  ];
+  // What the owner says anew starts the count afresh.
+  const fresh = items.some(
+    (item) =>
+      !watch.tried.includes(named(item)) &&
+      item.messages.some((message) => message.role === "owner"),
+  );
+  if (fresh) {
+    delete watch.failures;
+    watch.tried = [];
+  }
+  // An answer that the owner sent back is no failure.
+  const answerable = items.filter((item) => !watch.redo?.[item.key]).map(named);
+  if ([...keys, ...answerable].some((key) => watch.tried.includes(key))) {
+    watch.failures = (watch.failures ?? 0) + 1;
+  }
+  watch.tried = [...new Set([...watch.tried, ...keys, ...answerable])];
+
+  const folder = join(jobDir(configDir, job.issue), "watch");
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const logs = [];
+  for (const [index, check] of checks.entries()) {
+    const log = join(folder, `ci-${index + 1}.log`);
+    writeFileSync(log, await checkLog(github, check), { mode: 0o600 });
+    logs.push({ name: check.name, log });
+  }
+  watch.round = { items, checks: logs, ...(conflict !== undefined && { conflict }) };
+  delete watch.answers;
+  delete watch.landing;
+  delete job.rejectedAt;
+  delete job.failed;
+  delete job.findings;
+  if (job.note?.had) delete job.note;
+
+  const failures = watch.failures ?? 0;
+  const limit = policy.escalation ? policy.escalation.after + 1 : policy.attempts;
+  if (failures >= limit) {
+    const left = [
+      ...checks.map(({ name }) => `the check ${plain(name, 100)} fails`),
+      ...(conflict === undefined ? [] : ["the base branch does not merge"]),
+      ...(items.length > 0 ? [`${items.length} comments are open`] : []),
+    ];
+    const why = `The Watch loop failed ${failures} times: ${left.join("; ")}.`;
+    return stop(context, job, why);
+  }
+  context.log(`#${job.issue}: Watch: a fix Worker is to deal with what is open`);
+  toStage(job, "fix");
+}

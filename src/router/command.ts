@@ -5,7 +5,7 @@ import { runRouter } from "./router.ts";
 
 const USAGE = `Usage: maromflow run [--config-dir <dir>]
 
-Watches the target repository and takes each labelled ticket to a draft pull request.
+Watches the target repository and takes each labelled ticket to a merge-ready pull request.
 Ctrl-C ends it, and the running Worker with it.
 
   --config-dir <dir>  Where ${POLICY_FILE} and the Job state are (default: ~/.config/maromflow)

@@ -2,8 +2,18 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 
 import { join } from "node:path";
 import type { SplitTicket } from "../worker/split.ts";
 import type { Finding, OutboundText, Question, StageResult } from "../worker/stage-result.ts";
+import type { Item, WatchState } from "./watch-state.ts";
 
-const STAGE_NAMES = ["prepare", "split", "build", "verify", "review", "fix", "publish"] as const;
+const STAGE_NAMES = [
+  "prepare",
+  "split",
+  "build",
+  "verify",
+  "review",
+  "fix",
+  "publish",
+  "watch",
+] as const;
 
 export type StageName = (typeof STAGE_NAMES)[number];
 
@@ -59,6 +69,8 @@ export interface GateText extends OutboundText {
   problem?: string;
   /** The draft file, which the owner may edit. */
   file: string;
+  /** The comment of the pull request that it answers, for which an approval sends it. */
+  item?: Item;
   /** Kept here while the Job is on Hold. */
   decision?: Decision;
 }
@@ -100,7 +112,7 @@ export interface Pending {
   stage: StageName;
   attempt: number;
   /** `refused`: why GitHub did not take a text that was to be sent. */
-  texts?: (OutboundText & { refused?: string })[];
+  texts?: (OutboundText & { refused?: string; item?: Item })[];
   question?: Question;
   split?: SplitTicket[];
   blocked?: string;
@@ -132,6 +144,9 @@ export interface Outgoing extends OutboundText {
   attempt: number;
   /** No Gate approved it: the Repo config allows it, and it is sent neutralised. */
   allowed?: true;
+  /** An answer on the Job's pull request. Without `approved` only the owner is answered. */
+  item?: Item;
+  approved?: true;
 }
 
 /** What a fresh Worker redrafts from. */
@@ -227,6 +242,8 @@ export interface JobState {
   note?: Note;
   tried?: string[];
   unsent?: Unsent[];
+  /** Set from Publish on: the Job stays with its pull request until it is merged or closed. */
+  watch?: WatchState;
   /**
    * The Stage report that is not yet on GitHub, and what follows once it is. Saved before it is
    * sent, so that a second send has the same text.
