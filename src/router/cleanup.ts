@@ -95,7 +95,9 @@ async function remove(cleaning: Cleaning, job: JobState, head: string): Promise<
     await check();
     const orca = orcaTerminals(orcaBin);
     const place = `path:${path}`;
-    const ours = new RegExp(`^maromflow (exit #${job.issue}$|gate #${job.issue} |${job.issue} \\d)`);
+    const ours = new RegExp(
+      `^maromflow (exit #${job.issue}$|gate #${job.issue} |${job.issue} \\d)`,
+    );
     for (const { handle, title } of await orca.live(place)) {
       if (ours.test(title)) await orca.close(handle);
     }

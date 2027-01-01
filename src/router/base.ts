@@ -72,9 +72,7 @@ export function baseBranches(github: GitHubClient, checkout: string, url: string
       access.env,
     );
     if (fetched.code !== 0) {
-      throw new Error(
-        `fetching ${what} failed: ${redact(fetched.stderr, access.secrets).trim()}`,
-      );
+      throw new Error(`fetching ${what} failed: ${redact(fetched.stderr, access.secrets).trim()}`);
     }
   }
 
