@@ -1,5 +1,5 @@
 // Watch and the Exit notice, through the main seam.
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import { matchesPath } from "../../src/router/risk.ts";
@@ -843,8 +843,12 @@ ${REPLY}`;
     w.github.addCheck(head(w), { name: "slow", status: "queued", conclusion: null });
     await router.tick();
     await router.tick();
+    const saved = join(w.configDir, "jobs", "1", "state.json");
+    const written = statSync(saved).mtimeMs;
     const before = w.github.requests.length;
     await router.tick();
+    // A look that changes nothing writes nothing.
+    expect(statSync(saved).mtimeMs).toBe(written);
     const asked = w.github.requests.slice(before);
     // What did not change costs no rate limit, and a pull request without threads no GraphQL.
     expect(asked.filter(({ status }) => status !== 304)).toEqual([]);

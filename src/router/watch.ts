@@ -96,6 +96,7 @@ export async function endJob(
   const watch = job.watch as WatchState;
   const gate = job.gate;
   const held = job.hold?.gate;
+  context.github.forget(watch.head);
   watch.ended = how;
   job.status = "done";
   delete job.gate;
@@ -138,6 +139,8 @@ export async function watchPull(context: StageContext, job: JobState) {
 export async function look(context: WatchContext, job: JobState, listed: boolean): Promise<void> {
   const watch = job.watch as WatchState;
   const { configDir, policy } = context;
+  // A look that changes nothing writes nothing: it is made every poll, for days.
+  const before = JSON.stringify(job);
   try {
     const pull = await readPull(context, watch.pull);
     if (pull.state === "closed") {
@@ -160,7 +163,7 @@ export async function look(context: WatchContext, job: JobState, listed: boolean
       });
     }
   }
-  saveJob(configDir, job);
+  if (JSON.stringify(job) !== before) saveJob(configDir, job);
 }
 
 async function act(
