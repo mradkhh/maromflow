@@ -4,6 +4,9 @@ import { OutboxRefusal } from "./errors.ts";
 
 const API_VERSION = "2026-03-10";
 
+/** No log is read past this. */
+const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+
 /** Never a Workflows permission, even if the App was given one by mistake. */
 const TOKEN_PERMISSIONS: Record<string, "read" | "write"> = {
   contents: "write",
@@ -176,10 +179,65 @@ export function createGitHubClient(
     return page;
   }
 
+  /**
+   * The end of a file that the API answers with a redirect to another host, such as a job's log.
+   * That one redirect is followed, without the token, and no further one.
+   */
+  async function download(path: string, tail: number): Promise<string> {
+    const used = await token();
+    const headers = {
+      authorization: `Bearer ${used}`,
+      "user-agent": "maromflow",
+      "x-github-api-version": API_VERSION,
+    };
+    const first = await fetch(`${apiUrl}${path}`, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(30_000),
+      headers,
+    });
+    await first.body?.cancel();
+    const location = first.headers.get("location");
+    if (first.status !== 302 || !location) {
+      throw new GitHubError(first.status, `GitHub GET ${path} answered ${first.status}`);
+    }
+    const url = new URL(location);
+    const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) {
+      throw new Error("the log is not offered over https");
+    }
+    const file = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(60_000) });
+    if (!file.ok || !file.body) {
+      await file.body?.cancel();
+      // Not a `GitHubError`, and without the address, which is a signed one.
+      throw new Error(`the download answered ${file.status}`);
+    }
+    let end = Buffer.alloc(0);
+    let read = 0;
+    for await (const chunk of file.body) {
+      read += chunk.length;
+      if (read > MAX_DOWNLOAD_BYTES) break;
+      end = Buffer.concat([end, chunk]).subarray(-tail);
+    }
+    return end.toString("utf8");
+  }
+
   return {
     token,
     request,
     repoPath,
+    download,
+
+    /** `pollList` for an answer that holds its list in the field `key`. */
+    async pollItems<T>(path: string, key: string): Promise<T[]> {
+      const items: T[] = [];
+      let url: string | undefined = `${apiUrl}${path}`;
+      while (url !== undefined) {
+        const page: Omit<Page, "etag"> = await conditional(inApi(url));
+        items.push(...((page.data as Record<string, T[]>)[key] ?? []));
+        url = page.next;
+      }
+      return items;
+    },
 
     /** `request` for a GET that is repeated: an unchanged answer costs no rate limit. */
     async poll<T>(path: string): Promise<T> {

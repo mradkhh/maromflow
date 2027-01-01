@@ -74,6 +74,8 @@ export interface StageOptions {
    * Stage whose Worker made one has failed. With "findings" or "split" the result must hold them.
    */
   review?: "findings" | "texts" | "split";
+  /** The ids of the comments in the brief that the Worker may answer. */
+  items?: string[];
   /**
    * Called just before the branch takes the commits of a Stage that is done: with the result, the
    * commit the Worker was given and the one the branch will be at. So that the caller can tell,
@@ -165,9 +167,15 @@ const FINDINGS_RULE = `
   At most 20, the worst first. "file" and "line" may be left out. An empty list says that the
   branch may be merged as it is. The findings are public.`;
 
-const resultKind = ({ review }: StageOptions) => (review === "texts" ? undefined : review);
+const resultKind = ({ review, items }: StageOptions) =>
+  items ? { items } : review === "texts" ? undefined : review;
 
-const CONTRACT = (result: string, review: StageOptions["review"]) => `# Stage contract
+const ANSWERS_RULE = `
+- items.md holds comments on the pull request. To answer one, add to the result, when you are "done":
+  "answers": [{"item": "<its id>", "reply": "<your answer>"}]
+  An item you do not answer stays open. You may answer without a commit.`;
+
+const CONTRACT = (result: string, { review, items }: StageOptions) => `# Stage contract
 
 - Read every file of the folder this one is in before you start.
 - Work only in your current folder, a clone of the repository, on the branch you were given.
@@ -177,7 +185,7 @@ ${review === "split" ? SPLIT_RULE : review ? REVIEW_RULE : COMMIT_RULE}
 - As your last step, write this JSON to ${result} and then stop:
   {"status": "done" or "blocked", "summary": "<what you did, or what blocks you>"}${
     review === "findings" ? FINDINGS_RULE : review === "split" ? SPLIT_FIELD : ""
-  }${review === "split" ? "" : TEXTS_RULE}
+  }${items?.length ? ANSWERS_RULE : ""}${review === "split" ? "" : TEXTS_RULE}
 - For a decision that only a human can make, end with "blocked" and add "question" to it:
   "question": {"question": "<text>", "options": ["<2 to 6 options>"], "recommended": <number of the
   option you would take, from 1>, "why": "<why that one>"}
@@ -290,7 +298,7 @@ async function runInClone(stage: Stage): Promise<StageOutcome> {
   const resultFile = join(out, "result.json");
   const eventsFile = join(out, "events");
   writeFileSync(eventsFile, "");
-  writeFileSync(join(brief, "contract.md"), CONTRACT(resultFile, options.review));
+  writeFileSync(join(brief, "contract.md"), CONTRACT(resultFile, options));
   for (const file of options.brief) {
     writeFileSync(join(brief, file.name), file.content, { flag: "wx" });
   }

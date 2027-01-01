@@ -9,6 +9,7 @@ import { createGitHubClient, GitHubError, readPrivateKey } from "./github.ts";
 import { formatMarker, isMarkerWord, type Marker, readMarker } from "./marker.ts";
 import { neutralise } from "./neutralise.ts";
 import { type Pushed, pushBranch } from "./push.ts";
+import { isOwner, mayWrite, readThreads } from "./threads.ts";
 
 export { OutboxRefusal, type RefusalReason, UnseenTicket } from "./errors.ts";
 export { GitHubError } from "./github.ts";
@@ -49,7 +50,18 @@ export type Attempt = { stage: string; attempt: number };
 export type GateAnswer =
   | { send: "comment"; issue: number; text: string }
   | { send: "resolve-thread"; thread: string }
+  | { send: "answer"; key: string; text: string }
   | { send: "tickets"; tickets: SplitTicket[] };
+
+/** What an answer on the Job's pull request is to. */
+export type AnsweredItem = {
+  key: string;
+  kind: "thread" | "comment" | "review";
+  /** The id of the newest comment it answers. */
+  upTo: number;
+  thread?: string;
+  url?: string;
+};
 
 /** How far the creation of a split's tickets is, for the caller to keep. */
 export type Creation = { made: { id: number; number: number }[]; trying: boolean };
@@ -99,38 +111,12 @@ function description(head: string, body: string): string {
   return `${head}\n\n${fits}`;
 }
 
-const THREADS = `query Threads($owner: String!, $name: String!, $number: Int!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100, after: $after) {
-        pageInfo { hasNextPage endCursor }
-        nodes { id isResolved path comments(first: 1) { nodes { author { __typename login } } } }
-      }
-    }
-  }
-}`;
 const MARK_READY = `mutation MarkReady($id: ID!) {
   markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } }
 }`;
 const RESOLVE = `mutation Resolve($id: ID!) {
   resolveReviewThread(input: { threadId: $id }) { thread { isResolved } }
 }`;
-
-type ThreadPage = {
-  repository: {
-    pullRequest: {
-      reviewThreads: {
-        pageInfo: { hasNextPage: boolean; endCursor: string | null };
-        nodes: {
-          id: string;
-          isResolved: boolean;
-          path: string;
-          comments: { nodes: { author: { __typename: string; login: string } | null }[] };
-        }[];
-      };
-    };
-  };
-};
 
 /** The token travels to these hosts, so plain HTTP is for this machine only (tests). */
 function checkedUrl(url: string): string {
@@ -275,30 +261,71 @@ export function createOutbox(settings: OutboxSettings) {
       return pull;
     }
 
+    const threads = (pull: ApiPull) =>
+      readThreads(github, repoOwner as string, name as string, pull.number);
+
     async function threadsOf(pull: ApiPull): Promise<ReviewThread[]> {
-      const threads: ReviewThread[] = [];
-      let after: string | null = null;
-      do {
-        const page: ThreadPage = await github.graphql<ThreadPage>(THREADS, {
-          owner: repoOwner,
-          name,
-          number: pull.number,
-          after,
+      return (await threads(pull)).map((thread) => ({
+        id: thread.id,
+        path: thread.path,
+        resolved: thread.resolved,
+        author: thread.root.author?.login,
+        owners: isOwner(thread.root.author, owner),
+      }));
+    }
+
+    const needsGate = (what: string) =>
+      new OutboxRefusal("needs-gate", `${what} needs a Gate that approved this answer for it`);
+
+    /** Whether the comment or review that is answered is the owner's, on this pull request. */
+    async function ownersComment(pull: ApiPull, item: AnsweredItem): Promise<boolean> {
+      const path =
+        item.kind === "review"
+          ? `${repoPath}/pulls/${pull.number}/reviews/${item.upTo}`
+          : `${repoPath}/issues/comments/${item.upTo}`;
+      const found = await github.request<{
+        user: { login: string; type: string } | null;
+        issue_url?: string;
+      }>("GET", path);
+      const here = item.kind === "review" || found.issue_url?.endsWith(`/issues/${pull.number}`);
+      return here === true && isOwner(found.user ?? undefined, owner);
+    }
+
+    /** Replies in the thread once, and resolves it unless someone has added to it meanwhile. */
+    async function answerThread(
+      pull: ApiPull,
+      item: AnsweredItem,
+      marker: Marker,
+      body: string,
+      approved: boolean,
+    ): Promise<Sent> {
+      const thread = (await threads(pull)).find((candidate) => candidate.id === item.thread);
+      if (!thread) {
+        throw new OutboxRefusal("unknown-thread", `${pull.html_url} has no thread ${item.thread}`);
+      }
+      if (!approved && !isOwner(thread.root.author, owner)) {
+        throw needsGate(`a reply in thread ${thread.id}`);
+      }
+      const mark = formatMarker(marker);
+      const bot = await github.botLogin();
+      const path = `${repoPath}/pulls/${pull.number}/comments`;
+      const comments = await github.list<ApiComment>(`${path}?per_page=100`);
+      const sent = comments.find((comment) => {
+        const found = comment.user?.login === bot ? readMarker(comment.body) : undefined;
+        return found !== undefined && formatMarker(found) === mark;
+      });
+      if (!sent) {
+        await github.request("POST", `${path}/${thread.root.id}/replies`, {
+          body: `${mark}\n\n${body}`,
         });
-        const { nodes, pageInfo } = page.repository.pullRequest.reviewThreads;
-        for (const node of nodes) {
-          const author = node.comments.nodes[0]?.author;
-          threads.push({
-            id: node.id,
-            path: node.path,
-            resolved: node.isResolved,
-            author: author?.login,
-            owners: author?.__typename === "User" && author.login.toLowerCase() === owner,
-          });
-        }
-        after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-      } while (after !== null);
-      return threads;
+      }
+      const newer = thread.comments.some(
+        (comment) =>
+          comment.id > item.upTo &&
+          (isOwner(comment.author, owner) || mayWrite(comment.author, comment.association)),
+      );
+      if (!thread.resolved && !newer) await github.graphql(RESOLVE, { id: thread.id });
+      return { sent: !sent, url: pull.html_url };
     }
 
     return {
@@ -482,6 +509,63 @@ export function createOutbox(settings: OutboxSettings) {
         }
         const marker = { kind: "comment", job: id, stage, attempt } as const;
         return inTurn(() => postOnce(request.issue, marker, text));
+      },
+
+      /**
+       * Answers an item of the Job's pull request: a reply in its review thread, which is then
+       * resolved, or a comment on the pull request. Without a Gate only the owner is answered, and
+       * the text is neutralised; with one it is sent as approved.
+       */
+      answer(
+        request: Attempt & { item: AnsweredItem; text: string },
+        approval?: GateAnswer,
+      ): Promise<Sent> {
+        return inTurn(async () => {
+          const { stage, attempt, item, text } = request;
+          const approved =
+            approval?.send === "answer" && approval.key === item.key && approval.text === text;
+          if (approval && !approved) throw needsGate(`an answer to ${item.key}`);
+          const pull = await openPull();
+          const marker = { kind: "comment", job: id, stage, attempt } as const;
+          const unread = neutralise(
+            `*A Worker of maromflow wrote this.*\n\n${text}`,
+            settings.repository,
+          );
+          if (item.kind === "thread") {
+            return answerThread(pull, item, marker, approved ? text : unread, approved);
+          }
+          if (approved) return postOnce(pull.number, marker, text);
+          if (!(await ownersComment(pull, item))) throw needsGate(`an answer to ${item.key}`);
+          const to = item.url
+            ? `In answer to ${neutralise(item.url, settings.repository)}\n\n`
+            : "";
+          return postOnce(pull.number, marker, `${to}${unread}`);
+        });
+      },
+
+      /**
+       * Puts a label on the Job's pull request. One that the repository does not have is not
+       * made: GitHub would create it in passing.
+       */
+      labelPullRequest(label: string): Promise<{ sent: boolean; missing?: true }> {
+        return inTurn(async () => {
+          const pull = await openPull();
+          try {
+            await github.request("GET", `${repoPath}/labels/${encodeURIComponent(label)}`);
+          } catch (error) {
+            if (error instanceof GitHubError && error.status === 404) {
+              return { sent: false, missing: true as const };
+            }
+            throw error;
+          }
+          const path = `${repoPath}/issues/${pull.number}/labels`;
+          const have = await github.list<{ name: string }>(`${path}?per_page=100`);
+          if (have.some((one) => one.name.toLowerCase() === label.toLowerCase())) {
+            return { sent: false };
+          }
+          await github.request("POST", path, { labels: [label] });
+          return { sent: true };
+        });
       },
 
       markReady(): Promise<Sent> {

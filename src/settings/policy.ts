@@ -41,6 +41,8 @@ export interface Policy {
   attempts: number;
   /** How many limit hits a Stage may wait out before its Job stops. */
   limitRetries: number;
+  /** How long after a push a commit without any check may still get one. */
+  ciWaitMs: number;
   limitWaitMs: number;
 }
 
@@ -100,6 +102,7 @@ export function readPolicy(configDir: string): Policy {
     "attempts",
     "limitRetries",
     "limitWaitMinutes",
+    "ciWaitMinutes",
   ]);
 
   const file = (value: unknown, field: string) => {
@@ -154,6 +157,7 @@ export function readPolicy(configDir: string): Policy {
     pollMs: pollSeconds * 1000,
     attempts: f.count(limits.attempts, "limits.attempts", 3),
     limitRetries: f.count(limits.limitRetries, "limits.limitRetries", 5, 0),
+    ciWaitMs: f.count(limits.ciWaitMinutes, "limits.ciWaitMinutes", 10, 0) * 60_000,
     limitWaitMs: f.count(limits.limitWaitMinutes, "limits.limitWaitMinutes", 30) * 60_000,
   };
 }

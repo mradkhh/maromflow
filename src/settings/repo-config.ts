@@ -18,6 +18,8 @@ export interface RepoConfig {
   localPorts: number[];
   /** Outbound texts that need no Gate. */
   textsWithoutGate: TextKind[];
+  /** A change to a file that matches one of `paths` gets `label` on its pull request. */
+  risk?: { label: string; paths: string[] };
   /** The repo's own skill of a Stage, in place of the shipped instructions. */
   skills: Partial<Record<WorkerStage, string>>;
 }
@@ -65,6 +67,7 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
     "localPorts",
     "textsWithoutGate",
     "skills",
+    "risk",
   ]);
   const named = f.object(root.skills ?? {}, "skills", [...WORKER_STAGES]);
   const skills: RepoConfig["skills"] = {};
@@ -106,12 +109,28 @@ export function parseRepoConfig(text: string, branch: string): RepoConfig {
     if ((kinds as unknown[]).indexOf(kind) !== index) f.fail(field, "is there twice");
     return kind as TextKind;
   });
+  let risk: RepoConfig["risk"];
+  if (root.risk !== undefined) {
+    const given = f.object(root.risk, "risk", ["label", "paths"]);
+    if (!Array.isArray(given.paths) || given.paths.length === 0 || given.paths.length > 100) {
+      f.fail("risk.paths", "must be a list of 1 to 100 patterns");
+    }
+    const paths = (given.paths as unknown[]).map((one, index) => {
+      const field = `risk.paths[${index}]`;
+      const pattern = f.text(one, field);
+      // More stars than any pattern needs, which would take long to match.
+      if (pattern.length > 200 || pattern.split("*").length > 9) f.fail(field, "is too long");
+      return pattern;
+    });
+    risk = { label: f.text(given.label, "risk.label"), paths };
+  }
   const specLabel = root.specLabel === undefined ? undefined : f.text(root.specLabel, "specLabel");
   // Every ticket would be split.
   if (specLabel?.toLowerCase() === String(root.entryLabel).toLowerCase()) {
     f.fail("specLabel", "cannot be the entry label");
   }
   return {
+    ...(risk && { risk }),
     ...(specLabel !== undefined && { specLabel }),
     skills,
     textsWithoutGate,

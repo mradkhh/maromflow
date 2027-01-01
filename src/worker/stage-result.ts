@@ -27,6 +27,12 @@ export interface Finding {
   line?: number;
 }
 
+/** What a fix Worker in Watch says to one item of its brief. */
+export interface ItemAnswer {
+  item: string;
+  reply: string;
+}
+
 export interface StageResult {
   status: "done" | "blocked";
   summary: string;
@@ -37,10 +43,15 @@ export interface StageResult {
   findings?: Finding[];
   /** Only of a split Worker that is "done". */
   split?: SplitTicket[];
+  /** Only of a fix Worker in Watch that is "done". */
+  answers?: ItemAnswer[];
 }
 
-/** What a result must hold beside the usual: a Review its findings, a split Worker its split. */
-export type ResultKind = "findings" | "split";
+/**
+ * What a result must hold beside the usual: a Review its findings, a split Worker its split. A fix
+ * Worker in Watch may answer the items it was given, by their ids.
+ */
+export type ResultKind = "findings" | "split" | { items: string[] };
 
 const MAX_SUMMARY_CHARS = 8000;
 const MAX_TEXTS = 10;
@@ -49,6 +60,7 @@ const MAX_LINE_CHARS = 2000;
 const MAX_QUESTION_CHARS = 4000;
 const OPTIONS = { min: 2, max: 6 };
 const MAX_FINDINGS = 20;
+const MAX_REPLY_CHARS = 8000;
 const MAX_PATH_CHARS = 500;
 
 class Problem extends Error {}
@@ -120,8 +132,22 @@ function finding(value: unknown, path: string): Finding {
   };
 }
 
+function answers(value: unknown, items: string[]): ItemAnswer[] {
+  const taken = list(value, "answers", 0, items.length).map((one, index) => {
+    const path = `answers[${index}]`;
+    const found = object(one, path, ["item", "reply"]);
+    const item = words(found.item, `${path}.item`, 10);
+    if (!items.includes(item)) throw new Problem(`${path}.item is no item of the brief`);
+    return { item, reply: words(found.reply, `${path}.reply`, MAX_REPLY_CHARS) };
+  });
+  if (new Set(taken.map(({ item }) => item)).size !== taken.length) {
+    throw new Problem("answers holds an item twice");
+  }
+  return taken;
+}
+
 function parse(value: unknown, kind: ResultKind | undefined): StageResult {
-  const names = ["status", "summary", "texts", "question", "findings", "split"];
+  const names = ["status", "summary", "texts", "question", "findings", "split", "answers"];
   const found = object(value, "it", names);
   const { status, summary } = found;
   if (status !== "done" && status !== "blocked") {
@@ -144,6 +170,10 @@ function parse(value: unknown, kind: ResultKind | undefined): StageResult {
   if (!split && found.split !== undefined) {
     throw new Problem('a split goes only with a split Worker that is "done"');
   }
+  const answered = typeof kind === "object" && status === "done";
+  if (!answered && found.answers !== undefined) {
+    throw new Problem('answers go only with a Worker that was given items and is "done"');
+  }
   // One Gate asks about the split; a second one for texts of the same Worker is not built.
   if (kind === "split" && found.texts !== undefined) {
     throw new Problem('a split Worker cannot hold "texts"');
@@ -164,6 +194,7 @@ function parse(value: unknown, kind: ResultKind | undefined): StageResult {
     }),
     ...(found.question !== undefined && { question: question(found.question) }),
     ...(split && { split: checkSplit(found.split) }),
+    ...(answered && found.answers !== undefined && { answers: answers(found.answers, kind.items) }),
   };
 }
 
