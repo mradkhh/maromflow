@@ -1,6 +1,7 @@
 // One full chain that a test stops a Router in, and what is to be the same of every run of it: a
-// spec that is split into two tickets, built, verified, reviewed (a first Review fails, the next
-// has one finding), fixed, published, watched over one comment of the owner, and merged.
+// spec that is split into two tickets, built, verified, reviewed, fixed, published, watched over
+// one comment of the owner, and merged. The first two Reviews fail, which ends at a Gate, so that a
+// failure that a stop lost would show; the third has one finding.
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,11 +34,12 @@ const WORKER = `
 ${held("worker", '"$FAKE_SCRIPTS"')}
 if [ -f "$BRIEF/diff.md" ]; then
   kind=review
-  if [ ! -f "$FAKE_SCRIPTS/failed" ]; then
+  if [ ! -f "$FAKE_SCRIPTS/failed-2" ]; then
     # A Review that commits has failed, whether or not anyone watched it end.
     ${commit}
     ${result({ status: "done", summary: "Changed it.", findings: [] })}
-    touch "$FAKE_SCRIPTS/failed"
+    if [ -f "$FAKE_SCRIPTS/failed-1" ]; then n=2; else n=1; fi
+    touch "$FAKE_SCRIPTS/failed-$n"
   elif [ ! -f "$FAKE_SCRIPTS/found" ]; then
     ${result({ status: "done", summary: "One.", findings: [FINDING] })}
     touch "$FAKE_SCRIPTS/found"
@@ -62,7 +64,7 @@ echo $kind >> "$FAKE_SCRIPTS/ran"`;
 export async function chain({ commands = false } = {}) {
   const w = await world({
     repoConfig: { ...CONFIG, specLabel: "spec" },
-    policy: { limits: LIMITS },
+    policy: { limits: { ...LIMITS, attempts: 2 } },
   });
   if (commands) {
     const command = held("command", `'${w.scripts}'`);
@@ -279,7 +281,7 @@ export async function uninterrupted({ commands = false } = {}) {
 }
 
 /** What a stop before GitHub makes a ticket adds: maromflow cannot know, and asks. */
-const ASKED = /Split: waiting for you at a Gate\n\nmaromflow sent ticket|owner answered retry/;
+const ASKED = /stage=split\.(gate|answer)X [\s\S]*(maromflow sent ticket|owner answered retry)/;
 
 /**
  * Runs the chain with its Router stopped at `point`, and compares it with an uninterrupted run. A
