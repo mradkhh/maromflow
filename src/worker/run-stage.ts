@@ -36,7 +36,6 @@ import { hostMatches, sandboxSettings } from "./sandbox.ts";
 import { runScript } from "./script.ts";
 import { readSession, type Session, saveSession } from "./session.ts";
 import { MAX_TICKETS } from "./split.ts";
-import { STATUS_FILE } from "./usage.ts";
 import {
   type End,
   endOfGone,

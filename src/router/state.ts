@@ -186,6 +186,8 @@ export interface RunningAttempt {
 /** What the Router keeps of one Job, in the Job's folder under the config folder. */
 export interface JobState {
   issue: number;
+  /** What was rebuilt from GitHub and what was lost, of a Job whose state was: for `status`. */
+  rebuilt?: string;
   /** The issue's title, as last seen: for `maromflow status`. */
   title?: string;
   /** The entry label that the open issue was last seen to lack: for `status`. */

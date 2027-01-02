@@ -116,6 +116,7 @@ function jobText(job: JobState, seen: Seen): string | undefined {
     ...(since === undefined ? [] : [`since ${when(since)}`]),
     ...(seen.stopping ? [wrap("Stop requested.")] : []),
     wrap(waiting(job, seen)),
+    ...(job.rebuilt ? [quoted(job.rebuilt, 600)] : []),
     // Whole on one line, so that it can be tapped.
     ...(job.watch ? [plain(job.watch.url, 2000).replaceAll("\n", "")] : []),
   ].join("\n");

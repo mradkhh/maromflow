@@ -551,6 +551,16 @@ export async function startFakeGitHub(
       return sha ? { status: 200, body: { object: { sha } } } : missing;
     }
 
+    const matching = rest.match(/^\/git\/matching-refs\/heads\/(.+)$/);
+    if (matching) {
+      const prefix = `refs/heads/${decodeURIComponent(matching[1] as string)}`;
+      const found = hostGit(bare, "for-each-ref", "--format=%(refname)").split("\n");
+      return page(
+        found.filter((name) => name.startsWith(prefix)).map((name) => ({ ref: name })),
+        at,
+      );
+    }
+
     if (rest === "/issues" && method === "GET") {
       const wanted = at.searchParams.get("labels")?.toLowerCase();
       const state = at.searchParams.get("state") ?? "open";
@@ -663,7 +673,7 @@ export async function startFakeGitHub(
       const shape = (pull: FakePull) => ({
         ...pull,
         labels: (pull.labels ?? []).map((name) => ({ name })),
-        head: { ref: pull.head },
+        head: { ref: pull.head, sha: pull.mergedHead ?? branchHead(pull.head) },
         base: { ref: pull.base },
       });
       if (method === "GET") {

@@ -14,6 +14,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
   writeSync,
@@ -165,10 +166,10 @@ export async function world(options: WorldOptions = {}) {
    * Starts a Router. `idle` resolves each time it has done all it can and sleeps, with no Stage
    * running.
    */
-  function start(env: Record<string, string> = {}) {
+  function start(env: Record<string, string> = {}, config = configDir) {
     const scriptLauncher = options.sandbox ? undefined : here("fake-launch.ts");
     const urls = { apiUrl: github.apiUrl, gitUrl: github.url };
-    const args = { configDir, ...urls, orcaBin, agent, scriptLauncher, ahead };
+    const args = { configDir: config, ...urls, orcaBin, agent, scriptLauncher, ahead };
     const child = spawn(process.execPath, [here("drive.ts"), JSON.stringify(args)], {
       stdio: ["ignore", "ignore", "pipe", "ipc"],
       env: {
@@ -432,6 +433,29 @@ export async function world(options: WorldOptions = {}) {
       }
       await until(() => processesWith(...stages).length === 0);
     },
+    /** Gives every terminal another handle, as a restart of Orca does. */
+    renameTerminals(): void {
+      const created = join(orcaDir, "created");
+      const renamed = opened().map(({ handle, file }) => {
+        renameSync(file, join(orcaDir, `${handle}_again.json`));
+        return `${handle}_again`;
+      });
+      writeFileSync(created, `${renamed.join("\n")}\n`);
+    },
+    /** A second config folder of the same Policy, and so of the same checkout. */
+    async otherConfig(): Promise<string> {
+      const other = dir("config-2");
+      for (const name of readdirSync(configDir)) {
+        if (name === "jobs" || name.startsWith("pace") || name.startsWith("ledger")) continue;
+        copyFileSync(join(configDir, name), join(other, name));
+        chmodSync(join(other, name), 0o600);
+      }
+      return other;
+    },
+    /** How many Workers were started, also of Stages whose folders are gone. */
+    started: () => opened().filter((terminal) => terminal.input === undefined).length,
+    filesOf: (folder: string) => readdirSync(folder).sort(),
+    mkdir: (path: string) => mkdirSync(join(configDir, path), { recursive: true }),
     /** The Routers, before what they started: they would start more. */
     kill(): void {
       for (const router of routers) router.kill("SIGKILL");

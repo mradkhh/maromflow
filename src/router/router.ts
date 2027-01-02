@@ -35,6 +35,7 @@ import { record } from "./ledger.ts";
 import { lockRouter } from "./lock.ts";
 import { closeNotice } from "./notice.ts";
 import { createPace } from "./pace.ts";
+import { rebuild } from "./rebuild.ts";
 import { serial } from "./serial.ts";
 import { branchName, choose, isWorkerStage, publicText, type StageContext } from "./stages.ts";
 import {
@@ -346,7 +347,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         const job = readJob(configDir, number);
         if (job) jobs.set(number, job);
       } catch (error) {
-        note(`#${number}`, `${(error as Error).message}; #${number} is skipped`);
+        const how = "Repair the file, or delete it: the Job is then rebuilt from what is on GitHub";
+        note(`#${number}`, `${(error as Error).message}; #${number} is skipped. ${how}`);
         jobs.set(number, "unreadable");
       }
     }
@@ -427,6 +429,50 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     });
   }
 
+  /** Issues that GitHub has no trace of a Job of: asked once, until the Job is here. */
+  const untraced = new Set<number>();
+
+  /** Rebuilds the Jobs of labelled issues whose local state is gone, into `jobs`. */
+  async function rebuildLost(config: RepoConfig, issues: ListedIssue[], jobs: Map<number, Found>) {
+    const context = {
+      configDir,
+      policy,
+      config,
+      github,
+      base,
+      worktrees,
+      orcaBin,
+      log,
+      now: () => clock.now(),
+    };
+    for (const number of jobs.keys()) untraced.delete(number);
+    const unknown = issues.filter(
+      (issue) =>
+        !issue.pull_request &&
+        !issue.parent_issue_url &&
+        !jobs.has(issue.number) &&
+        !untraced.has(issue.number),
+    );
+    await forEach(
+      unknown.map((found) => ({ issue: found.number, found })),
+      async ({ issue: number, found }) => {
+        try {
+          const job = await rebuild(context, found);
+          if (!job) {
+            untraced.add(number);
+            return;
+          }
+          saveJob(configDir, job);
+          jobs.set(number, job);
+        } catch (error) {
+          // Without GitHub's word the issue is not new: it waits, and is asked about again.
+          jobs.set(number, "unreadable");
+          throw error;
+        }
+      },
+    );
+  }
+
   /** The labelled issues, once the answers, Holds, looks and writes of their Jobs are dealt with. */
   async function survey(config: RepoConfig, watch: boolean) {
     const query = new URLSearchParams({
@@ -467,6 +513,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       const cleaning = { configDir, checkout: policy.checkout, orcaBin, base, worktrees, log };
       await forEach(local, (job) => cleanUp(cleaning, job));
     }
+    await rebuildLost(config, issues, jobs);
     const open: [JobState, ListedIssue][] = [];
     const ready: ListedIssue[] = [];
     for (const issue of issues) {

@@ -34,7 +34,9 @@ if (existsSync(join(dir, `hang-${sub}`))) {
 
 const closed = existsSync(join(dir, "closed"));
 if (group === "status") {
-  const result = { app: { running: !closed }, runtime: { reachable: !closed } };
+  const runtime = join(dir, "runtime");
+  const runtimeId = existsSync(runtime) ? readFileSync(runtime, "utf8") : "first";
+  const result = { app: { running: !closed }, runtime: { reachable: !closed, runtimeId } };
   reply({ ok: true, result });
   process.exit(0);
 }
