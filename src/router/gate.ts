@@ -117,6 +117,8 @@ export async function keepTerminal(
   if (!gate || readAnswer(configDir, job.issue, gate)) return false;
   const orca = orcaTerminals(orcaBin);
   if (gate.terminal !== undefined && !(await orca.isClosed(gate.terminal))) return false;
+  // The program ends once it has the answer, which can be since the look above.
+  if (readAnswer(configDir, job.issue, gate)) return false;
   const worktree = placeOf(gate, checkout);
   const title = terminalTitle(job.issue, gate.stage);
   await orca.closeTitled(worktree, title);

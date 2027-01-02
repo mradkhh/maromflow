@@ -783,7 +783,7 @@ ${REPLY}`;
   });
 
   test("goes on after a restart in the middle of a round, and answers once", async () => {
-    const slow = `touch "$FAKE_SCRIPTS/running"; [ -f "$FAKE_SCRIPTS/go" ] || sleep 100\n${FIX}`;
+    const slow = `touch "$FAKE_SCRIPTS/running"; while [ ! -f "$FAKE_SCRIPTS/go" ]; do sleep 0.05; done\n${FIX}`;
     const { w, router, pull } = await started({ fix: slow });
     const thread = w.github.addThread(pull.number, OWNER);
     void router.tick().catch(() => {});
