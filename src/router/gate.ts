@@ -99,7 +99,7 @@ export function openGate(configDir: string, job: JobState, stopped: Stopped): Fa
 }
 
 /** The Orca worktree of the Gate's terminal: the Job's, or while it has none, the checkout's. */
-const placeOf = ({ worktree }: Gate, checkout: string) =>
+const placeOf = ({ worktree }: Pick<Gate, "worktree">, checkout: string) =>
   `path:${worktree !== undefined && existsSync(worktree) ? worktree : checkout}`;
 
 /**
@@ -140,7 +140,7 @@ export async function closeGate(
   configDir: string,
   checkout: string,
   issue: number,
-  gate: Gate,
+  gate: Pick<Gate, "stage" | "worktree">,
 ): Promise<void> {
   removeAnswer(configDir, issue);
   const worktree = placeOf(gate, checkout);

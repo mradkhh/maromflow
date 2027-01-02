@@ -70,6 +70,7 @@ export type FakePull = {
   base: string;
   user: User;
   merged?: boolean;
+  mergedHead?: string;
   labels?: string[];
 };
 export type FakeThread = {
@@ -98,6 +99,8 @@ export type FakeIssue = {
   parent: number | undefined;
   blockedBy: number[];
   locked?: boolean;
+  /** Deleted (410) or transferred (301): what a request for the issue alone is answered with. */
+  gone?: 301 | 404 | 410;
   /** Set for an issue of another repository, which this fake only knows as a link's other end. */
   repository?: string;
   /** Who made it; the owner of the tests when none is given. */
@@ -627,6 +630,7 @@ export async function startFakeGitHub(
     if (one && method === "GET") {
       const number = Number(one[1]);
       const found = issues.get(number);
+      if (found?.gone) return { status: found.gone, body: { message: "it is gone" } };
       if (found) return { status: 200, body: shapeIssue(found) };
       const pull = pulls.find((candidate) => candidate.number === number);
       if (!pull) return missing;
@@ -729,6 +733,7 @@ export async function startFakeGitHub(
       repository: other,
       position,
       unlisted,
+      gone,
       ...rest
     } = issue;
     const children = childrenOf(issue.number);
@@ -779,7 +784,8 @@ export async function startFakeGitHub(
   }
 
   function shapeFullPull(pull: FakePull) {
-    const headSha = branchHead(pull.head) as string;
+    // Of a merged one GitHub keeps the head it merged, whatever becomes of the branch.
+    const headSha = pull.mergedHead ?? (branchHead(pull.head) as string);
     const baseSha = branchHead(pull.base) as string;
     let conflicts = false;
     let behind = false;
@@ -1109,11 +1115,14 @@ export async function startFakeGitHub(
       return made;
     },
     /** Merges the pull request, as the button on GitHub does. */
-    merge(number: number): void {
+    merge(number: number, { squash = false } = {}): void {
       const pull = pulls.find((candidate) => candidate.number === number) as FakePull;
       const head = branchHead(pull.head) as string;
       const tree = hostGit(bare, "merge-tree", "--write-tree", pull.base, head);
-      const commit = hostGit(bare, "commit-tree", tree, "-p", pull.base, "-p", head, "-m", "merge");
+      const parents = ["-p", pull.base, ...(squash ? [] : ["-p", head])];
+      const commit = hostGit(bare, "commit-tree", tree, ...parents, "-m", "merge");
+      pull.mergedHead = head;
+      hostGit(bare, "update-ref", `refs/pull/${pull.number}/head`, head);
       hostGit(bare, "update-ref", `refs/heads/${pull.base}`, commit);
       pull.state = "closed";
       pull.merged = true;
@@ -1121,6 +1130,17 @@ export async function startFakeGitHub(
         const issue = issues.get(Number(closes));
         if (issue) issue.state = "closed";
       }
+    },
+    /** As "delete head branches" of a repository does after a merge. */
+    deleteBranch(name: string): void {
+      hostGit(bare, "update-ref", "-d", `refs/heads/${name}`);
+    },
+    /** Takes the label off the issue by hand, as someone on GitHub does. */
+    unlabel(number: number, name: string): void {
+      const issue = issues.get(number) as FakeIssue;
+      issue.labels = issue.labels.filter((label) => label !== name);
+      const created_at = new Date(Date.UTC(2026, 0, 1, 0, 0, ++labelled)).toISOString();
+      issue.events.push({ event: "unlabeled", created_at, label: { name } });
     },
     /** The next request that matches is carried out, and its answer never arrives. */
     loseAnswer(matches: (request: FakeRequest) => boolean): void {

@@ -211,6 +211,8 @@ export async function advanceJob(
 
     // As the base branch has it now. A wrong one is the Router's to report, not the Stage's.
     context.config = await context.readConfig();
+    // No Stage starts once it is to stop: looked at again right before its work, below.
+    if (signal.aborted) return "wait";
     const stage = STAGES[job.stage];
     job.attempt += 1;
     job.runs = { ...job.runs, [job.stage]: job.attempt };
@@ -221,14 +223,20 @@ export async function advanceJob(
     let ended: Ended;
     // A pull request that is merged or closed ends the Job, and its Worker with it.
     const closed = job.watch && (await watchPull(context, job));
-    if (closed?.ended()) {
-      await endJob(context, job, closed.ended() as "merged" | "closed");
+    const early = closed?.ended();
+    if (early) {
+      await endJob(context, job, early.how, early.head);
       return "finished";
     }
     // Saved before the Stage starts, so that no stop of the Router loses the attempt.
     const { attempt } = job;
     job.running = { id: randomUUID(), stage: job.stage, attempt, startedAt: clock.now() };
     save();
+    if (signal.aborted) {
+      closed?.stop();
+      finish("killed");
+      return "wait";
+    }
     try {
       ended = await stage.run(
         closed ? { ...context, signal: AbortSignal.any([signal, closed.signal]) } : context,
@@ -264,7 +272,7 @@ export async function advanceJob(
     const how = closed?.ended();
     if (how) {
       finish("killed");
-      await endJob(context, job, how);
+      await endJob(context, job, how.how, how.head);
       return "finished";
     }
     const verdict = ended.kind === "rejected" && ended.verdict;

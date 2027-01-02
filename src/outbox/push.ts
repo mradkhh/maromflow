@@ -16,6 +16,8 @@ export type PushPlan = {
   timeoutMs: number | undefined;
   /** The commit a branch points to on GitHub, or undefined if there is no such branch. */
   remoteHead: (branch: string) => Promise<string | undefined>;
+  /** Aborted: nothing is sent that has not been started. */
+  signal?: AbortSignal | undefined;
 };
 
 export type Pushed = { sent: boolean; head: string };
@@ -108,6 +110,7 @@ export async function pushBranch(plan: PushPlan): Promise<Pushed> {
     const workflows = await changedWorkflows(read, head, baseHead, remote);
     if (workflows.length > 0) throw workflowRefusal(branch, workflows);
 
+    plan.signal?.throwIfAborted();
     const pushed = await talk(
       "push",
       "--porcelain",

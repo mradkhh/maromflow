@@ -44,10 +44,11 @@ export async function openNotice(context: Place, job: JobState): Promise<boolean
 export async function closeNotice(context: Place, job: JobState): Promise<void> {
   const { watch } = job;
   if (!watch?.notice) return;
-  delete watch.notice;
-  saveJob(context.configDir, job);
   // A terminal that cannot be closed holds a notice that says it is out of date.
   await orcaTerminals(context.orcaBin)
     .closeTitled(await placeOf(context, job), noticeTitle(job.issue))
     .catch(() => {});
+  // After the terminal, so that a Router that is killed in between closes it at its next start.
+  delete watch.notice;
+  saveJob(context.configDir, job);
 }

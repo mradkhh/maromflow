@@ -5,6 +5,7 @@ import { decisionText } from "./decision.ts";
 import { noteOf, resume } from "./gate.ts";
 import {
   type Gate,
+  type Hold,
   type JobState,
   type QuestionGate,
   type StageName,
@@ -115,6 +116,31 @@ function takeDecision(
   again(job, gate.stage);
 }
 
+/** Puts the Job of a Gate on Hold. The Gate is put away, and comes back when the Hold ends. */
+export function holdAtGate(
+  configDir: string,
+  job: JobState,
+  gate: Gate,
+  asked: Pick<Hold, "by" | "labelledAt" | "label">,
+): void {
+  job.hold = { stage: gate.stage, ...asked };
+  if (gate.kind === "repeated-failure") {
+    job.hold.retry = true;
+    return;
+  }
+  // The same Gate again, under a name of its own, with what has been answered of it.
+  const { terminal: _, ...rest } = gate;
+  const kept = { ...rest, id: randomUUID(), silent: true as const };
+  if (kept.kind === "outbound-text") {
+    const decisions = readDecisions(configDir, job.issue, gate as TextGate);
+    kept.texts = kept.texts.map((text, index) => {
+      const decision = decisions[index];
+      return decision ? { ...text, decision } : text;
+    });
+  }
+  job.hold.gate = kept;
+}
+
 export interface Taking {
   configDir: string;
   job: JobState;
@@ -144,20 +170,8 @@ export function applyAnswer(taking: Taking): string | undefined {
   delete job.limitHits;
   if (answer.answer === "hold") {
     say("hold. Put the label back to go on");
-    job.hold = { stage: gate.stage, labelledAt: taking.labelledAt };
-    if (gate.kind !== "repeated-failure") {
-      // The same Gate again, under a name of its own, with what has been answered of it.
-      const { terminal: _, ...rest } = gate;
-      const kept = { ...rest, id: randomUUID(), silent: true as const };
-      if (kept.kind === "outbound-text") {
-        const decisions = readDecisions(configDir, job.issue, gate as TextGate);
-        kept.texts = kept.texts.map((text, index) => {
-          const decision = decisions[index];
-          return decision ? { ...text, decision } : text;
-        });
-      }
-      job.hold.gate = kept;
-    }
+    const { labelledAt } = taking;
+    holdAtGate(configDir, job, gate, { by: "gate", labelledAt, label: entryLabel });
   } else if (answer.answer === "stop") {
     const made = job.creating?.made?.map((ticket) => ticket.number) ?? [];
     const may = job.creating?.unsure || job.creating?.trying;

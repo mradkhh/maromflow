@@ -4,17 +4,18 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { removeDrafts } from "../gate/drafts.ts";
+import { removeDrafts, unedited } from "../gate/drafts.ts";
 import { plain } from "../gate/text.ts";
 import { gitAsk, gitOk } from "../outbox/git.ts";
 import { advanceBranch, openRepo } from "../worker/clone.ts";
+import { splitText } from "../worker/split.ts";
 import { baseRef } from "./base.ts";
 import { explain, isRateLimit, isTokenError, isTransient } from "./errors.ts";
 import { dropFolders } from "./folders.ts";
 import { closeGate, openGate, sayWaiting } from "./gate.ts";
 import { closeNotice, openNotice } from "./notice.ts";
 import { publicText, type StageContext, worktreeOf } from "./stages.ts";
-import { type JobState, jobDir, type StageName, saveJob } from "./state.ts";
+import { type Gate, type JobState, jobDir, type StageName, saveJob } from "./state.ts";
 import { checkLog, type FailedCheck, readCi } from "./watch-ci.ts";
 import { readComments } from "./watch-items.ts";
 import { mergeBase } from "./watch-merge.ts";
@@ -85,47 +86,101 @@ async function stop(
   log(`#${job.issue}: Watch stops at a Gate`);
 }
 
-/** The Job is over: its pull request is merged or closed. Its worktree and branch stay. */
-export async function endJob(
+/** The drafts of a Gate, each with the text that was written to it. */
+const written = (gate: Gate) =>
+  gate.kind === "outbound-text"
+    ? gate.texts.map(({ file, text }) => ({ file, text }))
+    : gate.kind === "ticket-split"
+      ? [{ file: gate.file, text: splitText(gate.tickets) }]
+      : [];
+
+/**
+ * Ends the Job. What it must still put away is saved with it, and put away after: a Router that is
+ * killed in between does the rest at its next start. Nothing of the worktree or branch is touched.
+ */
+async function finishJob(
   context: WatchContext,
   job: JobState,
-  how: "merged" | "closed",
+  status: "done" | "stopped",
+  report?: { stage: string; text: string },
 ): Promise<void> {
-  const { configDir, orcaBin, policy, log } = context;
-  const watch = job.watch as WatchState;
-  const gate = job.gate;
-  const held = job.hold?.gate;
-  context.github.forget(watch.head);
-  watch.ended = how;
-  job.status = "done";
+  const open = [job.gate, job.hold?.gate].filter((gate) => gate !== undefined);
+  job.status = status;
+  // Of a dropped Job, what the owner has edited stays: nothing of it was sent.
+  const drafts = open
+    .flatMap(written)
+    .filter(({ file, text }) => status === "done" || unedited(file, text))
+    .map(({ file }) => file);
+  job.ending = { ...(job.gate && { gate: job.gate }), drafts };
   delete job.gate;
   delete job.hold;
   delete job.report;
   delete job.pending;
   delete job.outgoing;
+  delete job.creating;
   delete job.blocked;
   delete job.redraft;
-  const text = `**maromflow** Watch: the pull request was ${how}. The Job is over.`;
-  job.unsent = [...(job.unsent ?? []), { stage: "watch.end", attempt: 1, text }];
-  saveJob(configDir, job);
-  await closeNotice(context, job);
+  if (report) job.unsent = [...(job.unsent ?? []), { ...report, attempt: 1 }];
+  saveJob(context.configDir, job);
+  await tidy(context, job);
+}
+
+/** Closes the Gate and the notice of a Job that is over, and deletes its drafts and folders. */
+export async function tidy(context: WatchContext, job: JobState): Promise<void> {
+  const { configDir, orcaBin, policy } = context;
+  if (!job.ending) return;
+  const { gate, drafts } = job.ending;
   if (gate) await closeGate(orcaBin, configDir, policy.checkout, job.issue, gate);
-  for (const closed of [gate, held]) {
-    if (closed?.kind === "outbound-text") await removeDrafts(closed.texts.map(({ file }) => file));
-  }
+  await closeNotice(context, job);
+  await removeDrafts(drafts);
   await dropFolders(context, job);
-  log(`#${job.issue}: the pull request is ${how}; the Job is done`);
+  delete job.ending;
+  saveJob(configDir, job);
+}
+
+/** The Job is over: its pull request is merged or closed. `head`: as it was then. */
+export async function endJob(
+  context: WatchContext,
+  job: JobState,
+  how: "merged" | "closed",
+  head?: string,
+): Promise<void> {
+  const watch = job.watch as WatchState;
+  context.github.forget(watch.head);
+  watch.ended = how;
+  // Only a merge lets the worktree and the branch go.
+  if (how === "merged") job.cleanup = { head: head ?? watch.head };
+  const text = `**maromflow** Watch: the pull request was ${how}. The Job is over.`;
+  await finishJob(context, job, "done", { stage: "watch.end", text });
+  context.log(`#${job.issue}: the pull request is ${how}; the Job is done`);
+}
+
+/**
+ * The issue is closed, or gone. A merge closes it too, so the pull request is asked first. Of a
+ * Job that is dropped the worktree and the branch stay.
+ */
+export async function dropJob(context: WatchContext, job: JobState, gone: boolean): Promise<void> {
+  if (job.watch) {
+    const pull = await readPull(context, job.watch.pull);
+    if (pull.state === "closed") {
+      return endJob(context, job, pull.merged ? "merged" : "closed", pull.head.sha);
+    }
+  }
+  const text = "**maromflow** The issue is closed. The Job is dropped; its branch stays.";
+  // Nothing can be written on an issue that is deleted or moved away.
+  await finishJob(context, job, "stopped", gone ? undefined : { stage: "drop.end", text });
+  context.log(`#${job.issue}: the issue is ${gone ? "gone" : "closed"}; the Job is dropped`);
 }
 
 /** Tells a running Stage when the pull request is merged or closed. */
 export async function watchPull(context: StageContext, job: JobState) {
   const { pull } = job.watch as WatchState;
   const stopped = new AbortController();
-  let how: "merged" | "closed" | undefined;
+  let how: { how: "merged" | "closed"; head: string } | undefined;
   const ask = async () => {
     const found = await readPull(context, pull);
     if (found.state !== "closed") return;
-    how = found.merged ? "merged" : "closed";
+    how = { how: found.merged ? "merged" : "closed", head: found.head.sha };
     stopped.abort();
   };
   // What fails here is met by the Stage itself, or by the next poll.
@@ -143,7 +198,8 @@ export async function look(context: WatchContext, job: JobState, listed: boolean
   try {
     const pull = await readPull(context, watch.pull);
     if (pull.state === "closed") {
-      return await endJob(context, job, pull.merged ? "merged" : "closed");
+      const how = pull.merged ? "merged" : "closed";
+      return await endJob(context, job, how, pull.head.sha);
     }
     // Without its label, or at a Gate, nothing of the Job runs.
     if (!listed || job.gate || job.hold || !isIdle(job)) return;

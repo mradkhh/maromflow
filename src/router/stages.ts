@@ -135,7 +135,7 @@ export function publicText(
     .replaceAll(homedir(), "~");
 }
 
-async function worktrees(checkout: string): Promise<{ path: string; branch?: string }[]> {
+export async function worktrees(checkout: string): Promise<{ path: string; branch?: string }[]> {
   const list = await gitOk(["-C", checkout, "worktree", "list", "--porcelain", "-z"]);
   const found: { path: string; branch?: string }[] = [];
   for (const line of list.split("\0")) {
@@ -225,9 +225,16 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
       }
       await gitOk(["-C", checkout, "update-ref", "-d", ref, tip]);
     }
+    // Saved first: a worktree that is there afterwards is the Job's, also if the answer is lost.
+    job.asked = true;
+    saveJob(context.configDir, job);
     return newWorktree(context, job, head);
   });
   if (made) return made;
+  if (job.asked) {
+    const worktree = await worktreeOf(checkout, job.branch);
+    if (worktree !== undefined) job.worktree = worktree;
+  }
   // Shows a missing skill before a Worker is paid for. A split's is looked for below.
   for (const stage of WORKER_STAGES.filter((stage) => stage !== "split")) {
     const read = await skillOf(context, stage);
@@ -1114,7 +1121,7 @@ async function publish(context: StageContext, job: JobState): Promise<Ended> {
       return { kind: "done", report: "A ticket is not built yet.", next: "build" };
     }
   }
-  await context.outbox.push(job.verified);
+  await context.outbox.push(job.verified, context.signal);
   // A push sends nothing when the branch on GitHub is ahead of the commit.
   const { github } = context;
   const path = job.branch.split("/").map(encodeURIComponent).join("/");
@@ -1134,7 +1141,7 @@ async function publish(context: StageContext, job: JobState): Promise<Ended> {
         "are verified and reviewed. Then answer `retry`.",
     };
   }
-  const pull = await context.outbox.openDraftPullRequest({
+  const request = {
     stage: "publish",
     attempt: job.attempt,
     // GitHub's limit for a title is 256, and neutralising adds characters.
@@ -1142,8 +1149,9 @@ async function publish(context: StageContext, job: JobState): Promise<Ended> {
     body: publicText(`${job.summary ?? ""}${unfinishedNote(job)}`, context),
     // Every ticket that is built and still a ticket of the spec.
     closes: [job.issue, ...(job.spec?.built ?? []).filter((n) => job.spec?.tickets.includes(n))],
-  });
-  job.watch = {
+  };
+  const pull = await context.outbox.openDraftPullRequest(request, context.signal);
+  const watch = {
     pull: pull.number,
     url: pull.url,
     title: context.issue.title.slice(0, 200),
@@ -1153,7 +1161,9 @@ async function publish(context: StageContext, job: JobState): Promise<Ended> {
     tried: [],
   };
   // A pull request that is closed already is the Router's to see at the next look.
-  const risk = pull.state === "open" ? await checkRisk(context, job, job.watch) : "";
+  const risk = pull.state === "open" ? await checkRisk(context, job, watch) : "";
+  // Only now: a stop before this has Publish run anew, which finds the pull request.
+  job.watch = watch;
   return { kind: "done", report: `Draft pull request: ${pull.url}${risk}` };
 }
 

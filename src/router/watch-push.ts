@@ -27,7 +27,8 @@ export async function checkRisk(
   const changed = (await gitOk(["-C", policy.checkout, ...diff])).split("\0").filter(Boolean);
   const files = changed.filter((file) => risk.paths.some((pattern) => matchesPath(pattern, file)));
   if (files.length === 0) return "";
-  const { missing } = await outbox.labelPullRequest(risk.label);
+  // Not once it is to stop: the next Publish sets it.
+  const { missing } = await outbox.labelPullRequest(risk.label, context.signal);
   watch.risk = {
     label: risk.label,
     files: files.slice(0, MAX_RISK_FILES),
@@ -128,7 +129,7 @@ export async function update(context: StageContext, job: JobState): Promise<Ende
     const report = "The branch on GitHub has commits that this one lacks, so nothing was pushed.";
     return { kind: "done", report, next: "watch" };
   }
-  const { sent } = await outbox.push(verified);
+  const { sent } = await outbox.push(verified, context.signal);
   if (watch.head !== verified) moveHead(context, watch, verified);
   const risk = await checkRisk(context, job, watch);
   const count = queueAnswers(context, job, watch);

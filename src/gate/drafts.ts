@@ -2,7 +2,16 @@
  * The draft files of a Gate's outbound texts, in the Job's worktree, where the owner can edit them.
  * Their folder ignores itself, so git never shows them and the owner's settings stay as they are.
  */
-import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { gitOk } from "../outbox/git.ts";
 import { formatMarker } from "../outbox/marker.ts";
@@ -37,6 +46,14 @@ async function ours(worktree: string, folder: string): Promise<boolean> {
     return false;
   }
   return (await gitOk(["-C", worktree, "ls-files", "--", folder])) === "";
+}
+
+const DRAFT = /^(\.maromflow-drafts(?:-[0-9a-f]{8})?)\/(?:\.gitignore|[0-9a-f]{8}-\d+\.md)$/;
+
+/** Whether the file at `path`, relative to the worktree, is a draft that maromflow wrote. */
+export async function isDraft(worktree: string, path: string): Promise<boolean> {
+  const folder = path.match(DRAFT)?.[1];
+  return folder !== undefined && (await ours(worktree, join(worktree, folder)));
 }
 
 /** Writes one file per text and returns their paths. The repository may have a path of the name. */
@@ -101,13 +118,32 @@ export function readDraft(file: string, max: number, maxBytes = MAX_DRAFT_BYTES)
   return { text };
 }
 
+/**
+ * Deletes the named drafts, and their folder when nothing else is in it: what the owner has put
+ * there stays.
+ */
 export async function removeDrafts(files: string[]): Promise<void> {
   const folders = new Set(files.map((file) => dirname(file)));
   for (const folder of folders) {
     const worktree = dirname(folder);
     // A folder that is no longer as it was made is left alone.
-    if (await ours(worktree, folder).catch(() => false)) {
-      rmSync(folder, { recursive: true, force: true });
+    if (!(await ours(worktree, folder).catch(() => false))) continue;
+    for (const file of files.filter((file) => dirname(file) === folder)) {
+      // What is no file is not what was written there.
+      if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) unlinkSync(file);
     }
+    if (readdirSync(folder).every((name) => name === ".gitignore")) {
+      rmSync(join(folder, ".gitignore"), { force: true });
+      rmdirSync(folder);
+    }
+  }
+}
+
+/** Whether the draft still holds what `writeDrafts` put in it. */
+export function unedited(file: string, text: string): boolean {
+  try {
+    return readWorkerFile(file, MAX_DRAFT_BYTES) === `${text}\n`;
+  } catch {
+    return false;
   }
 }

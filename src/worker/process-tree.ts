@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
 /**
@@ -89,4 +89,52 @@ async function killMarked(marked: (entry: string) => boolean): Promise<boolean> 
     if (Date.now() > deadline) return false;
     await sleep(50);
   }
+}
+
+const SHELLS = new Set(["bash", "dash", "fish", "ksh", "nu", "sh", "tcsh", "zsh"]);
+
+/** Set by Orca in the environment of every terminal. */
+const TERMINAL = "ORCA_TERMINAL_HANDLE";
+
+/**
+ * Why removing the folder would end or upset a process, or undefined. `terminals` are those Orca
+ * has open in it: one whose only process is a shell that started nothing holds no work.
+ */
+export function busyIn(folder: string, terminals: string[]): string | undefined {
+  const processes = readdirSync("/proc")
+    .filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid)
+    .flatMap((name) => {
+      const stat = statOf(Number(name));
+      if (!stat) return [];
+      let cwd = "";
+      try {
+        cwd = readlinkSync(`/proc/${name}/cwd`);
+      } catch {} // Of another user.
+      const environ = read(`/proc/${name}/environ`).split("\0");
+      const terminal = environ.find((entry) => entry.startsWith(`${TERMINAL}=`));
+      return [
+        {
+          pid: Number(name),
+          parent: stat.parent,
+          command: read(`/proc/${name}/comm`).trim(),
+          cwd,
+          terminal: terminal?.slice(TERMINAL.length + 1),
+        },
+      ];
+    });
+  const idle = new Set<number>();
+  for (const handle of terminals) {
+    const [shell, ...more] = processes.filter((one) => one.terminal === handle);
+    if (!shell) throw new Error("it has a terminal whose processes cannot be seen");
+    const started = processes.filter((one) => one.parent === shell.pid);
+    const busy = [shell, ...more, ...started].find((one) => !SHELLS.has(one.command));
+    if (busy || more.length > 0 || started.length > 0) {
+      return `a terminal in it is in use, by ${(busy ?? shell).command}`;
+    }
+    idle.add(shell.pid);
+  }
+  const inside = processes.find(
+    ({ pid, cwd }) => !idle.has(pid) && (cwd === folder || cwd.startsWith(`${folder}/`)),
+  );
+  return inside && `a process runs in it: ${inside.command}`;
 }

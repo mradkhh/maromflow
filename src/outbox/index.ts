@@ -335,8 +335,8 @@ export function createOutbox(settings: OutboxSettings) {
     }
 
     return {
-      /** Pushes the Job's branch, or `commit` of it. */
-      push(commit?: string): Promise<Pushed> {
+      /** Pushes the Job's branch, or `commit` of it. Not once `signal` has aborted. */
+      push(commit?: string, signal?: AbortSignal): Promise<Pushed> {
         return inTurn(async () => {
           await checkBranches();
           return pushBranch({
@@ -345,6 +345,7 @@ export function createOutbox(settings: OutboxSettings) {
             branch,
             base,
             commit,
+            signal,
             token: github.token,
             remoteHead,
             timeoutMs: settings.gitTimeoutMs,
@@ -358,6 +359,7 @@ export function createOutbox(settings: OutboxSettings) {
        */
       openDraftPullRequest(
         request: Attempt & { title: string; body: string; closes?: number[] },
+        signal?: AbortSignal,
       ): Promise<PullRequest> {
         return inTurn(async () => {
           const { stage, attempt, title, body, closes = [] } = request;
@@ -383,6 +385,7 @@ export function createOutbox(settings: OutboxSettings) {
               `${foreign.html_url} is already open from ${branch} and is not this Job's`,
             );
           }
+          signal?.throwIfAborted();
           const made = await github.request<ApiPull>("POST", `${repoPath}/pulls`, {
             title: neutralise(title, settings.repository),
             head: branch,
@@ -554,7 +557,10 @@ export function createOutbox(settings: OutboxSettings) {
        * Puts a label on the Job's pull request. One that the repository does not have is not
        * made: GitHub would create it in passing.
        */
-      labelPullRequest(label: string): Promise<{ sent: boolean; missing?: true }> {
+      labelPullRequest(
+        label: string,
+        signal?: AbortSignal,
+      ): Promise<{ sent: boolean; missing?: true }> {
         return inTurn(async () => {
           const pull = await openPull();
           try {
@@ -570,6 +576,7 @@ export function createOutbox(settings: OutboxSettings) {
           if (have.some((one) => one.name.toLowerCase() === label.toLowerCase())) {
             return { sent: false };
           }
+          signal?.throwIfAborted();
           await github.request("POST", path, { labels: [label] });
           return { sent: true };
         });

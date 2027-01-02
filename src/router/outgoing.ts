@@ -11,11 +11,13 @@ const UNREAD = "*A Worker of maromflow wrote this comment.*";
  * pending, to be asked about again. Each is sent once: the Outbox looks on GitHub first.
  */
 export async function sendOutgoing(
-  { configDir, outbox }: { configDir: string; outbox: JobOutbox },
+  { configDir, outbox, signal }: { configDir: string; outbox: JobOutbox; signal: AbortSignal },
   job: JobState,
 ): Promise<string[]> {
   const reasons: string[] = [];
   for (const item of [...(job.outgoing ?? [])]) {
+    // A stop lets the write under way finish, and no next one start.
+    if (signal.aborted) break;
     const { target, text, stage, attempt, allowed } = item;
     let refused: string | undefined;
     try {
