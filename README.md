@@ -93,13 +93,13 @@ maromflow pushes its branches into your repository. CI runs for them with whatev
 
 ## Commands
 
-| Command | What it does |
-| :-- | :-- |
-| `maromflow setup` | Sets up, or changes what was set |
-| `maromflow doctor [--worker]` | Checks everything, changes nothing |
-| `maromflow run` | The Router, which runs the Jobs |
-| `maromflow status` | What each Job is at |
-| `maromflow stop <issue>` | Ends a Job's Worker and holds the Job |
+| Command                       | What it does                          |
+| :---------------------------- | :------------------------------------ |
+| `maromflow setup`             | Sets up, or changes what was set      |
+| `maromflow doctor [--worker]` | Checks everything, changes nothing    |
+| `maromflow run`               | The Router, which runs the Jobs       |
+| `maromflow status`            | What each Job is at                   |
+| `maromflow stop <issue>`      | Ends a Job's Worker and holds the Job |
 
 Each takes `--config-dir <dir>` in place of `~/.config/maromflow`.
 
