@@ -193,6 +193,17 @@ export async function startFakeGitHub(
   const requests: FakeRequest[] = [];
   const tokenRequests: unknown[] = [];
   const lose: ((request: FakeRequest) => boolean)[] = [];
+  /** Sees each request that changes something, before it does; `true` drops it without effect. */
+  let onWrite: ((request: FakeRequest) => boolean) | undefined;
+  const dropped = (request: FakeRequest, body = "") => {
+    const api = request.path.startsWith("/api/");
+    const changes = api
+      ? request.method !== "GET" &&
+        !request.path.includes("/access_tokens") &&
+        (!request.path.endsWith("/graphql") || body.includes('"query":"mutation'))
+      : request.method === "POST" && request.path.includes("git-receive-pack");
+    return changes && onWrite?.(request) === true;
+  };
   let ids = 0;
   let url = "";
   const settings = {
@@ -920,6 +931,10 @@ export async function startFakeGitHub(
       return;
     }
 
+    if (dropped(seen)) {
+      response.destroy();
+      return;
+    }
     const before = refs();
     const header = (name: string) => String(request.headers[name] ?? "");
     const backend = spawn("git", ["http-backend"], {
@@ -990,6 +1005,10 @@ export async function startFakeGitHub(
       if (!at.pathname.startsWith("/api/")) return serveGit(request, response, at, seen);
       const text = (await read(request)).toString();
       await settings.hold?.(`${seen.method} ${seen.path}`);
+      if (dropped(seen, text)) {
+        response.destroy();
+        return;
+      }
       const answer = rest(
         seen.method,
         at,
@@ -1151,6 +1170,9 @@ export async function startFakeGitHub(
       issue.labels = issue.labels.filter((label) => label !== name);
       const created_at = new Date(Date.UTC(2026, 0, 1, 0, 0, ++labelled)).toISOString();
       issue.events.push({ event: "unlabeled", created_at, label: { name } });
+    },
+    onWrite(see: (request: FakeRequest) => boolean): void {
+      onWrite = see;
     },
     /** The next request that matches is carried out, and its answer never arrives. */
     loseAnswer(matches: (request: FakeRequest) => boolean): void {

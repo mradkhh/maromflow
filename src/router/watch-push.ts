@@ -129,15 +129,17 @@ export async function update(context: StageContext, job: JobState): Promise<Ende
     const report = "The branch on GitHub has commits that this one lacks, so nothing was pushed.";
     return { kind: "done", report, next: "watch" };
   }
-  const { sent } = await outbox.push(verified, context.signal);
-  if (watch.head !== verified) moveHead(context, watch, verified);
+  await outbox.push(verified, context.signal);
+  // Said by what this push was for, so that it reads the same when the Router sends it again.
+  const news = watch.head !== verified;
+  if (news) moveHead(context, watch, verified);
   const risk = await checkRisk(context, job, watch);
   const count = queueAnswers(context, job, watch);
   delete watch.round;
   delete watch.answers;
   // A note is for the work of one round; without a Review nothing else ends it.
   if (job.note?.had) delete job.note;
-  const pushed = sent ? `Pushed commit \`${verified.slice(0, 7)}\`.` : "Nothing new to push.";
+  const pushed = news ? `Pushed commit \`${verified.slice(0, 7)}\`.` : "Nothing new to push.";
   const answers = count > 0 ? ` Answers to comments: ${count}.` : "";
   return { kind: "done", report: `${pushed}${answers}${risk}`, next: "watch" };
 }

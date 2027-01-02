@@ -5,7 +5,7 @@ import { afterAll, describe, expect, test } from "vitest";
 import type { Entry } from "../../src/router/ledger.ts";
 import { hostGit } from "../fake-github/server.ts";
 import { processesWith } from "../worker/fixture.ts";
-import { BRANCH, result, state, ticks } from "./watching.ts";
+import { BRANCH, notified, result, started, state, ticks } from "./watching.ts";
 import {
   CLEAN,
   CONFIG,
@@ -251,12 +251,15 @@ describe("a labelled issue whose Job state is gone", () => {
     expect(new Set(marks).size).toBe(marks.length);
   });
 
-  test("with a merged pull request has ended, and is not started", async () => {
+  test.each([
+    ["merged", true],
+    ["closed", false],
+  ])("with a %s pull request has ended, and is not started", async (_, merged) => {
     const w = await lost(published);
     const pull = w.github.pulls[0];
     if (pull) {
       pull.state = "closed";
-      pull.merged = true;
+      pull.merged = merged;
     }
     const writes = w.github.writes.length;
     const next = w.start();
@@ -266,6 +269,24 @@ describe("a labelled issue whose Job state is gone", () => {
     expect(next.log()).toContain("the Job has ended");
     expect(w.github.writes).toHaveLength(writes);
     expect(w.started()).toBe(2);
+  });
+
+  test("does not answer again what it has answered on the pull request", async () => {
+    const { w, router, pull } = await started();
+    const comment = w.github.addComment(pull.number, OWNER, "Change it.");
+    const thread = w.github.addThread(pull.number, OWNER);
+    await ticks(router, () => thread.resolved && notified(w)());
+    await router.stop();
+    forget(w);
+    const [workers, writes] = [w.started(), w.github.writes.length];
+    const next = w.start();
+    await next.idle();
+    await ticks(next, () => w.notices().some((notice) => !notice.closed()));
+    for (let tick = 0; tick < 3; tick++) await next.tick();
+
+    expect(comment.id).toBeGreaterThan(0);
+    expect(w.started()).toBe(workers);
+    expect(w.github.writes.slice(writes).filter((one) => one !== "comment #1")).toEqual([]);
   });
 
   test.each([

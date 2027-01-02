@@ -58,7 +58,7 @@ const screen = (shown: string) =>
     .replaceAll("\x07", "");
 
 /** Whether the Gate program waits for a line. */
-const asking = (shown = "") => screen(shown).endsWith(PROMPT);
+export const asking = (shown = "") => screen(shown).endsWith(PROMPT);
 
 /** Waits for what another process does. */
 export async function until(done: () => boolean | undefined): Promise<void> {
@@ -83,8 +83,18 @@ export type World = Awaited<ReturnType<typeof world>>;
 
 const worlds: { root: string; kill(): void; remove(): Promise<void> }[] = [];
 /** All at once, with one look through `/proc`: one world after another takes too long for a hook. */
-export async function removeWorlds(): Promise<void> {
-  const made = worlds.splice(0);
+export const removeWorlds = () => remove(worlds.splice(0));
+
+/** For a file that makes hundreds of worlds, and removes each as soon as it is done with it. */
+export const removeWorld = ({ root }: { root: string }) =>
+  remove(
+    worlds.splice(
+      worlds.findIndex((world) => world.root === root),
+      1,
+    ),
+  );
+
+async function remove(made: typeof worlds): Promise<void> {
   for (const world of made) world.kill();
   for (const pid of processesWith(...made.map((world) => world.root))) {
     try {
@@ -166,11 +176,12 @@ export async function world(options: WorldOptions = {}) {
    * Starts a Router. `idle` resolves each time it has done all it can and sleeps, with no Stage
    * running.
    */
-  function start(env: Record<string, string> = {}, config = configDir) {
+  function start(env: Record<string, string> = {}, config = configDir, nodeArgs: string[] = []) {
     const scriptLauncher = options.sandbox ? undefined : here("fake-launch.ts");
     const urls = { apiUrl: github.apiUrl, gitUrl: github.url };
     const args = { configDir: config, ...urls, orcaBin, agent, scriptLauncher, ahead };
-    const child = spawn(process.execPath, [here("drive.ts"), JSON.stringify(args)], {
+    const program = [...nodeArgs, here("drive.ts"), JSON.stringify(args)];
+    const child = spawn(process.execPath, program, {
       stdio: ["ignore", "ignore", "pipe", "ipc"],
       env: {
         ...process.env,

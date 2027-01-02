@@ -11,13 +11,14 @@ import { type Marker, readMarker } from "../outbox/marker.ts";
 import { changedByOthers, readThreads } from "../outbox/threads.ts";
 import type { Policy } from "../settings/policy.ts";
 import type { RepoConfig } from "../settings/repo-config.ts";
+import { killStagesIn } from "../worker/process-tree.ts";
 import { endLeftovers } from "../worker/script.ts";
 import type { baseBranches } from "./base.ts";
 import type { Issue } from "./brief.ts";
 import { openGate, sayWaiting } from "./gate.ts";
 import { readLedger } from "./ledger.ts";
 import { branchName, newWorktree, publicText, STAGES, worktreeOf } from "./stages.ts";
-import { type JobState, jobDir, type StageName } from "./state.ts";
+import type { JobState, StageName } from "./state.ts";
 import { numbered, readTickets } from "./tickets.ts";
 
 export interface Rebuilding {
@@ -213,8 +214,10 @@ export async function rebuild(context: Rebuilding, issue: Found): Promise<JobSta
   const pull = pulls[0];
   if (reports.length === 0 && !pull && remote.length === 0 && local.length === 0) return undefined;
 
-  const stages = join(jobDir(configDir, number), "stages");
-  if (existsSync(stages)) await endLeftovers(realpathSync(stages));
+  // A Worker can still run although the Job's folder is gone.
+  const stages = join(realpathSync(configDir), "jobs", String(number), "stages");
+  if (existsSync(stages)) await endLeftovers(stages);
+  else await killStagesIn(stages);
 
   // What was edited since is no proof of how far the Job got.
   const edited = await changedByOthers(
