@@ -90,7 +90,7 @@ Until a first reading arrives, one subscription Worker runs at a time. A window 
 
 ### Ledger
 
-`ledger.jsonl` in the config folder (only you can read it) gets one line per Stage attempt: Job, Stage, attempt, outcome (`done`, `failed`, `gate`, `limit` or `killed`), duration and end time; of a Worker also agent, model, tokens (input, output, cache read, cache write) and, for Claude, `costEstimateUsd`, the client's estimate, which is not what your subscription costs. The counts come from the Worker's own transcripts and status line. What could not be read is `null`, not 0, and counts that may be too low are marked `partial`. A Stage that a stop of the Router ends is `killed`. One that was running when the Router was killed is recorded at the next start, with no duration, after what is left of it has been ended. When the file cannot be written, the log says so once and the Jobs go on without entries.
+`ledger.jsonl` in the config folder (only you can read it) gets one line per Stage attempt: Job, Stage, attempt, outcome (`done`, `failed`, `gate`, `limit` or `killed`), duration and end time; of a Worker also agent, model, tokens (input, output, cache read, cache write) and, for Claude, `costEstimateUsd`, the client's estimate, which is not what your subscription costs. The counts come from the Worker's own transcripts and status line. What could not be read is `null`, not 0, and counts that may be too low are marked `partial`. A Stage that a stop of the Router ends is `killed`. Of a Router that was killed, see [Restarts](#restarts): an attempt whose end nobody saw is recorded with no duration. When the file cannot be written, the log says so once and the Jobs go on without entries.
 
 The Exit notice and a repeated-failure Gate show the Job's total. Nothing of it goes to GitHub.
 
@@ -348,6 +348,18 @@ Nothing is removed unless it is certain that nothing is lost. **The worktree and
 maromflow does not come back to a worktree it kept: remove it yourself.
 
 **The clean-up waits**, for as long as it takes, while a terminal in the worktree runs something or another process works in it; `status` says what. It looks again once each poll. A terminal with a shell at its prompt is closed with the worktree, as Orca makes one for every worktree.
+
+## Restarts
+
+The Router, Orca or the computer can stop at any moment. After a start every Job goes on where it was, and what was sent is not sent again.
+
+- **`maromflow run` ended by a signal** ends the running Stages; they start again at the next start and count as no failure.
+- **A Router that was killed** leaves its Workers running. The next one watches them on, as the same attempt, with the same model and time limit, and they take their places among the [Stages at once](#stages-at-once). A Worker that ended meanwhile with a valid result has it taken. One that left none starts again, which counts as no failure; its commits and files are kept as for any interrupted Worker. Install and Verify commands cannot be taken over: what is left of them is ended, and they run again. A stop request, a removed label and a closed issue of the time in between count as they do while the Router runs.
+- **Orca stops** under a running Worker: that is no failure either. The Worker is watched by its processes and files meanwhile, and one that died with Orca starts again once Orca is back. Open Gates get their terminals back.
+- **State files** are written beside, flushed and moved into place.
+- **Two Routers** cannot run with one config folder, nor on one checkout.
+
+**Lost Job state.** A labelled issue with no state in the config folder is looked up on GitHub before it counts as new: the App's Stage reports on it, the Job's branch and the App's pull request. A merged or closed pull request, and a Job that was stopped or dropped, stay ended. An open pull request is watched, and Verify runs first. Without one the Job goes on from its commits in the checkout: at Verify or Build, or at Prepare when none are left; in doubt it goes back further, never forward. A report that someone has edited proves no progress. Tickets of a spec are found again; if the Router cannot know whether all were created, a Gate asks. The log and `maromflow status` say what was rebuilt, and what is lost: the Ledger's entries, failure counts, a Gate that had no answer, approved texts that were not sent (they need a new Gate) and what you said at a Gate. While GitHub cannot be asked, the issue waits. A state file that cannot be read is never replaced: repair it, or delete it to have the Job rebuilt.
 
 ## Development
 

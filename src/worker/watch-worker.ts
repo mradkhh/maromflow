@@ -129,20 +129,25 @@ export async function watchWorker(watching: Watching): Promise<End> {
         return failed("time-limit", "the Stage time limit passed");
       const late = Date.now() > session.launchDeadline;
       // A new terminal has no marked process yet.
-      if (!alive && (terminal === "closed" || running || late)) {
+      if (terminal === "closed" || (terminal === "unreachable" && !alive && (running || late))) {
         const runtime = await orcaRuntime(watching.orcaBin);
-        // Orca took the Worker with it: that is no failure of the Stage.
-        if (runtime === undefined || runtime !== session.runtime) {
-          return endOfGone(watching, "the Worker ended with Orca");
+        // An Orca that does not answer, or another one than the terminal was opened in.
+        const orcas = runtime === undefined || runtime !== session.runtime;
+        if (orcas && !alive) return endOfGone(watching, "the Worker ended with Orca");
+        if (!orcas) {
+          const read = readStageResult(files.result, watching.kind);
+          if (turns > 0 && "result" in read) return { status: "done" };
+          return running
+            ? failed("terminal-closed", "the terminal closed before a Stage result")
+            : failed("launch", "the terminal closed before the agent started");
         }
-        const read = readStageResult(files.result, watching.kind);
-        if (turns > 0 && "result" in read) return { status: "done" };
-        return running
-          ? failed("terminal-closed", "the terminal closed before a Stage result")
-          : failed("launch", "the terminal closed before the agent started");
+        // Its processes live, so it is watched on: under a new handle, if Orca has one.
+        handle = await find();
+        if (handle !== undefined && runtime !== undefined) {
+          session.runtime = runtime;
+          saveSession(stageDir, session);
+        }
       }
-      // Its processes live, so it is watched on: under a new handle, if Orca was restarted.
-      if (terminal === "closed") handle = undefined;
       if (!running && late) {
         return failed("launch", "the agent did not start: is a dialog waiting in the terminal?");
       }
