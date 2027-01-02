@@ -153,7 +153,11 @@ export async function orcaCheck({ orcaBin }: Places, checkout?: string): Promise
     findProgram(orcaBin);
   } catch {
     return [
-      problem("Orca's command line is not found.", "Install Orca and turn its CLI on, on PATH."),
+      problem(
+        "Orca's command line is not found.",
+        "Register it in Orca: Settings, General, Command line. Where it is named orca-ide, " +
+          "set ORCA_CLI_COMMAND=orca-ide.",
+      ),
       needs("Checkout in Orca", "Orca's command line"),
     ];
   }

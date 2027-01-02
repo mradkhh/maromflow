@@ -77,32 +77,35 @@ export async function notInstalled(
   web: string,
 ): Promise<Result> {
   const [owner = ""] = repository.split("/");
-  if (app.owner.login.toLowerCase() !== owner.toLowerCase()) {
-    return problem(
-      `The App is not installed on ${repository}. The App belongs to ${app.owner.login}, the ` +
-        `repository to ${owner}.`,
-      `A private App can be installed only on the account that owns it. Create the App under ` +
-        `${owner} (run setup), or make it public and have ${owner} install it:`,
-      `${web}/apps/${app.slug}/installations/new`,
+  const installations =
+    await github.asApp<{ id: number; account: { login: string; type: string } }[]>(
+      "/app/installations",
     );
-  }
-  const installations = await github
-    .asApp<{ id: number; account: { login: string; type: string } }[]>("/app/installations")
-    .catch(() => []);
   const there = installations.find(
     ({ account }) => account.login.toLowerCase() === owner.toLowerCase(),
   );
-  return there
-    ? problem(
-        `The App is installed on ${owner}, but not on ${repository}.`,
-        "Add the repository to the installation (and check the repository's name):",
-        `${settingsPage(web, there.account)}/installations/${there.id}`,
-      )
-    : problem(
-        `The App is not installed on ${repository}.`,
-        "Install it (and check the repository's name):",
-        `${web}/apps/${app.slug}/installations/new`,
-      );
+  if (there) {
+    return problem(
+      `The App is installed on ${owner}, but not for ${repository}.`,
+      "Select the repository in the installation (and check its name):",
+      `${settingsPage(web, there.account)}/installations/${there.id}`,
+    );
+  }
+  const page = `${web}/apps/${app.slug}/installations/new`;
+  if (app.owner.login.toLowerCase() === owner.toLowerCase()) {
+    return problem(
+      `The App is not installed on ${repository}.`,
+      "Install it (and check the repository's name):",
+      page,
+    );
+  }
+  return problem(
+    `The App is not installed on ${repository}. The App belongs to ${app.owner.login}, the ` +
+      `repository to ${owner}.`,
+    `A private App can be installed only on the account that owns it. Create the App under ` +
+      `${owner} (run setup), or make it public and have ${owner} install it:`,
+    page,
+  );
 }
 
 function permissionChecks(app: App, installation: Installation, web: string): Result {
@@ -160,8 +163,16 @@ const needsConfig = (other: string) => [
   needs("Labels", "the Repo config"),
 ];
 
+/** The command that makes a label. */
+export const labelCommand = (label: string, repository: string) =>
+  // One that starts with a dash would be taken for an option.
+  label.startsWith("-")
+    ? `gh label create -R ${repository} -- ${shellWord(label)}`
+    : `gh label create ${shellWord(label)} -R ${repository}`;
+
 async function labelCheck(
   github: GitHubClient,
+  web: string,
   repository: string,
   what: string,
   label: string,
@@ -175,12 +186,45 @@ async function labelCheck(
     return make(
       `The repository has no ${what} label "${label}".`,
       "Create it:",
-      `gh label create ${shellWord(label)} -R ${repository}`,
+      `${labelCommand(label, repository)}\n${web}/${repository}/labels`,
     );
   }
 }
 
-async function repoChecks(github: GitHubClient, policy: Policy): Promise<Result[]> {
+/** Draft pull requests are for public repositories and paid plans; GitHub tells it only so. */
+async function planCheck(github: GitHubClient, branch: string): Promise<Result[]> {
+  const path = branch.split("/").map(encodeURIComponent).join("/");
+  try {
+    await github.request("GET", `${github.repoPath}/rules/branches/${path}`);
+  } catch (error) {
+    if (status(error) === 403 && /Upgrade to GitHub|repository public/.test(String(error))) {
+      return [
+        warning(
+          "The repository is private on a free plan, where GitHub may refuse draft pull requests.",
+          "Make it public, or take a paid plan.",
+        ),
+      ];
+    }
+  }
+  return [];
+}
+
+/** `owner` of the Policy is a person: their comments are instructions. */
+async function ownerCheck(github: GitHubClient, login: string): Promise<Result> {
+  const fix = "Set owner of the Policy to your own GitHub login (or run setup).";
+  try {
+    const path = `/users/${encodeURIComponent(login)}`;
+    const { type } = await github.request<{ type: string }>("GET", path);
+    return type === "User"
+      ? ok(`${login} is the owner.`)
+      : problem(`owner of the Policy is ${login}, which is not a person's account.`, fix);
+  } catch (error) {
+    if (status(error) !== 404) return couldNot("Owner", error);
+    return problem(`GitHub has no account ${login}.`, fix);
+  }
+}
+
+async function repoChecks(github: GitHubClient, policy: Policy, web: string): Promise<Result[]> {
   let config: RepoConfig;
   try {
     config = await configOnGitHub(github);
@@ -202,16 +246,19 @@ async function repoChecks(github: GitHubClient, policy: Policy): Promise<Result[
       needs("Labels", "the Repo config"),
     ];
   }
+  const label = (what: string, name: string, make: typeof problem | typeof warning) =>
+    labelCheck(github, web, policy.repository, what, name, make);
   const labels = [
-    labelCheck(github, policy.repository, "entry", config.entryLabel, problem),
-    ...(config.risk
-      ? [labelCheck(github, policy.repository, "risk", config.risk.label, problem)]
-      : []),
-    ...(config.specLabel
-      ? [labelCheck(github, policy.repository, "spec", config.specLabel, warning)]
-      : []),
+    label("entry", config.entryLabel, problem),
+    // Without these two, work goes on: a risky change is only not marked, and nothing split.
+    ...(config.risk ? [label("risk", config.risk.label, warning)] : []),
+    ...(config.specLabel ? [label("spec", config.specLabel, warning)] : []),
   ];
-  return [ok(`Repo config on ${config.baseBranch} is right.`), ...(await Promise.all(labels))];
+  return [
+    ok(`Repo config on ${config.baseBranch} is right.`),
+    ...(await Promise.all(labels)),
+    ...(await planCheck(github, config.baseBranch)),
+  ];
 }
 
 /** App ID and key, installation, permissions, Repo config and labels. */
@@ -272,5 +319,6 @@ export async function githubChecks(
   if (installed.state !== "ok") return [...head, ...needsConfig("the installation ID")];
   const lacking = Object.keys(READ).some((name) => !installation.permissions[name]);
   if (lacking) return [...head, ...needsConfig("the App permissions")];
-  return [...head, ...(await repoChecks(github, policy))];
+  head.push(await ownerCheck(github, policy.owner));
+  return [...head, ...(await repoChecks(github, policy, places.webUrl))];
 }

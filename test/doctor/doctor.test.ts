@@ -91,7 +91,7 @@ describe.concurrent("doctor", () => {
     [
       "no Orca",
       () => {},
-      "Install Orca and turn its CLI on",
+      "Register it in Orca: Settings, General, Command line.",
       { more: { orcaBin: "no-such-orca" } },
     ],
     ["a closed Orca", (m) => m.orcaFlag("closed"), "Open Orca: orca open"],
@@ -149,7 +149,7 @@ describe.concurrent("doctor", () => {
       (m) => {
         m.github.account.installed = "not-selected";
       },
-      "Add the repository to the installation",
+      "Select the repository",
     ],
     [
       "an App of another account",
@@ -186,9 +186,9 @@ describe.concurrent("doctor", () => {
       "chmod 600 ",
     ],
     [
-      "a token of another form",
-      (m) => writeFileSync(join(m.configDir, "claude-token"), "sk-ant-api03-nothing"),
-      "does not hold a token of the form of `claude setup-token`",
+      "a token that was cut off",
+      (m) => writeFileSync(join(m.configDir, "claude-token"), TOKEN.slice(0, 60)),
+      "Paste it again",
     ],
     [
       "a label that is not there",
@@ -199,17 +199,6 @@ describe.concurrent("doctor", () => {
       "a Repo config with an unknown field",
       (m) => m.onGitHub({ ".maromflow.json": '{"baseBranch":"main","entryLabel":"go","x":1}' }),
       "Commit a right .maromflow.json to the base branch",
-    ],
-    [
-      "a risk label that is not there",
-      (m) =>
-        m.onGitHub({
-          ".maromflow.json": JSON.stringify({
-            ...CONFIG,
-            risk: { label: "risky one", paths: ["db/**"] },
-          }),
-        }),
-      "gh label create 'risky one' -R acme/widgets",
     ],
   ];
 

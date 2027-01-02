@@ -51,7 +51,7 @@ export function show({ state, line, fix, run }: Result): string {
   return [
     indent(line, MARKS[state]),
     ...(fix === undefined ? [] : [indent(fix, "")]),
-    // One line, whatever its length.
-    ...(run === undefined ? [] : [`     ${hidden(plain(run, 2000)).replaceAll("\n", " ")}`]),
+    // Each on one line, whatever its length.
+    ...(run === undefined ? [] : run.split("\n").map((one) => `     ${hidden(plain(one, 2000))}`)),
   ].join("\n");
 }

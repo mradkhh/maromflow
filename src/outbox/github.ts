@@ -17,6 +17,8 @@ export class GitHubError extends Error {
   readonly retryAfter: number | undefined;
   /** From `x-ratelimit-*`; `remaining` 0 means a rate limit, not a missing permission. */
   readonly rateLimit: { remaining: number; reset: number } | undefined;
+  /** Where a redirect leads. */
+  readonly location: string | undefined;
 
   constructor(status: number, message: string, headers?: Headers) {
     super(message);
@@ -26,6 +28,7 @@ export class GitHubError extends Error {
       const value = headers?.get(name);
       return value ? Number(value) : undefined;
     };
+    this.location = headers?.get("location") ?? undefined;
     this.retryAfter = number("retry-after");
     const remaining = number("x-ratelimit-remaining");
     const reset = number("x-ratelimit-reset");
@@ -257,6 +260,23 @@ export function createGitHubClient(
         url = page.next;
       }
       return items;
+    },
+
+    /**
+     * The name a repository has now, also when `name` (`owner/name`) is an old one of it, which
+     * GitHub answers with a redirect within its API.
+     */
+    async movedTo(name: string): Promise<string | undefined> {
+      type Repo = { full_name?: string };
+      const bearer = await token();
+      try {
+        const { data } = await send("GET", `${apiUrl}/repos/${name}`, bearer);
+        return (data as Repo).full_name;
+      } catch (error) {
+        const to = error instanceof GitHubError ? error.location : undefined;
+        if (to === undefined) throw error;
+        return ((await send("GET", inApi(to), bearer)).data as Repo).full_name;
+      }
     },
 
     /** A GET as the App itself, not as its installation: for what is asked about the App. */

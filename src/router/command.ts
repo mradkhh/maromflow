@@ -1,6 +1,8 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { SettingsError } from "../settings/fields.ts";
 import { defaultConfigDir, POLICY_FILE } from "../settings/policy.ts";
+import { SecondRouter } from "./lock.ts";
 import { runRouter } from "./router.ts";
 
 const USAGE = `Usage: maromflow run [--config-dir <dir>]
@@ -35,6 +37,9 @@ export async function routerCommand(args: string[]): Promise<number> {
     return 0;
   } catch (error) {
     process.stderr.write(`maromflow run: ${(error as Error).message}\n`);
-    return 2;
+    // 2 for what a new start would not mend: the service then does not try one.
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    const wrong = error instanceof SettingsError || error instanceof SecondRouter;
+    return wrong || code.startsWith("ERR_PARSE_ARGS") ? 2 : 1;
   }
 }

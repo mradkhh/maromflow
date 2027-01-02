@@ -67,6 +67,7 @@ async function report(configDir: string, now: number): Promise<string> {
   const running = await routerRunning(configDir);
   const pace = paceStop(configDir, now);
   const head = [`Router: ${running ? "running" : "not running"}`];
+  if (!running) head.push("If it should run: maromflow doctor");
   if (pace) {
     head.push(wrap(`Pace stop: ${plain(pace.reason, 200)}`), `until ${when(pace.until)}`);
   }

@@ -1,5 +1,5 @@
 /** A file is replaced only after a yes, durably, with the old one kept beside it. */
-import { chmodSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { makeFolder, replaceFile } from "../durable.ts";
 import type { Terminal } from "./terminal.ts";
@@ -13,12 +13,22 @@ export function readIfThere(path: string): string | undefined {
   }
 }
 
+/** A name beside `path` that nothing has yet: no copy is written over another. */
+function copyName(path: string): string {
+  let name = `${path}.old`;
+  for (let at = 2; existsSync(name); at++) name = `${path}.old.${at}`;
+  return name;
+}
+
 /** Whether `path` now holds `content`, or what counts as the same. */
 export async function writeAsked(
   term: Terminal,
   path: string,
   content: string,
-  same: (old: string) => boolean = (old) => old === content,
+  {
+    same = (old: string) => old === content,
+    secret = false,
+  }: { same?: (old: string) => boolean; secret?: boolean } = {},
 ): Promise<boolean> {
   const old = readIfThere(path);
   if (old !== undefined && same(old)) return true;
@@ -29,10 +39,17 @@ export async function writeAsked(
   makeFolder(dirname(path));
   // Of a link, the file it leads to: the link stays.
   const target = old === undefined ? path : realpathSync(path);
-  if (old !== undefined) replaceFile(`${target}.old`, old);
+  const copy = old === undefined ? undefined : copyName(target);
+  if (copy !== undefined) replaceFile(copy, old as string);
   replaceFile(target, content);
-  term.say(old === undefined ? "Written:" : "Replaced; the old one is beside it as .old:");
+  term.say(copy === undefined ? "Written:" : "Replaced:");
   term.whole(path);
+  if (copy !== undefined) {
+    term.say(
+      secret ? "This copy still holds the old secret. Delete it when you can:" : "The old one:",
+    );
+    term.whole(copy);
+  }
   return true;
 }
 

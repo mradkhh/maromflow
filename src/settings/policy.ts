@@ -1,9 +1,28 @@
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fields, SettingsError } from "./fields.ts";
 
 export const POLICY_FILE = "policy.json";
+
+/** What a Router holds in memory of the settings: it differs when the Policy or the key does. */
+export function settingsPrint(configDir: string): string {
+  const read = (path: string) => {
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      return "";
+    }
+  };
+  let key = "";
+  try {
+    key = read(readPolicy(configDir, { files: false }).app.keyFile);
+  } catch {} // The Policy's own text tells then.
+  return createHash("sha256")
+    .update(`${read(join(configDir, POLICY_FILE))}\0${key}`)
+    .digest("hex");
+}
 
 export const defaultConfigDir = () => join(homedir(), ".config", "maromflow");
 

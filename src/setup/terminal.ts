@@ -4,7 +4,7 @@
  */
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
-import { wrap } from "../gate/text.ts";
+import { inert, wrap } from "../gate/text.ts";
 
 /** Ctrl-C or the end of the input. */
 export class Interrupted extends Error {}
@@ -59,9 +59,9 @@ export function terminal(
   }
 
   /** What is written is in lines of the width of a phone. */
-  const say = (text = "") => void output.write(`${wrap(text)}\n`);
+  const say = (text = "") => void output.write(`${wrap(inert(text))}\n`);
   /** Written whole: a link or a command that is copied. */
-  const whole = (text: string) => void output.write(`${text}\n`);
+  const whole = (text: string) => void output.write(`${inert(text)}\n`);
 
   async function ask(question: string, fallback?: string): Promise<string> {
     say();

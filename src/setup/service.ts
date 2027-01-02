@@ -48,8 +48,8 @@ export function unitFile({ node, cli, configDir, path, orcaBin }: Unit): string 
   ];
   return `[Unit]
 Description=maromflow Router
-StartLimitIntervalSec=600
-StartLimitBurst=5
+# No limit on starts: one would keep it down after the cause is repaired.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=${words.join(" ")}

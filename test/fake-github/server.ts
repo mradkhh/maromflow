@@ -269,10 +269,15 @@ export async function startFakeGitHub(
       statuses: "read",
       metadata: "read",
     } as Record<string, string>,
+    /** The account of the App, when it is not the repository's. */
+    appOwner: undefined as { login: string; type: string } | undefined,
     /** What the installation has, when it differs from what the App asks for. */
     granted: undefined as Record<string, string> | undefined,
     /** "no": not on the account. "not-selected": on the account, without this repository. */
     installed: "yes" as "yes" | "no" | "not-selected",
+    formerNames: [] as string[],
+    /** A private repository of a free plan: GitHub refuses what only paid plans have. */
+    freePrivate: false,
   };
 
   const branchHead = (branch: string): string | undefined => {
@@ -411,7 +416,8 @@ export async function startFakeGitHub(
       permissions: account.granted ?? account.permissions,
     };
     if (path === "/app") {
-      const { owner, permissions } = account;
+      const { appOwner = account.owner, permissions } = account;
+      const owner = appOwner;
       return asApp({ id: 12345, slug: app.slug, owner, permissions });
     }
     if (path === "/app/installations") {
@@ -448,6 +454,16 @@ export async function startFakeGitHub(
     if (path === "/graphql") {
       return graphql(body.query as string, body.variables as Record<string, unknown>);
     }
+
+    // A repository that was renamed: its old name leads to it.
+    if (account.formerNames.includes(path.slice("/repos/".length))) {
+      return {
+        status: 301,
+        body: { message: "Moved Permanently" },
+        headers: { location: `${url}/api/repositories/1` },
+      };
+    }
+    if (path === "/repositories/1") return { status: 200, body: { full_name: repository } };
 
     const prefix = `/repos/${repository}`;
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return missing;
@@ -505,6 +521,12 @@ export async function startFakeGitHub(
       const found = page(all, at);
       return { ...found, body: { total_count: all.length, workflow_runs: found.body } };
     }
+    if (account.freePrivate && rest.startsWith("/rules/branches/")) {
+      const message =
+        "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+      return { status: 403, body: { message } };
+    }
+
     const branch = rest.match(/^\/(rules\/)?branches\/(.+)$/);
     if (branch) {
       const refused = settings.branchRefused;

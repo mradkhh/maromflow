@@ -5,28 +5,37 @@
  */
 
 import { execFile } from "node:child_process";
-import { createPrivateKey, type KeyObject } from "node:crypto";
+import { createHash, createPrivateKey } from "node:crypto";
 import { accessSync, constants, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs, promisify } from "node:util";
 import { report } from "../doctor/command.ts";
-import { remotes, remoteTarget, TOKEN_FORM } from "../doctor/files.ts";
+import {
+  checkoutCheck,
+  remotes,
+  remoteTarget,
+  TOKEN_MIN,
+  TOKEN_START,
+  tokenForm,
+} from "../doctor/files.ts";
 import {
   type App,
   appClient,
   type Installation,
+  labelCommand,
   notInstalled,
   unreachable,
 } from "../doctor/github.ts";
 import { shellWord } from "../doctor/host.ts";
 import { type Places, places } from "../doctor/options.ts";
-import { show } from "../doctor/result.ts";
+import { type Result, show } from "../doctor/result.ts";
 import { runChecks } from "../doctor/run.ts";
 import { makeFolder, replaceFile } from "../durable.ts";
+import { inert } from "../gate/text.ts";
 import { GitHubError, readPrivateKey } from "../outbox/github.ts";
 import { routerRunning } from "../router/lock.ts";
-import { defaultConfigDir, POLICY_FILE, readPolicy } from "../settings/policy.ts";
+import { defaultConfigDir, POLICY_FILE, readPolicy, settingsPrint } from "../settings/policy.ts";
 import { REPO_CONFIG_FILE } from "../settings/repo-config.ts";
 import { orcaAddRepo, orcaHasRepo, orcaRunning } from "../worker/orca.ts";
 import { sampleConfig } from "./sample.ts";
@@ -72,6 +81,26 @@ const parsed = (content: string): Raw | undefined => {
   }
 };
 
+/** The Policy as it is, with what setup asks about taken from `answers`. */
+function overlay(present: Raw, answers: Raw): Raw {
+  const next: Raw = { ...present };
+  for (const name of ["repository", "tokenFile", "checkout", "owner"]) {
+    if (answers[name] !== undefined) next[name] = answers[name];
+  }
+  const { id, installationId } = object(answers.app);
+  if (id !== undefined) {
+    next.app = {
+      ...object(present.app),
+      id,
+      ...(installationId !== undefined && { installationId }),
+    };
+  }
+  if (answers.stages !== undefined) {
+    next.stages = { ...object(present.stages), ...object(answers.stages) };
+  }
+  return next;
+}
+
 /** Why setup cannot go on now; what was answered is kept. */
 class Stop extends Error {}
 
@@ -81,6 +110,10 @@ interface Setup {
   where: Places;
   /** The Policy as it is to be; fields that setup does not ask about stay. */
   policy: Raw;
+  /** Whether the repository's account is the user's own; none while that was not said. */
+  own?: boolean;
+  /** What the settings were when setup started. */
+  before: string;
   /** Saves the answers so far. */
   keep(): void;
 }
@@ -109,7 +142,7 @@ export async function setupCommand(args: string[], more: Partial<Places> = {}): 
       term?.say(`${error.message} Then run setup again: it goes on.`);
       return 1;
     }
-    process.stderr.write(`maromflow setup: ${(error as Error).message}\n`);
+    process.stderr.write(`maromflow setup: ${inert((error as Error).message)}\n`);
     return 2;
   } finally {
     term?.close();
@@ -125,17 +158,28 @@ async function setup(term: Terminal, configDir: string, where: Places): Promise<
   if (old !== undefined && !present) {
     term.say("The Policy cannot be read as JSON:");
     term.whole(policyFile);
-    const anew = await term.yes("Make a new one? The old one is kept as policy.json.old.");
+    const anew = await term.yes("Make a new one? A copy of the old one is kept beside it.");
     if (!anew) throw new Stop("Repair the file.");
   }
+  // A draft counts only while the Policy is as it was when it was made.
+  const of = createHash("sha256")
+    .update(old ?? "")
+    .digest("hex");
   const draft = parsed(readIfThere(draftFile) ?? "");
-  if (draft) term.say("Going on where the last run stopped.");
+  const going = draft?.policy === of ? object(draft.answers) : undefined;
+  if (going) term.say("Going on where the last run stopped.");
   const state: Setup = {
     term,
     configDir,
     where,
-    policy: structuredClone(draft ?? present ?? {}),
-    keep: () => replaceFile(draftFile, `${JSON.stringify(state.policy, null, 2)}\n`),
+    policy: going ? overlay(present ?? {}, going) : structuredClone(present ?? {}),
+    ...(going && typeof draft?.own === "boolean" && { own: draft.own }),
+    before: settingsPrint(configDir),
+    keep: () =>
+      replaceFile(
+        draftFile,
+        `${JSON.stringify({ policy: of, own: state.own, answers: state.policy }, null, 2)}\n`,
+      ),
   };
 
   const repository = await askRepository(state);
@@ -146,19 +190,25 @@ async function setup(term: Terminal, configDir: string, where: Places): Promise<
   await askModels(state);
 
   term.say();
-  const next = state.policy;
-  const written = await writeAsked(
-    term,
-    policyFile,
-    `${JSON.stringify(next, null, 2)}\n`,
-    (before) => isDeepStrictEqual(parsed(before), next),
-  );
+  // As the file is now: what was added by hand meanwhile stays.
+  const next = overlay(parsed(readIfThere(policyFile) ?? "") ?? {}, state.policy);
+  const written = await writeAsked(term, policyFile, `${JSON.stringify(next, null, 2)}\n`, {
+    same: (before) => isDeepStrictEqual(parsed(before), next),
+  });
   // With an old one kept, there is nothing of the new one to go on from.
   rmSync(draftFile, { force: true });
   if (!written) term.say("What follows uses the old Policy.");
 
   await repoConfigStep(state);
   await serviceStep(state);
+  const changed = settingsPrint(configDir) !== state.before;
+  const served = (await systemctl("is-active", SERVICE)).out === "active";
+  if (changed && !served && (await routerRunning(configDir))) {
+    term.say();
+    term.say(
+      "A Router runs by hand. Restart it (Ctrl-C, then maromflow run) for the new settings.",
+    );
+  }
 
   term.say();
   term.say("Checks:");
@@ -234,7 +284,22 @@ const isKey = (content: string): boolean => {
   }
 };
 
-/** Asks for the App ID and key, then finds the installation through GitHub. */
+/** A path as a phone or a shell gives it: quoted, escaped, or from the home folder. */
+function typedPath(given: string): string {
+  const quoted = given.match(/^(['"])(.*)\1$/)?.[2];
+  const path = quoted ?? given.replace(/\\(.)/g, "$1");
+  return resolve(path.replace(/^~(?=\/|$)/, homedir()));
+}
+
+const readOrNothing = (path: string) => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
+};
+
+/** Asks for the App ID and key, and writes them only once GitHub has taken them together. */
 async function askApp(state: Setup, repository: string): Promise<void> {
   const { term, configDir, where, policy, keep } = state;
   const [owner = ""] = repository.split("/");
@@ -246,6 +311,8 @@ async function askApp(state: Setup, repository: string): Promise<void> {
     const type = await accountType(state, owner);
     let own = true;
     if (type === "User") own = await term.yes(`Is ${owner} your own GitHub account?`, true);
+    // An organization is nobody's own login.
+    state.own = type === "User" && own;
     term.say();
     if (type === "Organization") {
       term.say(`Create the App under ${owner}. You need to be an owner of it, or ask one:`);
@@ -259,7 +326,7 @@ async function askApp(state: Setup, repository: string): Promise<void> {
     }
     term.whole(creationPage(where.webUrl, owner, type));
     term.say("Press Create GitHub App. Then note the App ID, and generate a private key.");
-    if (!own) {
+    if (!own && type === "User") {
       term.say(
         `${owner} sends you the App ID and the key file by a private way, never where others ` +
           "read. Then put it here.",
@@ -268,87 +335,86 @@ async function askApp(state: Setup, repository: string): Promise<void> {
   }
 
   for (;;) {
+    let id: string;
     for (;;) {
-      const id = await term.ask("App ID:", text(app.id));
-      if (/^\d+$/.test(id)) {
-        if (id !== text(app.id)) app.id = Number(id);
-        break;
-      }
+      id = await term.ask("App ID:", text(app.id));
+      if (/^\d+$/.test(id)) break;
       term.say("The App ID is a number.");
     }
+    const { content, source } = await askKey(state, keyFile);
+    const github = appClient(where, repository, {
+      appId: id,
+      installationId: "0",
+      key: createPrivateKey(content),
+    });
+    let found: App | undefined;
+    try {
+      found = await github.asApp<App>("/app");
+    } catch (error) {
+      if (!unreachable(error)) {
+        term.say("GitHub does not take this App ID with this key. Try both again.");
+        continue;
+      }
+      const unsaved = content !== readIfThere(keyFile);
+      if (unsaved && !(await term.yes("GitHub cannot be asked. Save the key without a test?"))) {
+        throw new Stop("Nothing was written. Wait for the network.");
+      }
+    }
+    // Declined: ask again, as the key that stays may not be this ID's.
+    if (!(await writeAsked(term, keyFile, content, { secret: true }))) continue;
+    if (source !== undefined && source !== keyFile) {
+      term.say("You can delete the file you downloaded.");
+    }
+    await ownerOnly(term, keyFile);
+    if (id !== text(app.id)) app.id = Number(id);
     keep();
-    await askKey(state, keyFile);
-    if (await findInstallation(state, repository, keyFile)) return;
+    await findInstallation(state, repository, github, found);
+    return;
   }
 }
 
-async function askKey({ term }: Setup, keyFile: string): Promise<void> {
+/** The key as typed, pasted or kept. Nothing is written here. */
+async function askKey(
+  { term }: Setup,
+  keyFile: string,
+): Promise<{ content: string; source?: string }> {
   for (;;) {
-    const present = isKey(readIfThere(keyFile) ?? "");
+    const kept = readIfThere(keyFile) ?? "";
+    const present = isKey(kept);
     const given = await term.secret(
       `Private key: the path of the .pem file, or paste the key.${present ? " Enter keeps the present one." : ""}`,
       (so) => so.includes("-----BEGIN") && !so.includes("-----END"),
     );
-    if (given === "" && present) break;
+    if (given === "" && present) return { content: kept };
     const pasted = given.includes("-----BEGIN");
-    const source = pasted ? undefined : given && resolve(given.replace(/^~(?=\/)/, homedir()));
+    const source = pasted || given === "" ? undefined : typedPath(given);
     const content = pasted ? `${given}\n` : source ? readOrNothing(source) : "";
-    if (!isKey(content)) {
-      // Never what was typed: it may be the key itself, badly pasted.
-      term.say("That is no private key, and no file that holds one.");
-      continue;
+    if (isKey(content)) {
+      term.say(pasted ? "Got the key." : "Read the key from the file.");
+      return { content, ...(source !== undefined && { source }) };
     }
-    term.say(pasted ? "Got the key." : "Read the key from the file.");
-    if (!(await writeAsked(term, keyFile, content))) break;
-    if (source && source !== keyFile) term.say("You can delete the file you downloaded.");
-    break;
+    // Never what was typed: it may be the key itself, badly pasted.
+    term.say("That is no private key, and no file that holds one.");
   }
-  await ownerOnly(term, keyFile);
 }
 
-const readOrNothing = (path: string) => {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return "";
-  }
-};
-
-/** False when the App ID and key are to be asked again. */
 async function findInstallation(
-  { term, where, policy, keep }: Setup,
+  { term, where, policy, keep, own }: Setup,
   repository: string,
-  keyFile: string,
-): Promise<boolean> {
+  github: ReturnType<typeof appClient>,
+  found: App | undefined,
+): Promise<void> {
   const app = object(policy.app);
   policy.app = app;
-  let key: KeyObject;
-  try {
-    key = readPrivateKey(keyFile);
-  } catch (error) {
-    throw new Stop(`${(error as Error).message}.`);
-  }
-  const github = appClient(where, repository, {
-    appId: String(app.id),
-    installationId: "0",
-    key,
-  });
+  const [owner = "", name = ""] = repository.split("/");
   const away = () => {
-    if (app.installationId !== undefined) {
-      term.say("GitHub cannot be reached: the installation is taken as it was.");
-      return true;
+    if (app.installationId === undefined) {
+      throw new Stop("GitHub cannot be reached. Wait for the network.");
     }
-    throw new Stop("GitHub cannot be reached. Wait for the network.");
+    term.say("GitHub cannot be reached: the installation is taken as it was.");
   };
+  if (!found) return away();
   for (;;) {
-    let found: App;
-    try {
-      found = await github.asApp<App>("/app");
-    } catch (error) {
-      if (unreachable(error)) return away();
-      term.say("GitHub does not take this App ID with this key. Try both again.");
-      return false;
-    }
     try {
       const installation = await github.asApp<Installation>(`${github.repoPath}/installation`);
       if (text(app.installationId) !== String(installation.id)) {
@@ -356,12 +422,27 @@ async function findInstallation(
       }
       keep();
       term.say("The App is installed on the repository.");
-      return true;
+      return;
     } catch (error) {
       if (!(error instanceof GitHubError && error.status === 404)) return away();
     }
+    let why: Result;
+    try {
+      why = await notInstalled(github, found, repository, where.webUrl);
+    } catch {
+      return away();
+    }
     term.say();
-    term.whole(show(await notInstalled(github, found, repository, where.webUrl)));
+    term.whole(show(why));
+    if (own === false) {
+      term.say();
+      term.say(`Only ${owner} can install it. Send them this:`);
+      term.whole(
+        `Please install the GitHub App "${found.slug}" for ${repository}: open ` +
+          `${where.webUrl}/apps/${found.slug}/installations/new, choose "Only select ` +
+          `repositories", pick ${name}, and press Install.`,
+      );
+    }
     const answer = await term.ask("Press Enter when it is installed (q: leave for now).");
     if (answer.toLowerCase() === "q") throw new Stop("Install the App.");
   }
@@ -371,20 +452,29 @@ async function askToken({ term, configDir, policy, keep }: Setup): Promise<void>
   const tokenFile = text(policy.tokenFile) ?? "claude-token";
   const path = inConfig(configDir, tokenFile);
   for (;;) {
-    const present = TOKEN_FORM.test((readIfThere(path) ?? "").trim());
+    const form = tokenForm(readIfThere(path) ?? "");
+    const present = form === "right" || form === "unknown";
     const given = await term.secret(
       "Claude token: run `claude setup-token` in another terminal, and paste the token here." +
         (present ? " Enter keeps the present one." : ""),
+      // One that a screen cut into parts is read on, until an empty line.
+      (so) => {
+        const joined = so.replace(/\s+/g, "");
+        return TOKEN_START.test(joined) && joined.length < TOKEN_MIN && !/\n\s*$/.test(so);
+      },
     );
     if (given === "" && present) break;
-    // A narrow screen may have cut it into lines.
     const token = given.replace(/\s+/g, "");
-    if (!TOKEN_FORM.test(token)) {
-      term.say("That is not a token of `claude setup-token`: it starts with sk-ant-oat.");
+    const typed = tokenForm(token);
+    if (typed === "empty") continue;
+    if (typed === "cut") {
+      term.say("The token looks cut off. Paste it again, whole.");
       continue;
     }
+    const strange = "That does not look like a token of `claude setup-token`. Keep it anyway?";
+    if (typed === "unknown" && !(await term.yes(strange))) continue;
     term.say("Got the token.");
-    await writeAsked(term, path, `${token}\n`);
+    await writeAsked(term, path, `${token}\n`, { secret: true });
     break;
   }
   await ownerOnly(term, path);
@@ -392,14 +482,42 @@ async function askToken({ term, configDir, policy, keep }: Setup): Promise<void>
   keep();
 }
 
+/** The App as the answers so far give it, when its key can be used. */
+function appKey(configDir: string, where: Places, policy: Raw) {
+  const app = object(policy.app);
+  try {
+    const key = readPrivateKey(inConfig(configDir, text(app.keyFile) ?? "github-app.pem"));
+    return appClient(where, String(policy.repository), {
+      appId: String(app.id),
+      installationId: String(app.installationId),
+      key,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 async function askCheckout(
   { term, configDir, where, policy, keep }: Setup,
   repository: string,
 ): Promise<void> {
-  const isClone = async (folder: string) =>
-    (await remotes(folder))?.some((url) => remoteTarget(url).path === repository.toLowerCase()) ??
-    false;
-  const here = (await isClone(process.cwd())) ? process.cwd() : undefined;
+  const github = appKey(configDir, where, policy);
+  /** What keeps `folder` from being the checkout, by the check that `doctor` makes. */
+  const wrong = async (folder: string) => {
+    const check = await checkoutCheck(
+      where,
+      { checkout: folder, repository },
+      github && ((name) => github.movedTo(name)),
+    );
+    if (check.state === "ok") return undefined;
+    if (check.state === "warning") term.whole(show(check));
+    return check.state === "problem" ? check : undefined;
+  };
+  const here = (await remotes(process.cwd()))?.some(
+    ({ url }) => remoteTarget(url).path === repository.toLowerCase(),
+  )
+    ? process.cwd()
+    : undefined;
   let folder: string;
   for (;;) {
     const given = await term.ask(
@@ -409,7 +527,7 @@ async function askCheckout(
     // The Policy's own path starts at the config folder, a typed one where setup runs.
     const asIs = given.startsWith("~/") || given === text(policy.checkout);
     folder = inConfig(configDir, asIs ? given : resolve(given));
-    if (given !== "" && (await isClone(folder))) {
+    if (given !== "" && !(await wrong(folder))) {
       policy.checkout = asIs ? given : folder;
       break;
     }
@@ -437,12 +555,13 @@ async function askCheckout(
   }
 }
 
-async function askOwner({ term, policy, keep }: Setup, repository: string): Promise<void> {
+async function askOwner({ term, policy, keep, own }: Setup, repository: string): Promise<void> {
   const [owner] = repository.split("/");
   for (;;) {
+    // The repository's account is offered only when the user said that it is their own.
     const given = await term.ask(
       "Your GitHub login (your comments are instructions):",
-      text(policy.owner) ?? owner,
+      text(policy.owner) ?? (own ? owner : undefined),
     );
     if (/^[A-Za-z0-9-]+$/.test(given)) {
       policy.owner = given;
@@ -536,7 +655,7 @@ async function repoConfigStep({ term, configDir, where }: Setup): Promise<void> 
     if (!(error instanceof GitHubError && error.status === 404)) return;
     term.say();
     term.say(`The repository has no label "${entry}". Create it:`);
-    term.whole(`gh label create ${shellWord(entry)} -R ${repository}`);
+    term.whole(labelCommand(entry, repository));
     term.whole(`${where.webUrl}/${repository}/labels`);
   }
 }
@@ -573,7 +692,7 @@ function servicePath(where: Places): { path: string[]; missing: string[] } {
   return { path: [...new Set([...found, "/usr/local/bin", "/usr/bin", "/bin"])], missing };
 }
 
-async function serviceStep({ term, configDir, where }: Setup): Promise<void> {
+async function serviceStep({ term, configDir, where, before }: Setup): Promise<void> {
   term.say();
   const byHand = () => {
     term.say("Run the Router by hand with:");
@@ -621,7 +740,10 @@ async function serviceStep({ term, configDir, where }: Setup): Promise<void> {
     await run("Start it at each login?", "enable", SERVICE);
   }
   if ((await systemctl("is-active", SERVICE)).out === "active") {
-    if (old !== unit) await run("The service runs. Restart it now?", "restart", SERVICE);
+    // It holds the Policy and the key since its start.
+    if (old !== unit || settingsPrint(configDir) !== before) {
+      await run("The service runs. Restart it now?", "restart", SERVICE);
+    }
   } else if (await routerRunning(configDir)) {
     term.say("A Router runs by hand. Stop it (Ctrl-C), then start the service with:");
     term.whole(`systemctl --user start ${SERVICE}`);

@@ -12,13 +12,13 @@ import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { answers } from "../doctor/host.ts";
 import { type Places, places } from "../doctor/options.ts";
-import { blocks, show } from "../doctor/result.ts";
+import { blocks, problem, type Result, show } from "../doctor/result.ts";
 import { runChecks } from "../doctor/run.ts";
 import { readAnswer } from "../gate/answer.ts";
 import { removeDrafts } from "../gate/drafts.ts";
 import { createGitHubClient, GitHubError, readPrivateKey } from "../outbox/github.ts";
 import { createOutbox } from "../outbox/index.ts";
-import { type AgentName, readPolicy } from "../settings/policy.ts";
+import { type AgentName, readPolicy, settingsPrint } from "../settings/policy.ts";
 import type { RepoConfig } from "../settings/repo-config.ts";
 import { type Agent, claudeAgent, claudeLocalAgent } from "../worker/agent.ts";
 import { orcaRunning } from "../worker/orca.ts";
@@ -37,7 +37,7 @@ import { dropFolders } from "./folders.ts";
 import { closeGate, keepTerminal, resume } from "./gate.ts";
 import { advanceJob, type Turn } from "./job.ts";
 import { record } from "./ledger.ts";
-import { lockRouter } from "./lock.ts";
+import { lockRouter, SecondRouter } from "./lock.ts";
 import { closeNotice } from "./notice.ts";
 import { createPace } from "./pace.ts";
 import { rebuild } from "./rebuild.ts";
@@ -114,39 +114,53 @@ export async function runRouter(options: RouterOptions): Promise<void> {
   const clock = options.clock ?? systemClock;
   const agent = options.agent ?? claudeAgent();
   const orcaBin = options.orcaBin ?? process.env.ORCA_CLI_COMMAND ?? "orca";
-  const policy = readPolicy(configDir);
-  const local =
-    policy.claudeLocal && claudeLocalAgent({ ...policy.claudeLocal, ...options.localProgram });
-  const agents: StageContext["agents"] = {
-    claude: agent,
-    ...(local && { "claude-local": local }),
-  };
   const apiUrl = options.apiUrl ?? "https://api.github.com";
   const gitUrl = options.gitUrl ?? "https://github.com";
-  // Checks the URLs and the App's key before anything is sent anywhere.
-  const outbox = createOutbox({
-    ...policy.app,
-    repository: policy.repository,
-    owner: policy.owner,
-    apiUrl,
-    gitUrl,
-  });
-  const [owner = "", name = ""] = policy.repository.split("/");
-  const github = createGitHubClient(
-    apiUrl,
-    { ...policy.app, key: readPrivateKey(policy.app.keyFile) },
-    { owner, name },
-    {
-      contents: "read",
-      issues: "read",
-      pull_requests: "read",
-      // CI of the pull requests, and the logs of what failed.
-      actions: "read",
-      checks: "read",
-      statuses: "read",
-    },
-  );
-  const base = baseBranches(github, policy.checkout, `${gitUrl}/${policy.repository}.git`);
+  // A Policy that cannot be read or is invalid ends the start. What it names may be repaired
+  // while the Router waits.
+  let policy = readPolicy(configDir, { files: false });
+  let agents: StageContext["agents"];
+  let outbox: ReturnType<typeof createOutbox>;
+  let github: ReturnType<typeof createGitHubClient>;
+  let base: ReturnType<typeof baseBranches>;
+  /** The print of the settings that are held; none until they could be used. */
+  let loaded: string | undefined;
+
+  /** Reads all that is held of the settings. Throws, and changes nothing, when they cannot be used. */
+  function load(): void {
+    const print = settingsPrint(configDir);
+    const next = readPolicy(configDir);
+    const local =
+      next.claudeLocal && claudeLocalAgent({ ...next.claudeLocal, ...options.localProgram });
+    // Checks the URLs and the App's key before anything is sent anywhere.
+    const made = createOutbox({
+      ...next.app,
+      repository: next.repository,
+      owner: next.owner,
+      apiUrl,
+      gitUrl,
+    });
+    const [owner = "", name = ""] = next.repository.split("/");
+    github = createGitHubClient(
+      apiUrl,
+      { ...next.app, key: readPrivateKey(next.app.keyFile) },
+      { owner, name },
+      {
+        contents: "read",
+        issues: "read",
+        pull_requests: "read",
+        // CI of the pull requests, and the logs of what failed.
+        actions: "read",
+        checks: "read",
+        statuses: "read",
+      },
+    );
+    policy = next;
+    outbox = made;
+    agents = { claude: agent, ...(local && { "claude-local": local }) };
+    base = baseBranches(github, next.checkout, `${gitUrl}/${next.repository}.git`);
+    loaded = print;
+  }
   const where =
     options.checks === false
       ? undefined
@@ -586,16 +600,28 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     );
   }
 
+  // What the settings give is read when it is used: a Worker that is watched over a change of them
+  // ends with the new ones.
   const contextOf = (job: JobState, issue: ListedIssue, config: RepoConfig) => ({
     configDir,
-    policy,
+    get policy() {
+      return policy;
+    },
     config,
     readConfig: repoConfig,
-    github,
-    base,
-    outbox: jobOutbox(job),
+    get github() {
+      return github;
+    },
+    get base() {
+      return base;
+    },
+    get outbox() {
+      return jobOutbox(job);
+    },
     issue,
-    agents,
+    get agents() {
+      return agents;
+    },
     worktrees,
     orcaBin,
     workerPollMs: options.workerPollMs,
@@ -603,7 +629,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     signal,
     log,
     now: () => clock.now(),
-    onStatus: () => {},
+    onStatus: (_text: string) => {},
   });
 
   /** Said once, not for every attempt. */
@@ -672,8 +698,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     const { agent, end } = entry;
     const url = policy.claudeLocal?.url ?? "";
     const serverDown = async () => agent === "claude-local" && !(await answers(url));
-    const context = {
-      ...contextOf(job, issue, config),
+    // Not spread: that would fix what the settings give.
+    const context = Object.assign(contextOf(job, issue, config), {
       signal: AbortSignal.any([signal, end.signal]),
       ...more,
       ...(agent === "claude" && {
@@ -682,7 +708,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
           if (pace.read(text)) wake.abort();
         },
       }),
-    };
+    });
     entry.done = advanceJob(context, job, clock, turn({ run: true, serverDown }))
       .then(
         (result) => {
@@ -775,27 +801,90 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     });
   }
 
-  /** Runs the checks of `doctor`; says once what stands in the way, and once that it is gone. */
+  /** Says, once for each change of it, why no Stage starts. */
+  function sayBlocked(results: Result[]): void {
+    // Problems first: what is only not checked often hangs on them.
+    const problems = results.filter(({ state }) => state === "problem");
+    const shown = problems.length > 0 ? problems : results;
+    note("checks", `no Stage starts while this is so:\n${shown.map(show).join("\n")}`);
+    saveBlocked(configDir, shown);
+  }
+
+  const checks = async () =>
+    where ? await runChecks(configDir, where, { service: false }) : ([] as Result[]);
+
+  /** Runs the checks of `doctor`, and takes up what was changed while the Router waited. */
   async function check(): Promise<void> {
     if (!where) return;
-    const results = await runChecks(configDir, where, { service: false });
+    const results = await checks();
+    if (settingsPrint(configDir) !== loaded) {
+      // What is now read is checked in turn.
+      if (await reload()) return check();
+      return unusable();
+    }
     if (!warned) {
       for (const one of results) if (one.state === "warning") log(show(one));
       warned = true;
     }
     const wrong = results.filter(blocks);
-    if (wrong.length === 0) {
-      if (said.has("checks")) log("the checks pass; going on");
-      said.delete("checks");
-      cleared = true;
-      dropBlocked(configDir);
-      return;
+    if (wrong.length > 0) return sayBlocked(wrong);
+    if (said.has("checks")) log("the checks pass; going on");
+    said.delete("checks");
+    cleared = true;
+    dropBlocked(configDir);
+  }
+
+  /** Why the settings could last not be used. */
+  let refused = "";
+
+  async function unusable(): Promise<void> {
+    const wrong = (await checks()).filter(blocks);
+    const own = problem(refused, "Repair it: the Router goes on by itself.");
+    sayBlocked(wrong.length > 0 ? wrong : [own]);
+  }
+
+  let unlock: (() => void) | undefined;
+  let lockedFor = "";
+
+  /** The locks of the checkout and the repository that the settings name now. */
+  async function lock(): Promise<void> {
+    const target = [policy.checkout, policy.repository, existsSync(policy.checkout)].join("\0");
+    if (target === lockedFor) return;
+    unlock?.();
+    unlock = undefined;
+    lockedFor = "";
+    unlock = await lockRouter(configDir, policy.checkout, {
+      api: apiUrl,
+      repository: policy.repository,
+    });
+    lockedFor = target;
+  }
+
+  let pace: ReturnType<typeof createPace>;
+
+  /**
+   * Takes up the settings as they are now, in place of any held before. The Stages that run, and
+   * the Workers still to be taken up, stay. False when they cannot be used.
+   */
+  async function reload(): Promise<boolean> {
+    try {
+      load();
+    } catch (error) {
+      refused = explain(error);
+      return false;
     }
-    // Problems first: what is only not checked often hangs on them.
-    const problems = wrong.filter(({ state }) => state === "problem");
-    const shown = problems.length > 0 ? problems : wrong;
-    note("checks", `no Stage starts while this is so:\n${shown.map(show).join("\n")}`);
-    saveBlocked(configDir, shown);
+    await lock();
+    pace = createPace({
+      configDir,
+      limits: policy.limits,
+      limitWaitMs: policy.limitWaitMs,
+      now: () => clock.now(),
+      log,
+    });
+    entryLabel = undefined;
+    for (const known of [untraced, missed, parked]) known.clear();
+    log(`watching ${policy.repository} every ${policy.pollMs / 1000} s`);
+    return true;
   }
 
   /** One poll: what needs no Stage is done, and then the free slots are filled. */
@@ -814,17 +903,27 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     // Before GitHub is asked anything, which a limit may refuse for a long time.
     await forEach(readable(localJobs()), showGate);
     pace.stop();
-    if (!cleared && watch) await check();
+    if (!cleared && watch) {
+      // Whatever goes wrong here, the Jobs that are under way are still looked after.
+      try {
+        await check();
+      } catch (error) {
+        if (error instanceof SecondRouter || isRateLimit(error)) throw error;
+        note("check", `the checks could not be made: ${explain(error)}`);
+      }
+    }
     if (cleared) return work(watch);
-    // Workers that an earlier Router started are watched on, whatever is wrong.
+    // Workers of an earlier Router are watched on as far as GitHub and the Repo config can be
+    // read; else they are taken up after the repair. Their own time limit holds meanwhile.
     try {
       if ([...running.values()].some(({ resume }) => resume !== undefined)) {
         await takeUp(await repoConfig(), []);
       }
       await work(watch);
     } catch (error) {
-      // What is wrong has been said already.
       if (isRateLimit(error)) throw error;
+      // The checks may not explain it.
+      note("blocked", explain(error));
     }
   }
 
@@ -936,23 +1035,12 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     }
   }
 
-  const unlock = await lockRouter(configDir, policy.checkout, {
-    api: apiUrl,
-    repository: policy.repository,
-  });
+  // Before anything is looked at: a second Router ends here.
+  await lock();
   let watching: NodeJS.Timeout | undefined;
-  let pace: ReturnType<typeof createPace>;
   try {
-    pace = createPace({
-      configDir,
-      limits: policy.limits,
-      limitWaitMs: policy.limitWaitMs,
-      now: () => clock.now(),
-      log,
-    });
     // Of a Router that was killed.
     dropBlocked(configDir);
-    log(`watching ${policy.repository} every ${policy.pollMs / 1000} s`);
     watching = setInterval(watchStops, STOP_CHECK_MS);
     let next = 0;
     let full = true;
@@ -960,6 +1048,15 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       wake = new AbortController();
       if (full) stuck.clear();
       await takeStops();
+      // Nothing can be done yet: the key, the token file or the checkout is not there to use.
+      if (loaded === undefined && !(await reload())) {
+        await unusable();
+        if (!wake.signal.aborted) {
+          const until = AbortSignal.any([signal, wake.signal]);
+          await clock.sleep(policy.pollMs, until, false);
+        }
+        continue;
+      }
       const now = clock.now();
       if (now < heldUntil) {
         // No answer and no ended Stage cuts this short.
@@ -976,6 +1073,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         await poll(full);
         said.delete("error");
       } catch (error) {
+        if (error instanceof SecondRouter) throw error;
         holdAll(error);
         continue;
       }
@@ -991,6 +1089,6 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     await Promise.all([...running.values()].map(({ resume }) => resume && killStage(resume)));
     dropBlocked(configDir);
     log("stopped");
-    unlock();
+    unlock?.();
   }
 }

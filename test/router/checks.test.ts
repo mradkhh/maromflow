@@ -3,32 +3,10 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, test } from "vitest";
 import { TOKEN } from "../doctor/world.ts";
-import { hostGit } from "../fake-github/server.ts";
-import { ENTRY, removeWorlds, until, type World, world } from "./world.ts";
+import { checked, MINUTES, token } from "./checked.ts";
+import { removeWorlds, until, type World } from "./world.ts";
 
 afterAll(removeWorlds);
-
-const MINUTES = 60_000;
-
-/** A world whose Router runs the checks, and in which nothing is wrong but the token. */
-async function checked() {
-  const tools: { claudeBin: string; toolDirs: string[] } = { claudeBin: "", toolDirs: [] };
-  const w = await world({ checks: tools });
-  // Filled in before the first Router starts: the world's folders are made by then.
-  const version = join(w.root, "claude-version");
-  writeFileSync(version, "#!/bin/sh\necho 2.1.300\n", { mode: 0o755 });
-  for (const tool of ["bwrap", "socat", "rg"]) {
-    writeFileSync(join(w.root, tool), "#!/bin/sh\n", { mode: 0o755 });
-  }
-  Object.assign(tools, { claudeBin: version, toolDirs: [w.root] });
-  const url = `${w.github.url}/${w.github.repository}.git`;
-  hostGit(w.checkout, "remote", "set-url", "origin", url);
-  w.github.repoLabels.add(ENTRY);
-  return w;
-}
-
-const token = (w: World, content: string) =>
-  writeFileSync(join(w.configDir, "claude-token"), `${content}\n`);
 
 const status = async (w: World) => (await w.cli("status")).out;
 
@@ -41,7 +19,7 @@ describe.concurrent("the checks at the Router's start", () => {
     expect(w.started()).toBe(0);
     expect(w.worktreeCreations()).toEqual([]);
     expect(await status(w)).toContain("No Stage starts while this is so:");
-    expect((await status(w)).replace(/\s+/g, " ")).toContain("claude setup-token");
+    expect((await status(w)).replace(/\s+/g, " ")).toContain("is cut off. Paste it again");
     // It does not end, checks again at each poll, and says it once.
     await router.tick(2 * MINUTES);
     await router.tick(2 * MINUTES);
@@ -89,7 +67,7 @@ echo '{"status":"done","summary":"Did it."}' > "$RESULT"`);
       first.kill("SIGKILL");
       await first.exited;
 
-      token(w, "no token");
+      token(w, "sk-ant-oat01-short");
       // A new Job, which is not to start.
       w.ticket(2);
       const router = w.start();
