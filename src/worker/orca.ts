@@ -46,6 +46,19 @@ export async function orcaRuntime(bin: string): Promise<string | undefined> {
   return (await status(bin))?.runtime;
 }
 
+/** Whether the checkout was added to Orca; none while Orca does not say. */
+export async function orcaHasRepo(bin: string, path: string): Promise<boolean | undefined> {
+  const reply = await orca(bin, ["repo", "show", "--repo", `path:${path}`]).catch(() => undefined);
+  if (reply?.ok) return true;
+  return reply?.error?.code === "repo_not_found" ? false : undefined;
+}
+
+/** Adds the folder to Orca. */
+export async function orcaAddRepo(bin: string, path: string): Promise<boolean> {
+  const reply = await orca(bin, ["repo", "add", "--path", path]).catch(() => undefined);
+  return reply?.ok === true;
+}
+
 /**
  * A new Orca worktree on a new branch from `base`. No setup command of the repository runs: it
  * would run on the host, outside the sandbox.

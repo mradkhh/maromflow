@@ -711,7 +711,6 @@ END`);
   test.each([
     [{ stages: { build: {} } }, '"stages.build.model" must be a non-empty string'],
     [{ limits: { pollSecond: 1 } }, '"limits.pollSecond" is not a known field'],
-    [{ tokenFile: "none" }, '"tokenFile" must be a file'],
     [{ limits: { pollSeconds: 3_000_000 } }, '"limits.pollSeconds" is too large'],
   ])("refuses a wrong Policy and names the field: %j", async (policy, message) => {
     const w = await world({ policy });

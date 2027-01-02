@@ -44,6 +44,14 @@ if (closed) {
   reply({ ok: false, error: { code: "runtime_unavailable" } });
   process.exit(1);
 }
+// A file `no-repo`: the checkout was not added to Orca.
+if (group === "repo") {
+  const unknown = join(dir, "no-repo");
+  if (sub === "add") rmSync(unknown, { force: true });
+  const ok = !existsSync(unknown);
+  reply(ok ? { ok, result: {} } : { ok, error: { code: "repo_not_found" } });
+  process.exit(ok ? 0 : 1);
+}
 // Orca closes just as a Stage asks for its terminal.
 if (sub === "create" && group === "terminal" && existsSync(join(dir, "close-on-create"))) {
   rmSync(join(dir, "close-on-create"));

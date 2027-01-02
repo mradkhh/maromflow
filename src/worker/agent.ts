@@ -57,7 +57,8 @@ export interface Agent {
   prepare(stage: AgentStage): AgentLaunch;
 }
 
-function findProgram(name: string): string {
+/** Where `name` is, links followed. Throws when it is not on PATH. */
+export function findProgram(name: string): string {
   if (name.includes("/")) return realpathSync(resolve(name));
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     try {

@@ -9,6 +9,7 @@ import { parseArgs } from "node:util";
 import { kindName, plain, STAGE_TITLES, wrap } from "../gate/text.ts";
 import { defaultConfigDir } from "../settings/policy.ts";
 import { WORKER_STAGES } from "../settings/repo-config.ts";
+import { readBlocked } from "./blocked.ts";
 import { routerRunning } from "./lock.ts";
 import { PACE_FILE } from "./pace.ts";
 import { type JobState, jobNumbers, readJob } from "./state.ts";
@@ -66,8 +67,13 @@ async function report(configDir: string, now: number): Promise<string> {
   const running = await routerRunning(configDir);
   const pace = paceStop(configDir, now);
   const head = [`Router: ${running ? "running" : "not running"}`];
+  if (!running) head.push("If it should run: maromflow doctor");
   if (pace) {
     head.push(wrap(`Pace stop: ${plain(pace.reason, 200)}`), `until ${when(pace.until)}`);
+  }
+  const blocked = running ? readBlocked(configDir) : [];
+  if (blocked.length > 0) {
+    head.push("No Stage starts while this is so:", ...blocked.map((one) => plain(one, 1000)));
   }
   const jobs: string[] = [];
   for (const number of jobNumbers(configDir)) {

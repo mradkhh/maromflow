@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { resolve } from "node:path";
 import { git } from "../outbox/git.ts";
+
+/** The one start that a wait cannot mend. */
+export class SecondRouter extends Error {}
 
 /**
  * One Router per config folder, one per repository of a checkout and one per repository on GitHub,
@@ -35,7 +38,8 @@ export async function lockRouter(
     const common = await git(["-C", checkout, "rev-parse", "--git-common-dir"]);
     const folder = common.code === 0 ? resolve(checkout, common.stdout.trim()) : checkout;
     const where = `on the checkout ${checkout}, with another config folder`;
-    await lock("checkout", realpathSync(folder), where);
+    // One that is not there yet is locked by its name.
+    await lock("checkout", existsSync(folder) ? realpathSync(folder) : folder, where);
     const repository = `${target.api.replace(/\/+$/, "")}/${target.repository}`.toLowerCase();
     await lock("repository", repository, `for ${target.repository}, with another config folder`);
     return release;
@@ -51,7 +55,7 @@ async function take(path: string, held: string) {
   server.unref();
   await new Promise<void>((resolve, reject) => {
     server.once("error", (error: NodeJS.ErrnoException) => {
-      reject(error.code === "EADDRINUSE" ? new Error(held) : error);
+      reject(error.code === "EADDRINUSE" ? new SecondRouter(held) : error);
     });
     server.listen(path, resolve);
   });

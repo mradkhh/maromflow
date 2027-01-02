@@ -257,6 +257,29 @@ export async function startFakeGitHub(
   /** Stalled connections the client has not yet closed. */
   const stalled = new Set<IncomingMessage>();
 
+  /** The App and its installation, as `doctor` and `setup` see them. */
+  const account = {
+    owner: { login: repository.split("/")[0] as string, type: "User" },
+    permissions: {
+      contents: "write",
+      pull_requests: "write",
+      issues: "write",
+      actions: "read",
+      checks: "read",
+      statuses: "read",
+      metadata: "read",
+    } as Record<string, string>,
+    /** The account of the App, when it is not the repository's. */
+    appOwner: undefined as { login: string; type: string } | undefined,
+    /** What the installation has, when it differs from what the App asks for. */
+    granted: undefined as Record<string, string> | undefined,
+    /** "no": not on the account. "not-selected": on the account, without this repository. */
+    installed: "yes" as "yes" | "no" | "not-selected",
+    formerNames: [] as string[],
+    /** A private repository of a free plan: GitHub refuses what only paid plans have. */
+    freePrivate: false,
+  };
+
   const branchHead = (branch: string): string | undefined => {
     try {
       return hostGit(bare, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`);
@@ -375,8 +398,33 @@ export async function startFakeGitHub(
     const missing: Answer = { status: 404, body: { message: "Not Found" } };
     const denied: Answer = { status: 401, body: { message: "Bad credentials" } };
 
+    const user = path.match(/^\/users\/([^/]+)$/);
+    if (user) {
+      const login = decodeURIComponent(user[1] as string);
+      const type = login === account.owner.login ? account.owner.type : "User";
+      return { status: 200, body: { login, type } };
+    }
+    const asApp = (body: unknown): Answer =>
+      !validJwt(bearer) ? denied : body === undefined ? missing : { status: 200, body };
+    // `outage` reaches what is asked as the App, too.
+    if (path.startsWith("/app") && settings.outage?.matches?.(`${method} ${path}`, body)) {
+      return { status: settings.outage.status, body: { message: "unavailable" } };
+    }
+    const on = {
+      id: Number(app.installationId),
+      account: account.owner,
+      permissions: account.granted ?? account.permissions,
+    };
     if (path === "/app") {
-      return validJwt(bearer) ? { status: 200, body: { id: 12345, slug: app.slug } } : denied;
+      const { appOwner = account.owner, permissions } = account;
+      const owner = appOwner;
+      return asApp({ id: 12345, slug: app.slug, owner, permissions });
+    }
+    if (path === "/app/installations") {
+      return asApp(account.installed === "no" ? [] : [on]);
+    }
+    if (path === `/repos/${repository}/installation`) {
+      return asApp(account.installed === "yes" ? on : undefined);
     }
     if (path === `/app/installations/${app.installationId}/access_tokens`) {
       if (!validJwt(bearer)) return denied;
@@ -407,11 +455,33 @@ export async function startFakeGitHub(
       return graphql(body.query as string, body.variables as Record<string, unknown>);
     }
 
+    // A repository that was renamed: its old name leads to it.
+    if (account.formerNames.includes(path.slice("/repos/".length))) {
+      return {
+        status: 301,
+        body: { message: "Moved Permanently" },
+        headers: { location: `${url}/api/repositories/1` },
+      };
+    }
+    if (path === "/repositories/1") return { status: 200, body: { full_name: repository } };
+
     const prefix = `/repos/${repository}`;
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return missing;
     const rest = path.slice(prefix.length);
 
     if (rest === "") return { status: 200, body: { default_branch: defaultBranch } };
+
+    const contents = rest.match(/^\/contents\/(.+)$/);
+    if (contents && method === "GET") {
+      const ref = at.searchParams.get("ref") ?? defaultBranch;
+      try {
+        const file = `refs/heads/${ref}:${decodeURIComponent(contents[1] as string)}`;
+        const content = hostGit(bare, "cat-file", "blob", file);
+        return { status: 200, body: { content: Buffer.from(content).toString("base64") } };
+      } catch {
+        return missing;
+      }
+    }
 
     const permission = rest.match(/^\/collaborators\/([^/]+)\/permission$/);
     if (permission) {
@@ -451,6 +521,12 @@ export async function startFakeGitHub(
       const found = page(all, at);
       return { ...found, body: { total_count: all.length, workflow_runs: found.body } };
     }
+    if (account.freePrivate && rest.startsWith("/rules/branches/")) {
+      const message =
+        "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+      return { status: 403, body: { message } };
+    }
+
     const branch = rest.match(/^\/(rules\/)?branches\/(.+)$/);
     if (branch) {
       const refused = settings.branchRefused;
@@ -1088,6 +1164,7 @@ export async function startFakeGitHub(
     bot,
     settings,
     writes,
+    account,
     requests,
     tokens,
     tokenRequests,

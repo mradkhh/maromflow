@@ -8,6 +8,25 @@ import { serial } from "./serial.ts";
 /** A ref of maromflow's own, so that no branch and no remote of the human's is moved. */
 export const baseRef = (branch: string) => `refs/maromflow/base/${branch}`;
 
+/**
+ * The Repo config that counts: the one on the base branch it names. The default branch says where
+ * to look.
+ */
+export async function followBase(
+  defaultBranch: string,
+  configOn: (branch: string) => Promise<RepoConfig>,
+): Promise<RepoConfig> {
+  const first = await configOn(defaultBranch);
+  if (first.baseBranch === defaultBranch) return first;
+  const config = await configOn(first.baseBranch);
+  if (config.baseBranch !== first.baseBranch) {
+    throw new SettingsError(
+      `${REPO_CONFIG_FILE} on ${first.baseBranch}: "baseBranch" must be "${first.baseBranch}"`,
+    );
+  }
+  return config;
+}
+
 export function baseBranches(github: GitHubClient, checkout: string, url: string) {
   /** Two fetches into one ref at once fail on git's lock, so they take turns. */
   const turns = new Map<string, ReturnType<typeof serial>>();
@@ -85,21 +104,9 @@ export function baseBranches(github: GitHubClient, checkout: string, url: string
     return parseRepoConfig(read.stdout, branch);
   }
 
-  /**
-   * The Repo config that counts: the one on the base branch it names. The default branch says
-   * where to look.
-   */
   async function repoConfig(): Promise<RepoConfig> {
     const repo = await github.poll<{ default_branch: string }>(github.repoPath);
-    const first = await configOn(repo.default_branch);
-    if (first.baseBranch === repo.default_branch) return first;
-    const config = await configOn(first.baseBranch);
-    if (config.baseBranch !== first.baseBranch) {
-      throw new SettingsError(
-        `${REPO_CONFIG_FILE} on ${first.baseBranch}: "baseBranch" must be "${first.baseBranch}"`,
-      );
-    }
-    return config;
+    return followBase(repo.default_branch, configOn);
   }
 
   return { fetchBranch, fetchPull, repoConfig };

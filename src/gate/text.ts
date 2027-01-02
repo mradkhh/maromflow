@@ -42,17 +42,20 @@ const KINDS = {
 
 export const kindName = (gate: Gate) => KINDS[gate.kind].name;
 
-/** `text` without anything a terminal acts on. Of a long one the start or the end is kept. */
-export function plain(text: string, max: number, keep: "start" | "end" = "start"): string {
-  // Cut first: stripping takes time that grows with the square of some hostile input.
-  const cut = keep === "start" ? text.slice(0, max) : text.slice(-max);
-  const clean = stripVTControlCharacters(cut)
+/** `text` with nothing left that a terminal acts on; only its line breaks stay. */
+export const inert = (text: string) =>
+  stripVTControlCharacters(text)
     .replace(/\r\n?|[\u2028\u2029]/g, "\n")
     .replaceAll("\t", "  ")
     // Controls, and the invisible characters that turn text around.
     .replace(/(?!\n)[\p{Cc}\p{Cf}]/gu, "")
-    .toWellFormed()
-    .trim();
+    .toWellFormed();
+
+/** `text` without anything a terminal acts on. Of a long one the start or the end is kept. */
+export function plain(text: string, max: number, keep: "start" | "end" = "start"): string {
+  // Cut first: stripping takes time that grows with the square of some hostile input.
+  const cut = keep === "start" ? text.slice(0, max) : text.slice(-max);
+  const clean = inert(cut).trim();
   if (text.length <= max) return clean;
   return keep === "start" ? `${clean} […]` : `[…] ${clean}`;
 }

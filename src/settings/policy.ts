@@ -1,9 +1,28 @@
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fields, SettingsError } from "./fields.ts";
 
 export const POLICY_FILE = "policy.json";
+
+/** What a Router holds in memory of the settings: it differs when the Policy or the key does. */
+export function settingsPrint(configDir: string): string {
+  const read = (path: string) => {
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      return "";
+    }
+  };
+  let key = "";
+  try {
+    key = read(readPolicy(configDir, { files: false }).app.keyFile);
+  } catch {} // The Policy's own text tells then.
+  return createHash("sha256")
+    .update(`${read(join(configDir, POLICY_FILE))}\0${key}`)
+    .digest("hex");
+}
 
 export const defaultConfigDir = () => join(homedir(), ".config", "maromflow");
 
@@ -67,8 +86,11 @@ export interface Policy {
   limitWaitMs: number;
 }
 
-/** Reads the Policy. Relative paths in it start at `configDir`. */
-export function readPolicy(configDir: string): Policy {
+/**
+ * Reads the Policy. Relative paths in it start at `configDir`. With `files: false` the checkout and
+ * the token file are not looked at: `doctor` does that itself, to name the fix of each.
+ */
+export function readPolicy(configDir: string, { files = true } = {}): Policy {
   const path = join(configDir, POLICY_FILE);
   let text: string;
   try {
@@ -154,12 +176,12 @@ export function readPolicy(configDir: string): Policy {
     f.fail("repository", 'must be "owner/name"');
   }
   const checkout = file(root.checkout, "checkout");
-  if (!statSync(checkout, { throwIfNoEntry: false })?.isDirectory()) {
+  if (files && !statSync(checkout, { throwIfNoEntry: false })?.isDirectory()) {
     f.fail("checkout", "must be the folder of a local checkout");
   }
   const tokenFile = file(root.tokenFile, "tokenFile");
   const token = statSync(tokenFile, { throwIfNoEntry: false });
-  if (!token?.isFile() || (token.mode & 0o077) !== 0) {
+  if (files && (!token?.isFile() || (token.mode & 0o077) !== 0)) {
     f.fail("tokenFile", "must be a file that only its owner can read (chmod 600)");
   }
   const stageMinutes = f.count(limits.stageMinutes, "limits.stageMinutes", 60);
