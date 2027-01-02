@@ -193,6 +193,19 @@ export async function startFakeGitHub(
   const requests: FakeRequest[] = [];
   const tokenRequests: unknown[] = [];
   const lose: ((request: FakeRequest) => boolean)[] = [];
+  /** The events of pull requests, which are not among the issues. */
+  const pullEvents = new Map<number, { event: string; created_at: string }[]>();
+  /** Sees each request that changes something, before it does; `true` drops it without effect. */
+  let onWrite: ((request: FakeRequest) => boolean) | undefined;
+  const dropped = (request: FakeRequest, body = "") => {
+    const api = request.path.startsWith("/api/");
+    const changes = api
+      ? request.method !== "GET" &&
+        !request.path.includes("/access_tokens") &&
+        (!request.path.endsWith("/graphql") || body.includes('"query":"mutation'))
+      : request.method === "POST" && request.path.includes("git-receive-pack");
+    return changes && onWrite?.(request) === true;
+  };
   let ids = 0;
   let url = "";
   const settings = {
@@ -307,6 +320,9 @@ export async function startFakeGitHub(
       const pull = pulls.find((candidate) => candidate.node_id === variables.id);
       if (!pull) return failed("no such pull request");
       pull.draft = false;
+      const created_at = new Date().toISOString();
+      const earlier = pullEvents.get(pull.number) ?? [];
+      pullEvents.set(pull.number, [...earlier, { event: "ready_for_review", created_at }]);
       writes.push(`ready #${pull.number}`);
       return ok({ markPullRequestReadyForReview: { pullRequest: { isDraft: false } } });
     }
@@ -551,6 +567,16 @@ export async function startFakeGitHub(
       return sha ? { status: 200, body: { object: { sha } } } : missing;
     }
 
+    const matching = rest.match(/^\/git\/matching-refs\/heads\/(.+)$/);
+    if (matching) {
+      const prefix = `refs/heads/${decodeURIComponent(matching[1] as string)}`;
+      const found = hostGit(bare, "for-each-ref", "--format=%(refname)").split("\n");
+      return page(
+        found.filter((name) => name.startsWith(prefix)).map((name) => ({ ref: name })),
+        at,
+      );
+    }
+
     if (rest === "/issues" && method === "GET") {
       const wanted = at.searchParams.get("labels")?.toLowerCase();
       const state = at.searchParams.get("state") ?? "open";
@@ -624,7 +650,10 @@ export async function startFakeGitHub(
       return { status: 200, body: issue.labels.map((label) => ({ name: label })) };
     }
     const events = rest.match(/^\/issues\/(\d+)\/events$/);
-    if (events) return page(issues.get(Number(events[1]))?.events ?? [], at);
+    if (events) {
+      const number = Number(events[1]);
+      return page<object>(issues.get(number)?.events ?? pullEvents.get(number) ?? [], at);
+    }
 
     const one = rest.match(/^\/issues\/(\d+)$/);
     if (one && method === "GET") {
@@ -663,7 +692,7 @@ export async function startFakeGitHub(
       const shape = (pull: FakePull) => ({
         ...pull,
         labels: (pull.labels ?? []).map((name) => ({ name })),
-        head: { ref: pull.head },
+        head: { ref: pull.head, sha: pull.mergedHead ?? branchHead(pull.head) },
         base: { ref: pull.base },
       });
       if (method === "GET") {
@@ -910,6 +939,10 @@ export async function startFakeGitHub(
       return;
     }
 
+    if (dropped(seen)) {
+      response.destroy();
+      return;
+    }
     const before = refs();
     const header = (name: string) => String(request.headers[name] ?? "");
     const backend = spawn("git", ["http-backend"], {
@@ -980,6 +1013,10 @@ export async function startFakeGitHub(
       if (!at.pathname.startsWith("/api/")) return serveGit(request, response, at, seen);
       const text = (await read(request)).toString();
       await settings.hold?.(`${seen.method} ${seen.path}`);
+      if (dropped(seen, text)) {
+        response.destroy();
+        return;
+      }
       const answer = rest(
         seen.method,
         at,
@@ -1141,6 +1178,9 @@ export async function startFakeGitHub(
       issue.labels = issue.labels.filter((label) => label !== name);
       const created_at = new Date(Date.UTC(2026, 0, 1, 0, 0, ++labelled)).toISOString();
       issue.events.push({ event: "unlabeled", created_at, label: { name } });
+    },
+    onWrite(see: (request: FakeRequest) => boolean): void {
+      onWrite = see;
     },
     /** The next request that matches is carried out, and its answer never arrives. */
     loseAnswer(matches: (request: FakeRequest) => boolean): void {

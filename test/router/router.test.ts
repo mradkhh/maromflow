@@ -510,7 +510,9 @@ ${result("done", `See ${paths}`)}`);
 
   test("opens a Gate for a Job whose reports GitHub refuses, and takes the next one", async () => {
     const w = await world();
-    const matches = (request: string) => request.includes("/issues/1/comments");
+    // Writing only: an issue that cannot be read waits, as it may have a Job already.
+    const matches = (request: string) =>
+      request.startsWith("POST") && request.includes("/issues/1/comments");
     w.github.settings.outage = { status: 410, matches };
     w.ticket(1);
     w.ticket(2);

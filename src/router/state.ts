@@ -1,8 +1,9 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { makeFolder, replaceFile } from "../durable.ts";
 import type { AgentName } from "../settings/policy.ts";
 import type { SplitTicket } from "../worker/split.ts";
-import type { Finding, OutboundText, Question, StageResult } from "../worker/stage-result.ts";
+import type { Finding, OutboundText, Question } from "../worker/stage-result.ts";
 import type { Item, WatchState } from "./watch-state.ts";
 
 const STAGE_NAMES = [
@@ -130,11 +131,6 @@ export interface Spec {
   partial?: number[];
   /** The ticket of the latest Build. */
   current?: TicketName;
-  /**
-   * A Build Worker that is done, saved before the branch takes its commits. While it is there and
-   * the branch holds `head`, that Worker is not run again.
-   */
-  landing?: { ticket: number; start: string; head: string; result: StageResult };
 }
 
 /** A comment that the Job waits to have sent. */
@@ -158,7 +154,12 @@ export interface Redraft {
 }
 
 /** A write to GitHub that nothing waits for: it is tried until it gets through or cannot. */
-export type Unsent = ({ stage: string; attempt: number; text: string } | { unlabel: string }) & {
+export type Unsent = (
+  | { stage: string; attempt: number; text: string }
+  | { unlabel: string }
+  /** A review thread of the owner's that maromflow answered. */
+  | { resolve: string }
+) & {
   tries?: number;
   notBefore?: number;
 };
@@ -190,6 +191,12 @@ export interface RunningAttempt {
 /** What the Router keeps of one Job, in the Job's folder under the config folder. */
 export interface JobState {
   issue: number;
+  /** Of a rebuilt Job: its branch is proven to be its own, by what the App wrote. */
+  proven?: true;
+  /** The rebuild could not be finished: it is made anew once the Job goes on. */
+  rebuildAgain?: true;
+  /** What was rebuilt from GitHub and what was lost, of a Job whose state was: for `status`. */
+  rebuilt?: string;
   /** The issue's title, as last seen: for `maromflow status`. */
   title?: string;
   /** The entry label that the open issue was last seen to lack: for `status`. */
@@ -337,16 +344,14 @@ export function readJob(configDir: string, issue: number): JobState | undefined 
 
 export function saveJob(configDir: string, job: JobState): void {
   const dir = jobDir(configDir, job.issue);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makeFolder(dir);
   const { status, stage, attempt, gate, hold } = job;
   const waits = [status, stage, attempt, gate?.id, hold?.stage].join(" ");
   if (waits !== job.waits) {
     job.waits = waits;
     job.since = Date.now();
   }
-  const next = join(dir, "state.json.new");
-  writeFileSync(next, `${JSON.stringify(job, null, 2)}\n`, { mode: 0o600, flush: true });
-  renameSync(next, join(dir, "state.json"));
+  replaceFile(join(dir, "state.json"), `${JSON.stringify(job, null, 2)}\n`);
 }
 
 /** The issue numbers that have a Job folder. */

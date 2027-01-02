@@ -14,6 +14,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
   writeSync,
@@ -57,7 +58,7 @@ const screen = (shown: string) =>
     .replaceAll("\x07", "");
 
 /** Whether the Gate program waits for a line. */
-const asking = (shown = "") => screen(shown).endsWith(PROMPT);
+export const asking = (shown = "") => screen(shown).endsWith(PROMPT);
 
 /** Waits for what another process does. */
 export async function until(done: () => boolean | undefined): Promise<void> {
@@ -82,8 +83,18 @@ export type World = Awaited<ReturnType<typeof world>>;
 
 const worlds: { root: string; kill(): void; remove(): Promise<void> }[] = [];
 /** All at once, with one look through `/proc`: one world after another takes too long for a hook. */
-export async function removeWorlds(): Promise<void> {
-  const made = worlds.splice(0);
+export const removeWorlds = () => remove(worlds.splice(0));
+
+/** For a file that makes hundreds of worlds, and removes each as soon as it is done with it. */
+export const removeWorld = ({ root }: { root: string }) =>
+  remove(
+    worlds.splice(
+      worlds.findIndex((world) => world.root === root),
+      1,
+    ),
+  );
+
+async function remove(made: typeof worlds): Promise<void> {
   for (const world of made) world.kill();
   for (const pid of processesWith(...made.map((world) => world.root))) {
     try {
@@ -165,11 +176,12 @@ export async function world(options: WorldOptions = {}) {
    * Starts a Router. `idle` resolves each time it has done all it can and sleeps, with no Stage
    * running.
    */
-  function start(env: Record<string, string> = {}) {
+  function start(env: Record<string, string> = {}, config = configDir, nodeArgs: string[] = []) {
     const scriptLauncher = options.sandbox ? undefined : here("fake-launch.ts");
     const urls = { apiUrl: github.apiUrl, gitUrl: github.url };
-    const args = { configDir, ...urls, orcaBin, agent, scriptLauncher, ahead };
-    const child = spawn(process.execPath, [here("drive.ts"), JSON.stringify(args)], {
+    const args = { configDir: config, ...urls, orcaBin, agent, scriptLauncher, ahead };
+    const program = [...nodeArgs, here("drive.ts"), JSON.stringify(args)];
+    const child = spawn(process.execPath, program, {
       stdio: ["ignore", "ignore", "pipe", "ipc"],
       env: {
         ...process.env,
@@ -422,6 +434,39 @@ export async function world(options: WorldOptions = {}) {
       if (closed) writeFileSync(flag, "");
       else rmSync(flag, { force: true });
     },
+    /** Kills the Workers and their terminals' processes, as a stop of the computer would. */
+    async killWorkers(): Promise<void> {
+      const stages = terminals().map(({ launch }) => launch.stageDir);
+      for (const pid of processesWith(...stages)) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+      await until(() => processesWith(...stages).length === 0);
+    },
+    /** Gives every terminal another handle, as a restart of Orca does. */
+    renameTerminals(): void {
+      const created = join(orcaDir, "created");
+      const renamed = opened().map(({ handle, file }) => {
+        renameSync(file, join(orcaDir, `${handle}_again.json`));
+        return `${handle}_again`;
+      });
+      writeFileSync(created, `${renamed.join("\n")}\n`);
+    },
+    /** A second config folder of the same Policy, and so of the same checkout. */
+    async otherConfig(): Promise<string> {
+      const other = dir("config-2");
+      for (const name of readdirSync(configDir)) {
+        if (name === "jobs" || name.startsWith("pace") || name.startsWith("ledger")) continue;
+        copyFileSync(join(configDir, name), join(other, name));
+        chmodSync(join(other, name), 0o600);
+      }
+      return other;
+    },
+    /** How many Workers were started, also of Stages whose folders are gone. */
+    started: () => opened().filter((terminal) => terminal.input === undefined).length,
+    filesOf: (folder: string) => readdirSync(folder).sort(),
+    mkdir: (path: string) => mkdirSync(join(configDir, path), { recursive: true }),
     /** The Routers, before what they started: they would start more. */
     kill(): void {
       for (const router of routers) router.kill("SIGKILL");

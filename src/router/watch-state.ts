@@ -1,5 +1,4 @@
 /** What the Router keeps of a Job whose pull request it watches. */
-import type { StageResult } from "../worker/stage-result.ts";
 
 export interface Message {
   author: string;
@@ -78,8 +77,6 @@ export interface WatchState {
   answers?: Record<string, string>;
   /** The answers the owner sent back, by the key of the item. `exempted`: one round is over. */
   redo?: Record<string, { reason: string; draft: string; exempted?: true }>;
-  /** As `Spec.landing`: a fix Worker that is done, saved before the branch takes its commits. */
-  landing?: { start: string; head: string; result: StageResult };
   /** maromflow marked the pull request ready, or saw it so: a draft after that is the owner's. */
   marked?: true;
   /** Comments of people who may not write to the repository, and of bots. */

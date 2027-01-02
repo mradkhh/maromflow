@@ -116,6 +116,7 @@ function jobText(job: JobState, seen: Seen): string | undefined {
     ...(since === undefined ? [] : [`since ${when(since)}`]),
     ...(seen.stopping ? [wrap("Stop requested.")] : []),
     wrap(waiting(job, seen)),
+    ...(job.rebuilt ? [quoted(job.rebuilt, 600)] : []),
     // Whole on one line, so that it can be tapped.
     ...(job.watch ? [plain(job.watch.url, 2000).replaceAll("\n", "")] : []),
   ].join("\n");
@@ -135,7 +136,7 @@ function waiting(job: JobState, { running, paced, now }: Seen): string {
     return `Hold (${how}). To end it, put the ${label} on the issue again.`;
   }
   if (job.running) {
-    return running ? "Running." : "Was running. It starts again with the Router.";
+    return running ? "Running." : "Was running. The next Router takes it up.";
   }
   if (job.unlabelled !== undefined) {
     return `The issue lacks the label ${plain(job.unlabelled, 100)}. Put it on again.`;

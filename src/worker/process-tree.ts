@@ -66,6 +66,12 @@ function stageProcesses(marked: (entry: string) => boolean): { pid: number; star
   return processes.filter(({ pid }) => found.has(pid));
 }
 
+/** Whether a process of the Stage is still there. */
+export function stageAlive(stageDir: string): boolean {
+  const marker = `${STAGE_MARKER}=${stageDir}`;
+  return stageProcesses((entry) => entry === marker).length > 0;
+}
+
 /** Kills every process of a Stage. Resolves to true once none of them is left. */
 export function killStage(stageDir: string): Promise<boolean> {
   const marker = `${STAGE_MARKER}=${stageDir}`;

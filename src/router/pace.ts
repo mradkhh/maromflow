@@ -3,8 +3,9 @@
  * that stops new Stages, and what is kept of it. A Worker writes what is read here, so it is
  * checked, and no reading can block for longer than one window.
  */
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { replaceFile } from "../durable.ts";
 import type { Limits } from "../settings/policy.ts";
 
 export const PACE_FILE = "pace.json";
@@ -168,9 +169,7 @@ export function createPace(options: {
   let stopped = false;
 
   function save() {
-    const next = `${file}.new`;
-    writeFileSync(next, `${JSON.stringify(saved, null, 2)}\n`, { mode: 0o600 });
-    renameSync(next, file);
+    replaceFile(file, `${JSON.stringify(saved, null, 2)}\n`);
   }
   // Nothing of an earlier run's Pace stop stays unless it still holds.
   save();

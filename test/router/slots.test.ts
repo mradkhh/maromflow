@@ -5,7 +5,6 @@ import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import type { Entry } from "../../src/router/ledger.ts";
-import { processesWith } from "../worker/fixture.ts";
 import { gated, ticks } from "./watching.ts";
 import { CLEAN, CONFIG, removeWorlds, until, type World, world } from "./world.ts";
 
@@ -593,13 +592,9 @@ describe.concurrent("the Ledger", { timeout: 120_000 }, () => {
     const router = w.start();
     await polls(router, () => ran(w).length === 1);
     await router.stop("SIGKILL");
-    const old = w.terminals()[0]?.launch.stageDir as string;
-    // The Worker lives on without its Router.
-    expect(processesWith(old)).not.toEqual([]);
+    await w.killWorkers();
     const next = w.start();
     await polls(next, () => ran(w).length === 2);
-    // The next Router has ended it, so that the two never run side by side.
-    expect(processesWith(old)).toEqual([]);
     release(w, "go-1");
     await ticks(next, () => w.github.pulls.length === 1);
     expect(attempts(w, 1).slice(0, 3)).toEqual([

@@ -34,7 +34,9 @@ if (existsSync(join(dir, `hang-${sub}`))) {
 
 const closed = existsSync(join(dir, "closed"));
 if (group === "status") {
-  const result = { app: { running: !closed }, runtime: { reachable: !closed } };
+  const runtime = join(dir, "runtime");
+  const runtimeId = existsSync(runtime) ? readFileSync(runtime, "utf8") : "first";
+  const result = { app: { running: !closed }, runtime: { reachable: !closed, runtimeId } };
   reply({ ok: true, result });
   process.exit(0);
 }
@@ -129,6 +131,10 @@ if (group === "worktree" && sub === "rm") {
 }
 if (group === "worktree") {
   appendFileSync(join(dir, "worktrees"), `${JSON.stringify(process.argv.slice(3))}\n`);
+  if (existsSync(join(dir, "refuse-create"))) {
+    reply({ ok: false, error: { code: "runtime_error", message: "no" } });
+    process.exit(1);
+  }
   const repo = flag("--repo").replace(/^path:/, "");
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
   // As Orca does: a taken folder or branch name gets a number, and both do.
@@ -162,6 +168,9 @@ function alive(pid: number) {
     return false;
   }
 }
+
+// A tab that Orca shows as running whatever became of its processes, as one it has restored.
+const immortal = existsSync(join(dir, "immortal"));
 
 if (sub === "create") {
   const command = flag("--command");
@@ -227,7 +236,11 @@ if (sub === "create") {
     .filter((handle) => !existsSync(join(dir, `${handle}.json.closed`)))
     .map((handle) => ({ handle, ...terminal(handle) }))
     .filter(({ worktree }) => worktree === flag("--worktree"))
-    .map(({ handle, title, pid }) => ({ handle, title, verdict: alive(pid) ? "live" : "exited" }));
+    .map(({ handle, title, pid }) => ({
+      handle,
+      title,
+      verdict: alive(pid) || immortal ? "live" : "exited",
+    }));
   reply({ ok: true, result: { terminals } });
 } else if (!existsSync(state) || existsSync(`${state}.closed`)) {
   reply({ ok: false, error: { code: "terminal_handle_stale" } });
@@ -252,6 +265,6 @@ if (sub === "create") {
     if (alive(pid)) process.kill(-pid, "SIGHUP");
     writeFileSync(`${state}.closed`, "");
   }
-  const exitCause = alive(pid) ? undefined : { kind: "exited" };
+  const exitCause = alive(pid) || immortal ? undefined : { kind: "exited" };
   reply({ ok: true, result: { terminal: { handle: flag("--terminal"), exitCause } } });
 }

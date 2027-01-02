@@ -7,13 +7,13 @@ import { type GitHubClient, GitHubError } from "../outbox/github.ts";
 import type { JobOutbox } from "../outbox/index.ts";
 import { readMarker } from "../outbox/marker.ts";
 import { neutraliseCommit } from "../outbox/neutralise.ts";
-import type { Choice, Policy } from "../settings/policy.ts";
+import type { AgentName, Choice, Policy } from "../settings/policy.ts";
 import { type RepoConfig, WORKER_STAGES, type WorkerStage } from "../settings/repo-config.ts";
 import type { Agent } from "../worker/agent.ts";
 import { checkBranch } from "../worker/check.ts";
 import { createWorktree } from "../worker/orca.ts";
 import { outputTail } from "../worker/output.ts";
-import { runStage } from "../worker/run-stage.ts";
+import { resumeStage, runStage, type StageOutcome } from "../worker/run-stage.ts";
 import type { SplitTicket } from "../worker/split.ts";
 import type { OutboundText, Question, StageResult } from "../worker/stage-result.ts";
 import { type baseBranches, baseRef } from "./base.ts";
@@ -53,6 +53,8 @@ export interface StageContext {
   outbox: JobOutbox;
   issue: Issue;
   agents: { claude: Agent; "claude-local"?: Agent };
+  /** The folder of a Stage whose Worker an earlier run of maromflow started: it is taken up. */
+  resume?: string;
   /** What the Worker of this Stage is run as; none for a script. */
   choice?: Chosen | Stop;
   /** Takes turns with the other Stages for what changes the main checkout's worktrees. */
@@ -122,7 +124,8 @@ export type Ended =
       redrafted?: true;
     }
   | { kind: "limit" }
-  | { kind: "interrupted" };
+  /** `unseen`: nobody saw when its Worker ended. */
+  | { kind: "interrupted"; unseen?: true };
 
 /** Text for GitHub, without the folders of this machine. */
 export function publicText(
@@ -157,8 +160,8 @@ export async function worktreeOf(checkout: string, branch: string): Promise<stri
  * Has Orca make the worktree. Orca numbers a name that is taken: that is not the Job's worktree,
  * and another attempt would leave one more.
  */
-async function newWorktree(
-  context: StageContext,
+export async function newWorktree(
+  context: Pick<StageContext, "policy" | "orcaBin" | "log">,
   job: JobState,
   base: string,
 ): Promise<Ended | undefined> {
@@ -212,7 +215,16 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
   const ref = `refs/heads/${job.branch}`;
   // One at a time: what Orca made is told by what is new in the list.
   const made = await context.worktrees(async (): Promise<Ended | undefined> => {
-    if ((await worktreeOf(checkout, job.branch)) !== undefined) return undefined;
+    if ((await worktreeOf(checkout, job.branch)) !== undefined) {
+      // Only one that maromflow asked for, or of a branch that is proven to be the Job's.
+      if (job.asked || job.proven) return undefined;
+      return {
+        kind: "stop",
+        why:
+          `The branch \`${job.branch}\` is checked out in a folder that maromflow did not make. ` +
+          "Remove that worktree, or move your work off the branch, then answer `retry`.",
+      };
+    }
     const at = await git(["-C", checkout, "rev-parse", "--verify", "--quiet", ref]);
     if (at.code === 0) {
       // Left by an attempt that stopped midway. Orca would give a new branch another name.
@@ -367,7 +379,7 @@ async function currentTickets(context: StageContext, job: JobState): Promise<Sto
 /** Proposes the tickets of a spec that has none. Nothing of it reaches the branch. */
 async function split(context: StageContext, job: JobState): Promise<Ended> {
   // The owner may have made tickets meanwhile.
-  if ((await subIssues(context.github, job.issue)).length > 0) {
+  if (context.resume === undefined && (await subIssues(context.github, job.issue)).length > 0) {
     const taken = await takeTickets(context, job);
     return "kind" in taken ? taken : { kind: "done", report: taken.report };
   }
@@ -583,20 +595,44 @@ export function choose(
 
 type Worked = Extract<Ended, { kind: "failed" | "rejected" | "stop" | "limit" | "interrupted" }>;
 
-/** Runs one Worker. What it did not end as "done" or "blocked" is how the Stage ended. */
-async function runWorker(
+/** What a Worker is run with that also takes it up again. */
+function workerOptions(context: StageContext, job: JobState, stage: WorkerStage, review?: Asked) {
+  const round = stage === "fix" && !job.redraft ? job.watch?.round : undefined;
+  return {
+    ...(round && { items: round.items.map(({ id }) => id) }),
+    ...(review && { review }),
+    commitMessage: (message: string) => neutraliseCommit(publicText(message, context)),
+    onStatus: context.onStatus,
+    orcaBin: context.orcaBin,
+    ...(context.workerPollMs !== undefined && { pollMs: context.workerPollMs }),
+    signal: context.signal,
+  };
+}
+
+type Asked = "findings" | "texts" | "split";
+
+type Given = {
+  failure?: Failure;
+  review?: Asked;
+  /** The ticket that a Build is of. */
+  ticket?: number;
+  /** The sub-issues as the Stage has read them. */
+  listed?: SubIssue[];
+};
+
+function program(context: StageContext, agent: AgentName): Agent {
+  // Never another agent in its place: the subscription's token would go with it.
+  const program = context.agents[agent];
+  if (!program) throw new Error(`there is no agent ${agent}`);
+  return program;
+}
+
+async function startWorker(
   context: StageContext,
   job: JobState,
   stage: WorkerStage,
-  given: {
-    failure?: Failure;
-    review?: "findings" | "texts" | "split";
-    /** The ticket that a Build is of. */
-    ticket?: number;
-    /** The sub-issues as the Stage has read them. */
-    listed?: SubIssue[];
-  } = {},
-): Promise<{ ended: Worked } | { result: StageResult; commits: string[]; start: string }> {
+  given: Given,
+): Promise<StageOutcome | { ended: Worked }> {
   const { policy, config, log, scriptLauncher } = context;
   const worktree = await worktreeOf(policy.checkout, job.branch);
   if (worktree === undefined) {
@@ -612,9 +648,7 @@ async function runWorker(
     log(`#${job.issue}: Escalation: the fix Worker is run as ${choice.model}`);
   }
   const agent = choice.agent ?? "claude";
-  // Never another agent in its place: the subscription's token would go with it.
-  const program = context.agents[agent];
-  if (!program) throw new Error(`there is no agent ${agent}`);
+  const run = program(context, agent);
   // A redraft is not the work of the Stage, so no skill of the Stage is needed for it.
   const skill = job.redraft ? undefined : await skillOf(context, stage);
   if (skill && "kind" in skill) return { ended: skill };
@@ -626,13 +660,12 @@ async function runWorker(
     const found = await gitOk(["-C", policy.checkout, "merge-base", base, branch]);
     review = { base: found.trim() };
   }
-  const { watch } = job;
-  const round = stage === "fix" && !job.redraft ? watch?.round : undefined;
-  const items = round?.items.map(({ id }) => id);
+  const round = stage === "fix" && !job.redraft ? job.watch?.round : undefined;
   const tickets =
     stage === "split" ? undefined : await ticketsOf(context, job, ticket, given.listed);
   if (tickets && "kind" in tickets) return { ended: tickets };
-  const outcome = await runStage({
+  return runStage({
+    ...workerOptions(context, job, stage, given.review),
     jobDir: jobDir(context.configDir, job.issue),
     worktree,
     branch: job.branch,
@@ -645,25 +678,8 @@ async function runWorker(
       ...(tickets && { tickets }),
       ...(round && { watch: watchBrief(job, round) }),
     }),
-    ...(items && { items }),
     model: choice.model,
     ...(choice.effort !== undefined && { effort: choice.effort }),
-    ...(given.review && { review: given.review }),
-    ...(ticket !== undefined && {
-      // Saved before the branch moves, so that no stop in between has the ticket built again.
-      landing: (result: StageResult, start: string, head: string) => {
-        (job.spec as Spec).landing = { ticket, start, head, result };
-        saveJob(context.configDir, job);
-      },
-    }),
-    ...(round &&
-      watch && {
-        // As for a ticket: a Worker that is done is not run again.
-        landing: (result: StageResult, start: string, head: string) => {
-          watch.landing = { result, start, head };
-          saveJob(context.configDir, job);
-        },
-      }),
     ...(config.install !== undefined && {
       install: {
         command: config.install,
@@ -676,8 +692,7 @@ async function runWorker(
     timeLimitMs: policy.stageTimeLimitMs,
     allowedHosts: config.allowedHosts,
     hidden: secrets(context),
-    commitMessage: (message) => neutraliseCommit(publicText(message, context)),
-    agent: program,
+    agent: run,
     onStart: (stageDir) =>
       context.onWorker({
         agent,
@@ -685,16 +700,33 @@ async function runWorker(
         ...(choice.escalated && { escalated: true }),
         stageDir,
       }),
-    onStatus: context.onStatus,
-    orcaBin: context.orcaBin,
-    ...(context.workerPollMs !== undefined && { pollMs: context.workerPollMs }),
-    signal: context.signal,
   });
-  // The branch did not take them, whatever was saved.
-  if (outcome.status !== "done") {
-    delete job.spec?.landing;
-    delete job.watch?.landing;
-  }
+}
+
+/** Runs one Worker. What it did not end as "done" or "blocked" is how the Stage ended. */
+async function runWorker(
+  context: StageContext,
+  job: JobState,
+  stage: WorkerStage,
+  given: Given = {},
+): Promise<
+  { ended: Worked } | { result: StageResult; commits: string[]; start: string; unseen?: true }
+> {
+  const { log } = context;
+  const { failure } = given;
+  const round = stage === "fix" && !job.redraft ? job.watch?.round : undefined;
+  const { resume } = context;
+  const outcome =
+    resume === undefined
+      ? await startWorker(context, job, stage, given)
+      : await resumeStage(
+          {
+            ...workerOptions(context, job, stage, given.review),
+            agent: program(context, job.running?.worker?.agent ?? "claude"),
+          },
+          resume,
+        );
+  if ("ended" in outcome) return outcome;
   if (outcome.notDeleted) log(`#${job.issue}: could not delete ${outcome.notDeleted}`);
   if (outcome.status !== "done" && outcome.ref) {
     log(`#${job.issue}: its commits are kept at ${outcome.ref}`);
@@ -702,7 +734,10 @@ async function runWorker(
   if (outcome.status === "limit-hit") return { ended: { kind: "limit" } };
   if (outcome.status === "failed") {
     if (outcome.files) log(`#${job.issue}: its files are kept in ${outcome.files}`);
-    if (outcome.reason === "interrupted") return { ended: { kind: "interrupted" } };
+    if (outcome.reason === "interrupted") {
+      const { unseen } = outcome;
+      return { ended: { kind: "interrupted", ...(unseen && { unseen }) } };
+    }
     const why = `The Worker failed: ${outcome.reason}.`;
     const { detail } = outcome;
     // A fix Worker that fails counts against its loop, unless it could not run at all, or it was
@@ -713,8 +748,8 @@ async function runWorker(
     const loop = failure ? "verify" : job.findings ? "review" : "watch";
     return { ended: { kind: "rejected", loop, why, detail } };
   }
-  const { result, commits, start } = outcome;
-  return { result, commits, start };
+  const { result, commits, start, unseen } = outcome;
+  return { result, commits, start, ...(unseen && { unseen }) };
 }
 
 /** The round as the fix Worker reads it, with the logs that were saved for it. */
@@ -775,24 +810,18 @@ async function work(
   job: JobState,
   stage: "build" | "fix",
   failure?: Failure,
-  /** Of a Build of a spec: the ticket, and what its Worker ended with if that is known. */
+  /** Of a Build of a spec. */
   ticket?: number,
-  landed?: { result: StageResult; commits: string[] },
   listed?: SubIssue[],
 ): Promise<Ended> {
-  const ran =
-    landed ??
-    (await runWorker(context, job, stage, {
-      ...(failure && { failure }),
-      ...(ticket !== undefined && { ticket }),
-      ...(listed && { listed }),
-    }));
+  const ran = await runWorker(context, job, stage, {
+    ...(failure && { failure }),
+    ...(ticket !== undefined && { ticket }),
+    ...(listed && { listed }),
+  });
   if ("ended" in ran) return ran.ended;
   const { result, commits } = ran;
   const { summary } = result;
-  // The Worker has ended; what follows is saved with it, or not at all.
-  delete job.spec?.landing;
-  delete job.watch?.landing;
   // Until the ticket is built, these are unfinished work on the branch.
   if (job.spec && ticket !== undefined && commits.length > 0) {
     job.spec.partial = [...new Set([...(job.spec.partial ?? []), ticket])];
@@ -810,6 +839,8 @@ async function work(
   // In Watch an answer can take no commit, and whatever is left as it was is counted there.
   const round = stage === "fix" && !redraft && !failure ? job.watch?.round : undefined;
   if (unchanged && !dismissed && !redraft && !round) {
+    // Of a Worker whose end nobody saw it is not known why: the Stage just runs again.
+    if (ran.unseen) return { kind: "interrupted", unseen: true };
     const why = "The Worker ended without a commit.";
     if (stage !== "fix" || !(failure || job.findings)) return { kind: "failed", why };
     return { kind: "rejected", loop: failure ? "verify" : "review", why };
@@ -851,13 +882,15 @@ async function work(
 /** A fresh Worker reads the whole change of the Job. Only of a commit that passed Verify. */
 async function review(context: StageContext, job: JobState): Promise<Ended> {
   const redrafting = job.redraft !== undefined;
-  if (!redrafting && (job.verified === undefined || (await tip(context, job)) !== job.verified)) {
+  // A Worker that is taken up was started after these checks.
+  const fresh = !redrafting && context.resume === undefined;
+  if (fresh && (job.verified === undefined || (await tip(context, job)) !== job.verified)) {
     const report = "The branch is not at a commit that passed Verify, so Verify runs again.";
     return { kind: "done", report, next: "verify" };
   }
   // A Review of a spec is of all its tickets.
   let listed: SubIssue[] | undefined;
-  if (!redrafting && job.spec) {
+  if (fresh && job.spec) {
     const tickets = await currentTickets(context, job);
     if ("kind" in tickets) return tickets;
     if (tickets.order.length > 0) {
@@ -938,21 +971,10 @@ async function buildTicket(context: StageContext, job: JobState): Promise<Ended>
   const { spec } = job;
   // A redraft is about texts, of whatever ticket asked for them.
   if (!spec || job.redraft) return work(context, job, "build");
-  const { landing } = spec;
-  if (landing) {
-    // The Router stopped between the branch taking a Worker's commits and saving that.
-    const { ticket, start, head, result } = landing;
-    const branch = `refs/heads/${job.branch}`;
-    const args = ["-C", context.policy.checkout, "merge-base", "--is-ancestor", head, branch];
-    if (await gitAsk(args)) {
-      const range = ["-C", context.policy.checkout, "rev-list", `${start}..${head}`];
-      const commits = (await gitOk(range)).split("\n").filter(Boolean);
-      return ofTicket(
-        await work(context, job, "build", undefined, ticket, { result, commits }),
-        ticket,
-      );
-    }
-    delete spec.landing;
+  // Of a Worker that is taken up, the ticket is the one it was given.
+  if (context.resume !== undefined && spec.current) {
+    const { number } = spec.current;
+    return ofTicket(await work(context, job, "build", undefined, number), number);
   }
   // Until one is chosen, a Gate is about no ticket.
   delete spec.current;
@@ -962,7 +984,7 @@ async function buildTicket(context: StageContext, job: JobState): Promise<Ended>
   if (!next) return { kind: "done", report: "Every ticket is built." };
   const { number, title } = next;
   spec.current = { number, title };
-  const ended = await work(context, job, "build", undefined, number, undefined, tickets.all);
+  const ended = await work(context, job, "build", undefined, number, tickets.all);
   return ofTicket(ended, number);
 }
 
@@ -983,30 +1005,20 @@ async function fix(context: StageContext, job: JobState): Promise<Ended> {
   if (job.redraft) return work(context, job, "fix");
   const noteWaits = job.note !== undefined && !job.note.had;
   const { watch } = job;
-  const round = watch?.round && !watch.round.worked;
-  if (!job.failed && !job.findings && !noteWaits && !round) {
-    return { kind: "done", report: "No failure is on record.", next: "verify" };
-  }
-  const landing = watch?.landing;
-  if (watch && landing) {
-    // The Router stopped between the branch taking a Worker's commits and saving that.
-    const { start, head, result } = landing;
-    const checkout = context.policy.checkout;
-    const branch = `refs/heads/${job.branch}`;
-    if (await gitAsk(["-C", checkout, "merge-base", "--is-ancestor", head, branch])) {
-      const range = ["-C", checkout, "rev-list", `${start}..${head}`];
-      const commits = (await gitOk(range)).split("\n").filter(Boolean);
-      return work(context, job, "fix", undefined, undefined, { result, commits });
+  // What is to be done was settled before a Worker that is taken up was started.
+  if (context.resume === undefined) {
+    const round = watch?.round && !watch.round.worked;
+    if (!job.failed && !job.findings && !noteWaits && !round) {
+      return { kind: "done", report: "No failure is on record.", next: "verify" };
     }
-    delete watch.landing;
+    // A fix Worker's commits can be on the branch although maromflow stopped before it saved that.
+    if (!noteWaits && (await movedOn(context, job))) {
+      delete job.findings;
+      const report = "The branch has commits after the one that did not pass, so Verify runs.";
+      return { kind: "done", report, next: "verify" };
+    }
+    if (job.note?.takeOut) await takeOutWorkflows(context, job, job.note.takeOut);
   }
-  // A fix Worker's commits can be on the branch although maromflow stopped before it saved that.
-  if (!noteWaits && (await movedOn(context, job))) {
-    delete job.findings;
-    const report = "The branch has commits after the one that did not pass, so Verify runs.";
-    return { kind: "done", report, next: "verify" };
-  }
-  if (job.note?.takeOut) await takeOutWorkflows(context, job, job.note.takeOut);
   let failure: Failure | undefined;
   if (job.failed) {
     const { command, how, output } = job.failed;

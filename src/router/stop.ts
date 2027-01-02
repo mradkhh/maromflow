@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { syncFolder } from "../durable.ts";
 import { killStagesIn } from "../worker/process-tree.ts";
 import { holdAtGate } from "./answered.ts";
 import { closeGate } from "./gate.ts";
@@ -21,6 +22,7 @@ export function requestStop(configDir: string, issue: number): void {
   const next = `${file}.${randomUUID()}`;
   writeFileSync(next, "", { mode: 0o600 });
   renameSync(next, file);
+  syncFolder(jobDir(configDir, issue));
 }
 
 export interface Stopping {

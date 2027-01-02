@@ -7,6 +7,8 @@ const run = promisify(execFile);
 const HARDENING = [
   "core.hooksPath=/dev/null",
   "core.fsmonitor=false",
+  // What maromflow says has landed must survive a power loss: by default git flushes less.
+  "core.fsync=committed,loose-object,reference",
   "diff.external=",
   "commit.gpgsign=false",
   "submodule.recurse=false",

@@ -38,6 +38,9 @@ export interface Turn {
 }
 
 /**
+ * With `given.resume` the Stage whose Worker an earlier run started is taken up first, whatever the
+ * Job waits for meanwhile: the Worker must not be left on its own.
+ *
  * "finished": the Job needs no Stage now: it is done or stopped, or waits for the owner. "ready":
  * it needs one. "wait": it goes on at a later poll.
  */
@@ -88,27 +91,38 @@ export async function advanceJob(
   const passOn = (error: unknown) => {
     if (isRateLimit(error) || isTokenError(error)) throw error;
   };
-  /** The Ledger entry of the attempt that has ended. */
-  const finish = (outcome: Outcome) => {
+  /**
+   * The Ledger entry of the attempt that has ended. The Job is not saved here: what the Stage
+   * changed is saved with the end of the attempt, or a stop in between would lose it.
+   */
+  const finish = (outcome: Outcome, unseen?: boolean) => {
     const { running } = job;
     if (!running) return;
     const now = clock.now();
     // What the Stage did is worth more than its entry: it must not run again for want of one.
     try {
-      record(configDir, job.issue, running, outcome, now - running.startedAt, now);
+      const duration = unseen ? undefined : now - running.startedAt;
+      record(configDir, job.issue, running, outcome, duration, now);
     } catch (error) {
       turn.ledgerFailed(error);
     }
     delete job.running;
+  };
+  /** An attempt that no stop of the Router counts, saved at once. */
+  const killed = (unseen?: boolean) => {
+    finish("killed", unseen);
     save();
   };
 
   let ran = false;
-  while (!signal.aborted) {
-    if (job.status !== "open" || job.gate || job.hold) return "finished";
-    if (turn.held()) return "wait";
-    if (job.notBefore !== undefined && clock.now() < job.notBefore) return "wait";
-    if (job.report) {
+  let resuming = context.resume !== undefined && job.running !== undefined;
+  while (resuming || !signal.aborted) {
+    if (!resuming) {
+      if (job.status !== "open" || job.gate || job.hold) return "finished";
+      if (turn.held()) return "wait";
+      if (job.notBefore !== undefined && clock.now() < job.notBefore) return "wait";
+    }
+    if (!resuming && job.report) {
       try {
         await sendReport(context, job, job.report);
       } catch (error) {
@@ -123,7 +137,7 @@ export async function advanceJob(
       save();
       continue;
     }
-    if (job.creating) {
+    if (!resuming && job.creating) {
       const { creating } = job;
       try {
         await createTickets(context, job, creating);
@@ -159,7 +173,7 @@ export async function advanceJob(
       save();
       continue;
     }
-    if (job.outgoing?.length) {
+    if (!resuming && job.outgoing?.length) {
       try {
         // A refused text is pending again: its Gate opens next.
         for (const why of await sendOutgoing(context, job)) noteTried(job, why);
@@ -178,7 +192,7 @@ export async function advanceJob(
       save();
       continue;
     }
-    if (job.pending) {
+    if (!resuming && job.pending) {
       try {
         await openPendingGate(context, job);
         job.outages = 0;
@@ -194,7 +208,7 @@ export async function advanceJob(
       save();
       continue;
     }
-    if (job.blocked) {
+    if (!resuming && job.blocked) {
       const { summary, redrafted } = job.blocked;
       delete job.blocked;
       const why = "The Worker is blocked.";
@@ -202,55 +216,70 @@ export async function advanceJob(
       save();
       continue;
     }
-    // Watch is no work: the Router looks at the pull request once each poll.
-    if (isIdle(job)) return "finished";
-    // Back to the poll after a Stage: answers are taken, and the free slot goes to whom it is due.
-    if (ran || !turn.run) return "ready";
-    // A Stage starts only while Orca is open. The Router logs that.
-    if (!(await orcaRunning(context.orcaBin))) return "wait";
+    if (!resuming) {
+      // Watch is no work: the Router looks at the pull request once each poll.
+      if (isIdle(job)) return "finished";
+      // Back to the poll after a Stage: answers are taken, the free slot goes to whom it is due.
+      if (ran || !turn.run) return "ready";
+      // A Stage starts only while Orca is open. The Router logs that.
+      if (!(await orcaRunning(context.orcaBin))) return "wait";
+    }
 
     // As the base branch has it now. A wrong one is the Router's to report, not the Stage's.
     context.config = await context.readConfig();
     // No Stage starts once it is to stop: looked at again right before its work, below.
-    if (signal.aborted) return "wait";
+    if (!resuming && signal.aborted) return "wait";
     const stage = STAGES[job.stage];
-    job.attempt += 1;
-    job.runs = { ...job.runs, [job.stage]: job.attempt };
-    delete job.notBefore;
-    save();
-    log(`#${job.issue}: ${stage.title}, attempt ${job.attempt}`);
+    if (!resuming) {
+      job.attempt += 1;
+      job.runs = { ...job.runs, [job.stage]: job.attempt };
+      delete job.notBefore;
+      save();
+    }
+    const again = resuming ? ", which an earlier run started" : "";
+    log(`#${job.issue}: ${stage.title}, attempt ${job.attempt}${again}`);
     ran = true;
     let ended: Ended;
     // A pull request that is merged or closed ends the Job, and its Worker with it.
     const closed = job.watch && (await watchPull(context, job));
     const early = closed?.ended();
-    if (early) {
+    // A Worker that is taken up is ended by its Stage.
+    if (early && !resuming) {
       await endJob(context, job, early.how, early.head);
       return "finished";
     }
-    // Saved before the Stage starts, so that no stop of the Router loses the attempt.
-    const { attempt } = job;
-    job.running = { id: randomUUID(), stage: job.stage, attempt, startedAt: clock.now() };
-    save();
-    if (signal.aborted) {
-      closed?.stop();
-      finish("killed");
-      return "wait";
+    const taken = resuming;
+    resuming = false;
+    if (!taken) {
+      // Saved before the Stage starts, so that no stop of the Router loses the attempt.
+      const { attempt } = job;
+      job.running = { id: randomUUID(), stage: job.stage, attempt, startedAt: clock.now() };
+      save();
+      if (signal.aborted) {
+        closed?.stop();
+        killed();
+        return "wait";
+      }
     }
+    const { resume: _, ...fresh } = context;
+    const stageContext = taken ? context : fresh;
     try {
       ended = await stage.run(
-        closed ? { ...context, signal: AbortSignal.any([signal, closed.signal]) } : context,
+        closed
+          ? { ...stageContext, signal: AbortSignal.any([signal, closed.signal]) }
+          : stageContext,
         job,
       );
     } catch (error) {
       if (isRateLimit(error) || isTokenError(error)) {
-        finish("killed");
+        killed();
         throw error;
       }
       const { message } = error as Error;
       if (isTransient(error)) {
         if (backOff(error)) {
           finish("failed");
+          save();
           return "wait";
         }
         // The report of the stop gets tries of its own.
@@ -271,7 +300,7 @@ export async function advanceJob(
     }
     const how = closed?.ended();
     if (how) {
-      finish("killed");
+      killed();
       await endJob(context, job, how.how, how.head);
       return "finished";
     }
@@ -281,17 +310,17 @@ export async function advanceJob(
     } else if (ended.kind === "failed" || ended.kind === "rejected") {
       // A signal to the whole process group also ends the commands a Stage runs.
       if (signal.aborted) {
-        finish("killed");
+        killed();
         return "wait";
       }
       log(`#${job.issue}: ${stage.title} failed: ${ended.detail ?? ended.why}`);
       // Orca closing under a Stage is not the Stage's failure, nor is a model server that went.
       if (!(await orcaRunning(context.orcaBin)) || (await turn.serverDown())) {
-        finish("killed");
+        killed();
         return "wait";
       }
     }
-    finish(outcomeOf(ended));
+    finish(outcomeOf(ended), ended.kind === "interrupted" && ended.unseen);
     if (ended.kind !== "limit" && ended.kind !== "interrupted") delete job.limitHits;
 
     if (ended.kind !== "interrupted") {
@@ -308,7 +337,9 @@ export async function advanceJob(
     const asking = () => ({ stage: job.stage, attempt: job.attempt });
     switch (ended.kind) {
       case "interrupted":
-        return "wait";
+        save();
+        // An attempt that was lost with an earlier Router starts again at once.
+        return taken && !signal.aborted ? "ready" : "wait";
       case "done":
         job.outages = 0;
         if (ended.summary !== undefined) job.summary = ended.summary;

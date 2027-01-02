@@ -312,6 +312,7 @@ fi`),
     void router.tick().catch(() => {});
     await until(() => existsSync(join(w.scripts, "hanging")));
     await router.stop("SIGKILL");
+    await w.killWorkers();
     flag(w, "hang", false);
     await run(w);
     expect(ran(w)).toEqual([2, 3, 3, 3, 3]);
@@ -347,19 +348,16 @@ exec '${real}/git' "$@"
     return { PATH: `${bin}:${process.env.PATH}` };
   }
 
-  test.each([
-    ["after", [2, 3, 4]],
-    ["before", [2, 3, 3, 4]],
-  ] as const)(
+  test.each(["after", "before"] as const)(
     "does not build a ticket twice when stopped %s the branch takes its commits",
-    async (when, runs) => {
+    async (when) => {
       const w = await specWorld();
       spec(w, { number: 2 }, { number: 3 }, { number: 4 });
       const router = w.start(crashingGit(w, when));
       await router.exited;
       expect(ran(w)).toEqual([2, 3]);
       await run(w);
-      expect(ran(w)).toEqual(runs);
+      expect(ran(w)).toEqual([2, 3, 4]);
       expect(subjects(w)).toEqual(["Build ticket 2", "Build ticket 3", "Build ticket 4"]);
       expect(closes(w)).toEqual([1, 2, 3, 4]);
       expect(comments(w)).toContain("Ticket #3 is built. Built: #2, #3. Next: #4.");
