@@ -121,7 +121,7 @@ export type StageOutcome = {
   /** Why the clone is still in `stageDir`. A human should delete it. */
   notDeleted?: string;
 } & (
-  | { status: "done"; result: StageResult; commits: string[]; start: string }
+  | { status: "done"; result: StageResult; commits: string[]; start: string; unseen?: true }
   | { status: "failed"; reason: FailureReason; detail: string; unseen?: true }
   | { status: "limit-hit" }
 );
@@ -298,19 +298,25 @@ async function goOn(
   const agent = options.agent ?? claudeAgent();
   const watching = watchingOf(options, agent, session, stageDir);
   let end: End;
-  let unseen = false;
   if (options.signal?.aborted) end = interrupted();
   else if (stageAlive(stageDir)) {
     end = await underStop(options.signal, stageDir, () => watchWorker(watching));
   } else {
     end = endOfGone(watching, "the Worker ended while maromflow was not running");
-    unseen = end.status === "failed";
+    // A terminal that opens late starts nothing.
+    sayOver(stageDir);
     // A tab that is left of it; without Orca there is none to close.
     const orca = orcaTerminals(watching.orcaBin);
     await orca.closeTitled(session.tab, session.title).catch(() => {});
   }
-  const outcome = await endStage(options, session, stageDir, end);
-  return unseen && outcome.status === "failed" ? { ...outcome, unseen: true } : outcome;
+  return endStage(options, session, stageDir, end);
+}
+
+/** Tells the Worker's launcher that the Stage is over. */
+function sayOver(stageDir: string): void {
+  try {
+    writeFileSync(join(stageDir, "over"), "");
+  } catch {} // The launcher's own time limit still holds.
 }
 
 const watchingOf = (
@@ -338,11 +344,7 @@ async function underStop(
   stageDir: string,
   watch: () => Promise<End>,
 ): Promise<End> {
-  const over = () => {
-    try {
-      writeFileSync(join(stageDir, "over"), "");
-    } catch {} // The launcher's own time limit still holds.
-  };
+  const over = () => sayOver(stageDir);
   // At once, and whatever Orca does: a call to it may hang for long.
   const kill = () => {
     over();
@@ -537,29 +539,47 @@ async function endStage(
     return { ...failed("error", "processes of the Worker did not end"), stageDir };
   }
   let end = watched;
+  const unseen = end.status !== "limit-hit" && end.unseen === true;
+  /**
+   * A Stage that cannot be taken. Of a Worker whose end nobody saw it may be the stop that broke
+   * it, so it is no failure.
+   */
+  const broken = (
+    reason: "import" | "no-result",
+    detail: string,
+  ): Exclude<End, { status: "done" }> =>
+    unseen ? { ...failed("interrupted", detail), unseen: true } : failed(reason, detail);
 
   // The Worker is gone, so what is read from here on can no longer change.
   let result: StageResult | undefined;
   if (end.status === "done") {
     const read = readStageResult(outFiles(stageDir).result, resultKind(options));
-    if ("problem" in read) end = failed("no-result", read.problem);
+    if ("problem" in read) end = broken("no-result", read.problem);
     else result = read.result;
   }
 
   let tip: string | null;
   try {
     inspectClone(clone, metadata);
+  } catch (error) {
+    // What it refuses of itself is refused, seen or not. A file that cannot be read is broken.
+    const refused = (error as NodeJS.ErrnoException).code === undefined;
+    const why = message(error);
+    const taken = refused ? failed("import", why) : broken("import", why);
+    // Nothing of a refused clone is in the main repo. A Stage that had failed keeps its reason.
+    return { ...(end.status === "done" ? taken : end), stageDir };
+  }
+  try {
     // Of a Review nothing is taken, so where it left the clone does not matter.
     if (result && !options.review && !onBranch(clone, repo)) {
-      end = failed("import", `the clone is not on the branch "${repo.branch}"`);
+      end = broken("import", `the clone is not on the branch "${repo.branch}"`);
       result = undefined;
     }
     const quarantine = join(stageDir, "quarantine");
     rmSync(quarantine, { recursive: true, force: true });
     tip = await takeCommits(clone, repo, quarantine, ref);
   } catch (error) {
-    // Nothing of a refused clone is in the main repo. A Stage that had failed keeps its reason.
-    return { ...(end.status === "done" ? failed("import", message(error)) : end), stageDir };
+    return { ...(end.status === "done" ? broken("import", message(error)) : end), stageDir };
   }
   const kept = tip === null ? {} : { ref };
   if (end.status !== "done" || !result) {
@@ -582,9 +602,9 @@ async function endStage(
     saveSession(stageDir, { ...session, landing: { result, head: take ?? start } });
     const commits = take === null ? [] : await advanceBranch(repo, take);
     if (tip !== null) await git(repo.worktree, ["update-ref", "-d", ref]);
-    return { status: "done", result, commits, start, stageDir };
+    return { status: "done", result, commits, start, stageDir, ...(unseen && { unseen }) };
   } catch (error) {
-    return { ...failed("import", message(error)), ...kept, stageDir };
+    return { ...broken("import", message(error)), ...kept, stageDir };
   }
 }
 

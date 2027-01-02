@@ -432,7 +432,10 @@ export async function runRouter(options: RouterOptions): Promise<void> {
   /** Issues that GitHub has no trace of a Job of: asked once, until the Job is here. */
   const untraced = new Set<number>();
 
-  /** Rebuilds the Jobs of labelled issues whose local state is gone, into `jobs`. */
+  /**
+   * Rebuilds the Jobs of labelled issues whose local state is gone, into `jobs`, and those whose
+   * rebuild is to be made anew.
+   */
   async function rebuildLost(config: RepoConfig, issues: ListedIssue[], jobs: Map<number, Found>) {
     const context = {
       configDir,
@@ -446,18 +449,35 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       now: () => clock.now(),
     };
     for (const number of jobs.keys()) untraced.delete(number);
+    const again = (number: number) => {
+      const job = jobs.get(number);
+      const open = typeof job === "object" && job.status === "open" && !job.gate && !job.hold;
+      return open && job.rebuildAgain ? job : undefined;
+    };
     const unknown = issues.filter(
-      (issue) =>
-        !issue.pull_request &&
-        !issue.parent_issue_url &&
-        !jobs.has(issue.number) &&
-        !untraced.has(issue.number),
+      ({ number, pull_request, parent_issue_url }) =>
+        again(number) !== undefined ||
+        (!pull_request && !parent_issue_url && !jobs.has(number) && !untraced.has(number)),
     );
     await forEach(
       unknown.map((found) => ({ issue: found.number, found })),
       async ({ issue: number, found }) => {
+        const old = again(number);
         try {
-          const job = await rebuild(context, found);
+          let job = await rebuild(context, found);
+          if (old) {
+            const { unsent = [], tried } = old;
+            if (job) {
+              job.unsent = [...unsent, ...(job.unsent ?? [])];
+              if (tried) job.tried = tried;
+              // The object stays: this poll holds it. Only now: until here it is to be rebuilt.
+              for (const key of Object.keys(old)) delete old[key as keyof JobState];
+              job = Object.assign(old, job);
+            } else {
+              delete old.rebuildAgain;
+              job = old;
+            }
+          }
           if (!job) {
             untraced.add(number);
             return;
@@ -502,8 +522,11 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     await forEach(local, (job) => takeAnswer(job, listed(job), config));
     await forEach(local, (job) => settleStop(job, config));
     await forEach(local, (job) => endHold(job, listed(job), config));
+    await rebuildLost(config, issues, jobs);
     if (watch) {
-      const watched = local.filter((job) => job.watch && job.status === "open");
+      const watched = local.filter(
+        (job) => job.watch && job.status === "open" && !job.rebuildAgain,
+      );
       await forEach(watched, async (job) => {
         await look(watchContext(job, config), job, listed(job));
         // A Gate that the look opened has its terminal at once.
@@ -515,7 +538,6 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       const cleaning = { configDir, checkout: policy.checkout, orcaBin, base, worktrees, log };
       await forEach(local, (job) => cleanUp(cleaning, job));
     }
-    await rebuildLost(config, issues, jobs);
     const open: [JobState, ListedIssue][] = [];
     const ready: ListedIssue[] = [];
     for (const issue of issues) {
@@ -705,7 +727,9 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       const { running: lost } = job;
       if (!lost) continue;
       const worker = lost.worker;
-      if (!worker || job.status !== "open" || !readSession(worker.stageDir)) {
+      // An agent that the Policy no longer has cannot be watched: its Worker is ended.
+      const known = worker && agents[worker.agent] !== undefined;
+      if (!worker || !known || job.status !== "open" || !readSession(worker.stageDir)) {
         await recordLost(job);
         continue;
       }
@@ -732,8 +756,9 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         return;
       }
       let issue = issues.find((one) => one.number === number) ?? (await issueNow(number));
+      // One answer that it is gone ends no Worker: `lookUnlisted` asks again.
+      if (issue === "closed") entry.end.abort();
       if (typeof issue === "string") {
-        entry.end.abort();
         issue = { number, title: job.title ?? "", body: "", created_at: "" };
       }
       // A stop may have come meanwhile, which takes the entry away.
@@ -865,7 +890,10 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     }
   }
 
-  const unlock = await lockRouter(configDir, policy.checkout);
+  const unlock = await lockRouter(configDir, policy.checkout, {
+    api: apiUrl,
+    repository: policy.repository,
+  });
   let watching: NodeJS.Timeout | undefined;
   let pace: ReturnType<typeof createPace>;
   try {

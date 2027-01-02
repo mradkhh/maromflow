@@ -215,7 +215,16 @@ async function prepare(context: StageContext, job: JobState): Promise<Ended> {
   const ref = `refs/heads/${job.branch}`;
   // One at a time: what Orca made is told by what is new in the list.
   const made = await context.worktrees(async (): Promise<Ended | undefined> => {
-    if ((await worktreeOf(checkout, job.branch)) !== undefined) return undefined;
+    if ((await worktreeOf(checkout, job.branch)) !== undefined) {
+      // Only one that maromflow asked for, or of a branch that is proven to be the Job's.
+      if (job.asked || job.proven) return undefined;
+      return {
+        kind: "stop",
+        why:
+          `The branch \`${job.branch}\` is checked out in a folder that maromflow did not make. ` +
+          "Remove that worktree, or move your work off the branch, then answer `retry`.",
+      };
+    }
     const at = await git(["-C", checkout, "rev-parse", "--verify", "--quiet", ref]);
     if (at.code === 0) {
       // Left by an attempt that stopped midway. Orca would give a new branch another name.
@@ -700,7 +709,9 @@ async function runWorker(
   job: JobState,
   stage: WorkerStage,
   given: Given = {},
-): Promise<{ ended: Worked } | { result: StageResult; commits: string[]; start: string }> {
+): Promise<
+  { ended: Worked } | { result: StageResult; commits: string[]; start: string; unseen?: true }
+> {
   const { log } = context;
   const { failure } = given;
   const round = stage === "fix" && !job.redraft ? job.watch?.round : undefined;
@@ -737,8 +748,8 @@ async function runWorker(
     const loop = failure ? "verify" : job.findings ? "review" : "watch";
     return { ended: { kind: "rejected", loop, why, detail } };
   }
-  const { result, commits, start } = outcome;
-  return { result, commits, start };
+  const { result, commits, start, unseen } = outcome;
+  return { result, commits, start, ...(unseen && { unseen }) };
 }
 
 /** The round as the fix Worker reads it, with the logs that were saved for it. */
@@ -828,6 +839,8 @@ async function work(
   // In Watch an answer can take no commit, and whatever is left as it was is counted there.
   const round = stage === "fix" && !redraft && !failure ? job.watch?.round : undefined;
   if (unchanged && !dismissed && !redraft && !round) {
+    // Of a Worker whose end nobody saw it is not known why: the Stage just runs again.
+    if (ran.unseen) return { kind: "interrupted", unseen: true };
     const why = "The Worker ended without a commit.";
     if (stage !== "fix" || !(failure || job.findings)) return { kind: "failed", why };
     return { kind: "rejected", loop: failure ? "verify" : "review", why };

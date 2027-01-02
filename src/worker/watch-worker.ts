@@ -25,9 +25,10 @@ export type FailureReason =
   /** Something on the host did not work: git, Orca, the disk. */
   | "error";
 
+/** `unseen`: nobody watched the Worker as it ended, so not all that it did is known. */
 export type End =
-  | { status: "done" }
-  | { status: "failed"; reason: FailureReason; detail: string }
+  | { status: "done"; unseen?: true }
+  | { status: "failed"; reason: FailureReason; detail: string; unseen?: true }
   | { status: "limit-hit" };
 
 export const failed = (reason: FailureReason, detail: string) =>
@@ -69,7 +70,8 @@ export function endOfGone(watching: Watching, why: string): End {
     if (limitHit(watching, events(watching.stageDir))) return { status: "limit-hit" };
   } catch {}
   const read = readStageResult(outFiles(watching.stageDir).result, watching.kind);
-  return "result" in read ? { status: "done" } : failed("interrupted", why);
+  const end = "result" in read ? ({ status: "done" } as const) : failed("interrupted", why);
+  return { ...end, unseen: true };
 }
 
 /** Waits for the end of the Stage, and closes the terminal. */
@@ -97,7 +99,7 @@ export async function watchWorker(watching: Watching): Promise<End> {
       handle ??= await find();
       // Asked first, so that events written just before the end are not missed.
       const terminal = handle === undefined ? "unreachable" : await orca.state(handle);
-      const alive = terminal === "open" || stageAlive(stageDir);
+      const processes = stageAlive(stageDir);
       readStatus();
       // The stop may have come while Orca answered, and closed the terminal itself.
       if (signal?.aborted) return interrupted();
@@ -128,8 +130,10 @@ export async function watchWorker(watching: Watching): Promise<End> {
       if (Date.now() >= session.deadline)
         return failed("time-limit", "the Stage time limit passed");
       const late = Date.now() > session.launchDeadline;
+      // Once the agent has started, only its processes say that it lives: not a tab that is open.
+      const alive = processes || (!running && terminal === "open");
       // A new terminal has no marked process yet.
-      if (terminal === "closed" || (terminal === "unreachable" && !alive && (running || late))) {
+      if (terminal === "closed" || (!alive && (running || late))) {
         const runtime = await orcaRuntime(watching.orcaBin);
         // An Orca that does not answer, or another one than the terminal was opened in.
         const orcas = runtime === undefined || runtime !== session.runtime;

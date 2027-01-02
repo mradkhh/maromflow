@@ -5,30 +5,42 @@ import { resolve } from "node:path";
 import { git } from "../outbox/git.ts";
 
 /**
- * One Router per config folder, and one per repository of a checkout, so that two config folders
- * cannot drive one repository. Each lock is a socket in Linux's abstract namespace: the kernel
- * frees it when the process ends, however it ends. Returns how to give both up.
+ * One Router per config folder, one per repository of a checkout and one per repository on GitHub,
+ * so that neither two config folders nor two clones can drive one repository. Each lock is a socket
+ * in Linux's abstract namespace: the kernel frees it when the process ends, however it ends.
+ * Returns how to give them up.
  */
-export async function lockRouter(configDir: string, checkout: string): Promise<() => void> {
-  const config = await take(
-    address(configDir),
-    `another Router is running with the config folder ${configDir}`,
-  );
+export async function lockRouter(
+  configDir: string,
+  checkout: string,
+  target: { api: string; repository: string },
+): Promise<() => void> {
+  const held: { close(): void }[] = [];
+  const release = () => {
+    for (const lock of held.splice(0).reverse()) lock.close();
+  };
+  const lock = async (kind: string, of: string, what: string) => {
+    const name = createHash("sha256").update(of).digest("hex");
+    const message = `another Router is running ${what}`;
+    held.push(await take(`\0maromflow-${kind}-${name}`, message));
+  };
   try {
+    held.push(
+      await take(
+        address(configDir),
+        `another Router is running with the config folder ${configDir}`,
+      ),
+    );
     // The git folder, which every worktree of the repository shares.
     const common = await git(["-C", checkout, "rev-parse", "--git-common-dir"]);
-    const repository = common.code === 0 ? resolve(checkout, common.stdout.trim()) : checkout;
-    const name = createHash("sha256").update(realpathSync(repository)).digest("hex");
-    const repo = await take(
-      `\0maromflow-checkout-${name}`,
-      `another Router is running on the checkout ${checkout}, with another config folder`,
-    );
-    return () => {
-      repo.close();
-      config.close();
-    };
+    const folder = common.code === 0 ? resolve(checkout, common.stdout.trim()) : checkout;
+    const where = `on the checkout ${checkout}, with another config folder`;
+    await lock("checkout", realpathSync(folder), where);
+    const repository = `${target.api.replace(/\/+$/, "")}/${target.repository}`.toLowerCase();
+    await lock("repository", repository, `for ${target.repository}, with another config folder`);
+    return release;
   } catch (error) {
-    config.close();
+    release();
     throw error;
   }
 }

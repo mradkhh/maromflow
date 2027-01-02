@@ -25,6 +25,7 @@ export async function sendUnsent(sending: Sending, job: JobState): Promise<void>
     if (next.notBefore !== undefined && clock.now() < next.notBefore) return;
     try {
       if ("unlabel" in next) await outbox.removeLabel(next.unlabel);
+      else if ("resolve" in next) await outbox.resolveThread(next.resolve);
       else await outbox.stageReport(next);
     } catch (error) {
       // About every Job alike: the Router waits, and counts nothing.
@@ -35,7 +36,12 @@ export async function sendUnsent(sending: Sending, job: JobState): Promise<void>
         saveJob(configDir, job);
         return;
       }
-      const what = "unlabel" in next ? "the label cannot be removed" : "a report cannot be sent";
+      const what =
+        "unlabel" in next
+          ? "the label cannot be removed"
+          : "resolve" in next
+            ? "a thread cannot be resolved"
+            : "a report cannot be sent";
       log(`#${job.issue}: ${what}: ${explain(error)}`);
     }
     job.unsent?.shift();

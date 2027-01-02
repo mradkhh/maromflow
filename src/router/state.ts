@@ -154,7 +154,12 @@ export interface Redraft {
 }
 
 /** A write to GitHub that nothing waits for: it is tried until it gets through or cannot. */
-export type Unsent = ({ stage: string; attempt: number; text: string } | { unlabel: string }) & {
+export type Unsent = (
+  | { stage: string; attempt: number; text: string }
+  | { unlabel: string }
+  /** A review thread of the owner's that maromflow answered. */
+  | { resolve: string }
+) & {
   tries?: number;
   notBefore?: number;
 };
@@ -186,6 +191,10 @@ export interface RunningAttempt {
 /** What the Router keeps of one Job, in the Job's folder under the config folder. */
 export interface JobState {
   issue: number;
+  /** Of a rebuilt Job: its branch is proven to be its own, by what the App wrote. */
+  proven?: true;
+  /** The rebuild could not be finished: it is made anew once the Job goes on. */
+  rebuildAgain?: true;
   /** What was rebuilt from GitHub and what was lost, of a Job whose state was: for `status`. */
   rebuilt?: string;
   /** The issue's title, as last seen: for `maromflow status`. */

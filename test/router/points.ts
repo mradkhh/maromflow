@@ -1,10 +1,11 @@
 // One full chain that a test stops a Router in, and what is to be the same of every run of it: a
-// spec that is split into two tickets, built, verified, reviewed with one finding, fixed,
-// published, watched over one comment of the owner, and merged.
+// spec that is split into two tickets, built, verified, reviewed (a first Review fails, the next
+// has one finding), fixed, published, watched over one comment of the owner, and merged.
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
+import type { Entry } from "../../src/router/ledger.ts";
 import { type FakeRequest, hostGit } from "../fake-github/server.ts";
 import { processesWith } from "../worker/fixture.ts";
 import { ANSWERS, LIMITS, notified, result, SAY, state } from "./watching.ts";
@@ -32,7 +33,12 @@ const WORKER = `
 ${held("worker", '"$FAKE_SCRIPTS"')}
 if [ -f "$BRIEF/diff.md" ]; then
   kind=review
-  if [ ! -f "$FAKE_SCRIPTS/found" ]; then
+  if [ ! -f "$FAKE_SCRIPTS/failed" ]; then
+    # A Review that commits has failed, whether or not anyone watched it end.
+    ${commit}
+    ${result({ status: "done", summary: "Changed it.", findings: [] })}
+    touch "$FAKE_SCRIPTS/failed"
+  elif [ ! -f "$FAKE_SCRIPTS/found" ]; then
     ${result({ status: "done", summary: "One.", findings: [FINDING] })}
     touch "$FAKE_SCRIPTS/found"
   else
@@ -74,7 +80,9 @@ export interface Start {
   node?: string[];
 }
 
-/** Loaded into a Router: kills it at a save of Job state, and notes the saves in `file`. */
+/**
+ * Loaded into a Router: kills it at the save that `point` names, and notes the saves in `file`.
+ */
 export const atSave = (point: string, file = ""): Start => ({
   env: { CRASH_SAVE: point, SAVES_FILE: file },
   node: ["--import", PRELOAD],
@@ -161,7 +169,13 @@ const plain = (text: string) =>
 export function outcome(w: World) {
   const ran = join(w.scripts, "ran");
   const job = state(w);
-  const ledger = readFileSync(join(w.configDir, "ledger.jsonl"), "utf8");
+  const ledger = readFileSync(join(w.configDir, "ledger.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Entry);
+  // A Router that is stopped adds `killed` entries, and may run a script anew after it was done.
+  const ended = ledger.filter((entry) => entry.outcome !== "killed");
+  const of = (entries: Entry[]) => entries.map((entry) => `${entry.stage} ${entry.outcome}`).sort();
   return {
     writes: w.github.writes.map(plain).sort(),
     comments: [1, ...w.github.pulls.map((pull) => pull.number)]
@@ -171,7 +185,9 @@ export function outcome(w: World) {
     threads: w.github.threads.map(({ resolved, comments }) => [resolved, comments.length]),
     workers: existsSync(ran) ? readFileSync(ran, "utf8").trim().split("\n").sort() : [],
     failures: [job.failures, job.verifyFailures ?? 0, job.reviewFailures ?? 0],
-    failed: ledger.split("\n").filter((line) => line.includes('"outcome":"failed"')).length,
+    entriesWithOneId: ledger.length - new Set(ledger.map((entry) => entry.id)).size,
+    ofWorkers: of(ended.filter((entry) => entry.agent !== undefined)),
+    ofScripts: [...new Set(of(ended.filter((entry) => entry.agent === undefined)))],
   };
 }
 
@@ -185,11 +201,11 @@ export function onWrites(w: World, seen: (count: number, request: FakeRequest) =
 
 export interface Point {
   /**
-   * A request that changes something on GitHub; a save of Job state; the branch taking a Worker's
-   * commits; while a Worker runs, which lives on ("before") or dies with the Router ("after");
+   * A request that changes something on GitHub; a save of Job state; a save of what a Worker is
+   * taken up by; the branch taking a Worker's commits; while a Worker runs, which lives on ("before") or dies with the Router ("after");
    * while the install or verify command runs.
    */
-  kind: "write" | "save" | "landing" | "worker" | "command";
+  kind: "write" | "save" | "session" | "landing" | "worker" | "command";
   n: number;
   when: "before" | "after";
 }
@@ -246,11 +262,13 @@ export async function uninterrupted({ commands = false } = {}) {
   });
   const file = join(w.root, "saves");
   const git = crashingGit(w, 0, "before");
-  const save = atSave("0", file);
+  const save = atSave("", file);
   expect(await drive(w, { ...save, env: { ...save.env, ...git.env } })).toBe(1);
+  const saved = readFileSync(file, "utf8").split("\n");
   const counts = {
     write: writes,
-    save: lines(file),
+    save: saved.filter((name) => name === "state.json").length,
+    session: saved.filter((name) => name === "session.json").length,
     landing: lines(join(w.root, "landings")),
     worker: lines(join(w.scripts, "workers")),
     command: lines(join(w.scripts, "commands")),
@@ -273,8 +291,8 @@ export async function stopAt(point: Point, expected: Outcome, tries = 3): Promis
   const w = await chain({ commands: kind === "command" });
   let ticket = false;
   let first: Driven;
-  if (kind === "save") {
-    first = atSave(`${n} ${when}`);
+  if (kind === "save" || kind === "session") {
+    first = atSave(`${kind === "save" ? "state" : "session"}.json ${n} ${when}`);
   } else if (kind === "landing") {
     first = crashingGit(w, n, when);
   } else if (kind === "write") {
@@ -367,7 +385,7 @@ export async function testPoints(part: number, parts: number): Promise<void> {
   const plain = await uninterrupted();
   const commands = await uninterrupted({ commands: true });
   const all = [
-    ...points(plain.counts, "write", "save", "landing", "worker").map((point) => ({
+    ...points(plain.counts, "write", "save", "session", "landing", "worker").map((point) => ({
       ...point,
       expected: plain.expected,
     })),

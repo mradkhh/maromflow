@@ -37,7 +37,8 @@ export function git(
     if (value !== undefined) clean[name] = value;
   }
   return new Promise((resolve, reject) => {
-    const child = spawn("git", ["-c", "core.hooksPath=/dev/null", ...args], {
+    const settings = ["core.hooksPath=/dev/null", "core.fsync=committed,loose-object,reference"];
+    const child = spawn("git", [...settings.flatMap((one) => ["-c", one]), ...args], {
       env: { ...clean, ...env },
       stdio: ["ignore", "pipe", "pipe"],
       // Its own process group, so that a timeout also ends helpers such as `git-remote-http`,

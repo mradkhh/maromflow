@@ -1,10 +1,20 @@
 // What a Router, Orca or a stop of the computer leaves behind, and how the next one goes on.
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
-import type { Entry } from "../../src/router/ledger.ts";
 import { hostGit } from "../fake-github/server.ts";
 import { processesWith } from "../worker/fixture.ts";
+import {
+  attempts,
+  forget,
+  go,
+  ledger,
+  lost,
+  orphan,
+  published,
+  stageDir,
+  WAITS,
+} from "./restarting.ts";
 import { BRANCH, notified, result, started, state, ticks } from "./watching.ts";
 import {
   CLEAN,
@@ -15,39 +25,12 @@ import {
   until,
   WORK,
   type World,
-  type WorldOptions,
   world,
 } from "./world.ts";
 
 afterAll(removeWorlds);
 
-/** A Worker that says it runs, and ends once the test lets it. */
-const WAITS = `
-touch "$FAKE_SCRIPTS/running"
-while [ ! -f "$FAKE_SCRIPTS/go" ]; do sleep 0.05; done
-${WORK}`;
-
-const ledger = (w: World) =>
-  readFileSync(join(w.configDir, "ledger.jsonl"), "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as Entry);
-const attempts = (w: World) =>
-  ledger(w).map(({ stage, attempt, outcome }) => `${stage} ${attempt} ${outcome}`);
-const stageDir = (w: World) => w.terminals()[0]?.launch.stageDir as string;
-const go = (w: World) => writeFileSync(join(w.scripts, "go"), "");
 const builds = (w: World) => w.reports(1).filter((body) => body.includes("Build: done"));
-
-/** A Job whose Build Worker runs, its Router killed. */
-async function orphan(options: WorldOptions = {}, worker = WAITS) {
-  const w = await world({ policy: { limits: { attempts: 1 } }, ...options });
-  w.script(worker);
-  w.ticket(1);
-  const router = w.start();
-  await until(() => existsSync(join(w.scripts, "running")));
-  await router.stop("SIGKILL");
-  return w;
-}
 
 describe("a Worker that outlived its Router", () => {
   test("is watched again, as the same attempt, and its result is taken", async () => {
@@ -205,25 +188,8 @@ describe("Orca stopping under a Stage", () => {
   });
 });
 
-/** The Job's local state is lost: all that is in its folder. */
-const forget = (w: World, issue = 1) => {
-  rmSync(join(w.configDir, "jobs", String(issue)), { recursive: true, force: true });
-  rmSync(join(w.configDir, "ledger.jsonl"), { force: true });
-};
-
 const count = (w: World, write: string) =>
   w.github.writes.filter((one) => one.startsWith(write)).length;
-
-/** A world, its Router run until `done`, then stopped and its Job forgotten. */
-async function lost(done: (w: World) => boolean | undefined, options: WorldOptions = {}) {
-  const w = await world(options);
-  w.ticket(1);
-  const router = w.start();
-  await until(() => done(w));
-  await router.stop();
-  forget(w);
-  return w;
-}
 
 /** A Job that stopped in its Review, before it has published anything, and was forgotten. */
 async function reviewing() {
@@ -238,9 +204,6 @@ async function reviewing() {
   w.review(CLEAN);
   return { w };
 }
-
-const published = (w: World) =>
-  w.github.comments(1).some((comment) => comment.body.includes("Publish: done"));
 
 describe("a labelled issue whose Job state is gone", () => {
   test("with an open pull request is watched, and nothing is sent twice", async () => {

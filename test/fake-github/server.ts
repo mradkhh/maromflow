@@ -193,6 +193,8 @@ export async function startFakeGitHub(
   const requests: FakeRequest[] = [];
   const tokenRequests: unknown[] = [];
   const lose: ((request: FakeRequest) => boolean)[] = [];
+  /** The events of pull requests, which are not among the issues. */
+  const pullEvents = new Map<number, { event: string; created_at: string }[]>();
   /** Sees each request that changes something, before it does; `true` drops it without effect. */
   let onWrite: ((request: FakeRequest) => boolean) | undefined;
   const dropped = (request: FakeRequest, body = "") => {
@@ -318,6 +320,9 @@ export async function startFakeGitHub(
       const pull = pulls.find((candidate) => candidate.node_id === variables.id);
       if (!pull) return failed("no such pull request");
       pull.draft = false;
+      const created_at = new Date().toISOString();
+      const earlier = pullEvents.get(pull.number) ?? [];
+      pullEvents.set(pull.number, [...earlier, { event: "ready_for_review", created_at }]);
       writes.push(`ready #${pull.number}`);
       return ok({ markPullRequestReadyForReview: { pullRequest: { isDraft: false } } });
     }
@@ -645,7 +650,10 @@ export async function startFakeGitHub(
       return { status: 200, body: issue.labels.map((label) => ({ name: label })) };
     }
     const events = rest.match(/^\/issues\/(\d+)\/events$/);
-    if (events) return page(issues.get(Number(events[1]))?.events ?? [], at);
+    if (events) {
+      const number = Number(events[1]);
+      return page<object>(issues.get(number)?.events ?? pullEvents.get(number) ?? [], at);
+    }
 
     const one = rest.match(/^\/issues\/(\d+)$/);
     if (one && method === "GET") {
