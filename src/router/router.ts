@@ -464,6 +464,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
           }
           saveJob(configDir, job);
           jobs.set(number, job);
+          // A Gate that the rebuild opened has its terminal at once.
+          await showGate(job);
         } catch (error) {
           // Without GitHub's word the issue is not new: it waits, and is asked about again.
           jobs.set(number, "unreadable");

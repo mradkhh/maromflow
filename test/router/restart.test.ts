@@ -386,7 +386,7 @@ fi`,
     await next.idle();
     expect(next.log()).toContain("for the tickets of the spec");
     expect(state(w).gate.why).toContain("#101");
-    await ticks(next, () => w.gates().some((gate) => !gate.closed() && gate.alive()));
+    await until(() => w.gates().some((gate) => !gate.closed() && gate.alive()));
     expect(count(w, "issue #")).toBe(1);
   });
 
