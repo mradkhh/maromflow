@@ -748,6 +748,10 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     await adopt();
     if (!(await orcaRunning(orcaBin))) {
       note("orca", "Orca is closed; waiting for it");
+      // A Worker needs no Orca to be watched: by its processes and files.
+      if ([...running.values()].some(({ resume }) => resume !== undefined)) {
+        await takeUp(await repoConfig(), []);
+      }
       return;
     }
     if (said.has("orca")) log("Orca is back");

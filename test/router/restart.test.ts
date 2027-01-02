@@ -70,6 +70,19 @@ describe("a Worker that outlived its Router", () => {
     expect(state(w).failures).toBe(0);
   });
 
+  test("is watched again also while Orca is closed", async () => {
+    const w = await orphan();
+    w.orcaClosed(true);
+    const next = w.start();
+    await until(() => next.log().includes("which an earlier run started"));
+    go(w);
+    await until(() => attempts(w).length === 2);
+    expect(attempts(w)[1]).toBe("build 1 done");
+    w.orcaClosed(false);
+    await ticks(next, () => w.github.pulls.length === 1);
+    expect(builds(w)).toHaveLength(1);
+  });
+
   test("is found by its title when Orca no longer knows its handle", async () => {
     const w = await orphan({}, `${WAITS.replace(WORK, "")}exit 0`);
     // As after a restart of Orca: the terminal is there under another handle.
