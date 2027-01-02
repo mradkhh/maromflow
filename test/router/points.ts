@@ -137,7 +137,14 @@ export async function drive(w: World, first: Driven = {}): Promise<number> {
     if (thread.resolved && pull.state === "open") w.github.merge(pull.number);
   }
   expect(over(), router.log()).toBe(true);
-  await router.stop();
+  // No exit code: it was killed, as the chain ended. The next one must find nothing to do.
+  if ((await router.stop()) === null) {
+    await first.between?.();
+    const last = w.start();
+    routers += 1;
+    await last.idle();
+    await last.stop();
+  }
   return routers;
 }
 
