@@ -422,6 +422,16 @@ export async function world(options: WorldOptions = {}) {
       if (closed) writeFileSync(flag, "");
       else rmSync(flag, { force: true });
     },
+    /** Kills the Workers and their terminals' processes, as a stop of the computer would. */
+    async killWorkers(): Promise<void> {
+      const stages = terminals().map(({ launch }) => launch.stageDir);
+      for (const pid of processesWith(...stages)) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+      await until(() => processesWith(...stages).length === 0);
+    },
     /** The Routers, before what they started: they would start more. */
     kill(): void {
       for (const router of routers) router.kill("SIGKILL");

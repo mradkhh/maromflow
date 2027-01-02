@@ -297,7 +297,7 @@ describe.concurrent("Review", { timeout: 90_000 }, () => {
     expect(rounds(w).filter((round) => round?.startsWith("review "))).toHaveLength(2);
   });
 
-  test("starts a killed Review again, as no failure", async () => {
+  test("watches on a Review that outlived the Router, as the same attempt", async () => {
     const w = await world({ policy: { limits: { attempts: 1 } } });
     const go = join(w.root, "go");
     const started = join(w.root, "started");
@@ -306,10 +306,12 @@ describe.concurrent("Review", { timeout: 90_000 }, () => {
     const router = w.start();
     await until(() => existsSync(started));
     await router.stop("SIGKILL");
+    const next = w.start();
+    await until(() => next.log().includes("which an earlier run started"));
     writeFileSync(go, "");
-    await w.start().idle();
+    await next.idle();
 
-    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "review 2", "publish 1"]);
+    expect(rounds(w)).toEqual(["prepare 1", "build 1", "verify 1", "review 1", "publish 1"]);
     expect(state(w).reviewFailures ?? 0).toBe(0);
   });
 
@@ -528,6 +530,7 @@ fi`);
     const router = w.start();
     await until(() => existsSync(started));
     await router.stop("SIGKILL");
+    await w.killWorkers();
     // As after the Worker's commit reached the branch.
     const [, worktree] = hostGit(w.checkout, "worktree", "list", "--porcelain").match(
       /worktree (.*maromflow-widgets-1)\n/,

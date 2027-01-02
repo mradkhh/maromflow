@@ -18,8 +18,10 @@ import { type AgentName, readPolicy } from "../settings/policy.ts";
 import type { RepoConfig } from "../settings/repo-config.ts";
 import { type Agent, claudeAgent, claudeLocalAgent } from "../worker/agent.ts";
 import { orcaRunning } from "../worker/orca.ts";
-import { killStagesIn } from "../worker/process-tree.ts";
+import { killStage } from "../worker/process-tree.ts";
 import { hostMatches } from "../worker/sandbox.ts";
+import { endLeftovers } from "../worker/script.ts";
+import { readSession } from "../worker/session.ts";
 import { applyAnswer } from "./answered.ts";
 import { baseBranches } from "./base.ts";
 import type { Issue } from "./brief.ts";
@@ -29,7 +31,7 @@ import { askedWait, explain, isRateLimit, isTokenError } from "./errors.ts";
 import { dropFolders } from "./folders.ts";
 import { closeGate, keepTerminal, resume } from "./gate.ts";
 import { advanceJob, type Turn } from "./job.ts";
-import { readLedger, record } from "./ledger.ts";
+import { record } from "./ledger.ts";
 import { lockRouter } from "./lock.ts";
 import { closeNotice } from "./notice.ts";
 import { createPace } from "./pace.ts";
@@ -107,6 +109,8 @@ interface Running {
   /** Ends this Stage and no other. */
   end: AbortController;
   done: Promise<void>;
+  /** The folder of a Stage whose Worker an earlier Router started, until it is taken up. */
+  resume?: string | undefined;
 }
 
 /** Runs until `signal` aborts. Throws only before the first poll, for wrong settings. */
@@ -488,7 +492,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         ready.push(issue);
       }
     }
-    return { open, ready };
+    return { open, ready, issues };
   }
 
   /** In the order in which the entry label was put on the issues. */
@@ -561,11 +565,10 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     if (stage === "verify" && count((other) => other.stage === stage) >= limits.verifyStages) {
       return;
     }
-    const url = policy.claudeLocal?.url ?? "";
-    const serverDown = async () => agent === "claude-local" && !(await answers(url));
     if (agent === "claude-local") {
+      const url = policy.claudeLocal?.url ?? "";
       if (count((other) => other.agent === agent) >= limits.claudeLocalStages) return;
-      if (await serverDown()) {
+      if (!(await answers(url))) {
         note("claude-local", `claude-local: nothing answers at ${url}; its Stages wait`);
         return;
       }
@@ -576,11 +579,25 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       // Until a status line has told of the limits, one Worker finds out.
       if (!pace.hasReading() && count((other) => other.agent === agent) > 0) return;
     }
-    const end = new AbortController();
+    const entry: Running = { stage, agent, end: new AbortController(), done: Promise.resolve() };
+    advance(job, issue, config, entry, { ...(choice && { choice }) });
+  }
+
+  /** Runs the Job's Stage, or takes it up, beside the polls. */
+  function advance(
+    job: JobState,
+    issue: ListedIssue,
+    config: RepoConfig,
+    entry: Running,
+    more: { choice?: NonNullable<StageContext["choice"]>; resume?: string },
+  ): void {
+    const { agent, end } = entry;
+    const url = policy.claudeLocal?.url ?? "";
+    const serverDown = async () => agent === "claude-local" && !(await answers(url));
     const context = {
       ...contextOf(job, issue, config),
       signal: AbortSignal.any([signal, end.signal]),
-      ...(choice && { choice }),
+      ...more,
       ...(agent === "claude" && {
         onStatus(text: string) {
           // The first reading may let another Worker start.
@@ -588,7 +605,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         },
       }),
     };
-    const done = advanceJob(context, job, clock, turn({ run: true, serverDown }))
+    entry.done = advanceJob(context, job, clock, turn({ run: true, serverDown }))
       .then(
         (result) => {
           if (result === "wait") parked.add(job.issue);
@@ -600,14 +617,86 @@ export async function runRouter(options: RouterOptions): Promise<void> {
         },
       )
       .finally(() => {
-        running.delete(job.issue);
+        // Not taken up after all: its Worker is still to be.
+        if (more.resume !== undefined && job.running) entry.resume = more.resume;
+        else running.delete(job.issue);
         wake.abort();
       });
-    running.set(job.issue, { stage, agent, end, done });
+    running.set(job.issue, entry);
+  }
+
+  /**
+   * Ends what a Router that stopped dead left of a Stage that has no Worker to take up, and writes
+   * the Ledger entry it did not get to write. The Stage starts again.
+   */
+  async function recordLost(job: JobState): Promise<void> {
+    const stages = join(jobDir(configDir, job.issue), "stages");
+    if (existsSync(stages)) {
+      if (!(await endLeftovers(realpathSync(stages)))) {
+        log(`#${job.issue}: processes of an earlier Stage did not end`);
+      }
+      await dropFolders({ configDir, log }, job, true);
+    }
+    const lost = job.running as NonNullable<JobState["running"]>;
+    try {
+      record(configDir, job.issue, lost, "killed", undefined, clock.now());
+    } catch (error) {
+      ledgerFailed(error);
+    }
+    delete job.running;
+    saveJob(configDir, job);
+  }
+
+  /**
+   * Looks at the attempts that no Stage of this Router runs: a Worker that an earlier Router started
+   * counts as running from here on, and is taken up once its issue has been looked at.
+   */
+  async function adopt(): Promise<void> {
+    for (const job of readable(localJobs())) {
+      const { running: lost } = job;
+      if (!lost) continue;
+      const worker = lost.worker;
+      if (!worker || job.status !== "open" || !readSession(worker.stageDir)) {
+        await recordLost(job);
+        continue;
+      }
+      running.set(job.issue, {
+        stage: lost.stage,
+        agent: worker.agent,
+        end: new AbortController(),
+        done: Promise.resolve(),
+        resume: worker.stageDir,
+      });
+    }
+  }
+
+  /** Takes up the adopted Workers. One whose issue is closed or gone is ended at once. */
+  async function takeUp(config: RepoConfig, issues: ListedIssue[]): Promise<void> {
+    const waiting = [...running].flatMap(([issue, entry]) =>
+      entry.resume === undefined || parked.has(issue) ? [] : [{ issue, entry }],
+    );
+    await forEach(waiting, async ({ issue: number, entry }) => {
+      const job = readJob(configDir, number);
+      const { resume } = entry;
+      if (!job?.running || resume === undefined) {
+        running.delete(number);
+        return;
+      }
+      let issue = issues.find((one) => one.number === number) ?? (await issueNow(number));
+      if (typeof issue === "string") {
+        entry.end.abort();
+        issue = { number, title: job.title ?? "", body: "", created_at: "" };
+      }
+      // A stop may have come meanwhile, which takes the entry away.
+      if (running.get(number) !== entry) return;
+      delete entry.resume;
+      advance(job, issue, config, entry, { resume });
+    });
   }
 
   /** One poll: what needs no Stage is done, and then the free slots are filled. */
   async function poll(watch: boolean): Promise<void> {
+    await adopt();
     if (!(await orcaRunning(orcaBin))) {
       note("orca", "Orca is closed; waiting for it");
       return;
@@ -618,7 +707,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     await forEach(readable(localJobs()), showGate);
     pace.stop();
     const config = await repoConfig();
-    const { open, ready } = await survey(config, watch);
+    const { open, ready, issues } = await survey(config, watch);
+    await takeUp(config, issues);
 
     const issueOf = new Map(open.map(([job, issue]) => [job, issue]));
     const due: [JobState, ListedIssue][] = [];
@@ -685,30 +775,6 @@ export async function runRouter(options: RouterOptions): Promise<void> {
   }
 
   /**
-   * Ends what a Router that stopped dead left running of a Stage, so that it does not run beside
-   * the next one, and writes the Ledger entry it did not get to write.
-   */
-  async function recordLost(): Promise<void> {
-    for (const job of readable(localJobs())) {
-      const { running: lost } = job;
-      if (!lost) continue;
-      const stages = join(jobDir(configDir, job.issue), "stages");
-      if (existsSync(stages) && !(await killStagesIn(realpathSync(stages)))) {
-        log(`#${job.issue}: processes of an earlier Stage did not end`);
-      }
-      if (!readLedger(configDir).entries.some((entry) => entry.id === lost.id)) {
-        try {
-          record(configDir, job.issue, lost, "killed", undefined, clock.now());
-        } catch (error) {
-          ledgerFailed(error);
-        }
-      }
-      delete job.running;
-      saveJob(configDir, job);
-    }
-  }
-
-  /**
    * A Stage of a Job that is to stop is ended at once; otherwise the Router is woken, and puts the
    * Job on Hold before it does anything else.
    */
@@ -717,8 +783,12 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       for (const number of jobNumbers(configDir)) {
         if (!stopRequested(configDir, number)) continue;
         const stage = running.get(number);
-        if (stage) stage.end.abort();
-        else if (!stuck.has(number)) wake.abort();
+        if (stage && stage.resume === undefined) stage.end.abort();
+        else if (!stuck.has(number)) {
+          // A Worker that is not yet taken up is ended with the Job's other processes.
+          running.delete(number);
+          wake.abort();
+        }
       }
     } catch (error) {
       note("stop", `${explain(error)}; trying again later`);
@@ -742,7 +812,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     }
   }
 
-  const unlock = await lockRouter(configDir);
+  const unlock = await lockRouter(configDir, policy.checkout);
   let watching: NodeJS.Timeout | undefined;
   let pace: ReturnType<typeof createPace>;
   try {
@@ -753,7 +823,6 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       now: () => clock.now(),
       log,
     });
-    await recordLost();
     log(`watching ${policy.repository} every ${policy.pollMs / 1000} s`);
     watching = setInterval(watchStops, STOP_CHECK_MS);
     let next = 0;
@@ -789,6 +858,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     clearInterval(watching);
     // The Stages end by the same signal; the lock is held until the last of them has.
     await Promise.all([...running.values()].map(({ done }) => done));
+    // A clean stop ends every Stage, also one whose Worker was not yet taken up.
+    await Promise.all([...running.values()].map(({ resume }) => resume && killStage(resume)));
     log("stopped");
     unlock();
   }

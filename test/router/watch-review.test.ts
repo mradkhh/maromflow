@@ -455,7 +455,6 @@ exec '${real}/git' "$@"
     const dying = w.start({ PATH: `${bin}:${process.env.PATH}` });
     await dying.exited;
     expect(existsSync(join(w.root, "crash"))).toBe(false);
-    expect(state(w).watch.landing).toBeDefined();
     const next = w.start();
     await next.idle();
     await ticks(next, () => thread.resolved);

@@ -4,6 +4,7 @@
  */
 import { linkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { syncFolder } from "../durable.ts";
 import { type Decision, type Gate, jobDir, type TextGate } from "../router/state.ts";
 import { checkSplit, MAX_PLAN_CHARS, type SplitTicket } from "../worker/split.ts";
 import { readWorkerFile } from "../worker/worker-file.ts";
@@ -108,6 +109,7 @@ export function saveDecisions(
     flush: true,
   });
   renameSync(next, file);
+  syncFolder(jobDir(configDir, issue));
 }
 
 /**
@@ -169,6 +171,7 @@ export function writeAnswer(configDir: string, issue: number, gate: Gate, answer
   try {
     // Unlike a rename, this never replaces an answer that came in between.
     linkSync(next, file);
+    syncFolder(jobDir(configDir, issue));
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;

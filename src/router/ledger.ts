@@ -4,6 +4,7 @@
  */
 import { appendFileSync, closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { syncFolder } from "../durable.ts";
 import type { AgentName } from "../settings/policy.ts";
 import { MAX_STATUS_BYTES, readUsage, STATUS_FILE, type Tokens } from "../worker/usage.ts";
 import { readWorkerFile } from "../worker/worker-file.ts";
@@ -74,6 +75,8 @@ export function appendEntry(configDir: string, entry: Entry): void {
   } finally {
     closeSync(fd);
   }
+  // Of a Ledger that this line made.
+  syncFolder(configDir);
 }
 
 /** Writes the one entry of an attempt that has ended, with what its Worker used. */
@@ -87,6 +90,8 @@ export function record(
   endedAt: number,
 ): void {
   const { id, stage, attempt, worker } = running;
+  // A Router that was stopped between this and the save of the Job comes by again.
+  if (readLedger(configDir).entries.some((entry) => entry.id === id)) return;
   let used: Partial<Entry> = {};
   if (worker) {
     const { agent, model, escalated, stageDir } = worker;

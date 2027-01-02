@@ -135,7 +135,6 @@ export async function update(context: StageContext, job: JobState): Promise<Ende
   const count = queueAnswers(context, job, watch);
   delete watch.round;
   delete watch.answers;
-  delete watch.landing;
   // A note is for the work of one round; without a Review nothing else ends it.
   if (job.note?.had) delete job.note;
   const pushed = sent ? `Pushed commit \`${verified.slice(0, 7)}\`.` : "Nothing new to push.";

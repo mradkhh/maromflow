@@ -9,7 +9,7 @@ interface Reply {
     terminal?: { handle?: string; exitCause?: unknown };
     terminals?: { handle: string; title?: string; verdict?: string }[];
     app?: { running?: boolean };
-    runtime?: { reachable?: boolean };
+    runtime?: { reachable?: boolean; runtimeId?: string };
   };
   error?: { code?: string; message?: string };
 }
@@ -29,11 +29,21 @@ async function orca(bin: string, args: string[], timeout = 30_000): Promise<Repl
   return JSON.parse(output.stdout) as Reply;
 }
 
-/** Whether Orca is open and answers. */
-export async function orcaRunning(bin: string): Promise<boolean> {
+async function status(bin: string) {
   const reply = await orca(bin, ["status"]).catch(() => undefined);
   const result = reply?.ok ? reply.result : undefined;
-  return result?.app?.running === true && result.runtime?.reachable === true;
+  const running = result?.app?.running === true && result.runtime?.reachable === true;
+  return running ? { runtime: result.runtime?.runtimeId ?? "" } : undefined;
+}
+
+/** Whether Orca is open and answers. */
+export async function orcaRunning(bin: string): Promise<boolean> {
+  return (await status(bin)) !== undefined;
+}
+
+/** Names the Orca that runs now: one that was restarted has another. None while it does not answer. */
+export async function orcaRuntime(bin: string): Promise<string | undefined> {
+  return (await status(bin))?.runtime;
 }
 
 /**
@@ -83,6 +93,13 @@ export async function removeWorktree(bin: string, path: string): Promise<void> {
 export function orcaTerminals(bin: string) {
   const call = (args: string[]) => orca(bin, ["terminal", ...args]);
 
+  async function state(handle: string): Promise<"open" | "closed" | "unreachable"> {
+    const reply = await call(["show", "--terminal", handle]).catch(() => undefined);
+    if (!reply) return "unreachable";
+    if (!reply.ok) return GONE.includes(reply.error?.code ?? "") ? "closed" : "unreachable";
+    return reply.result?.terminal?.exitCause === undefined ? "open" : "closed";
+  }
+
   async function close(handle: string): Promise<void> {
     const reply = await call(["close", "--terminal", handle, "--tab"]);
     if (!reply.ok && !GONE.includes(reply.error?.code ?? "")) {
@@ -108,15 +125,27 @@ export function orcaTerminals(bin: string) {
 
     /** True only when Orca says so: an unreachable Orca is not a closed terminal. */
     async isClosed(handle: string): Promise<boolean> {
-      const reply = await call(["show", "--terminal", handle]).catch(() => undefined);
-      if (!reply) return false;
-      if (!reply.ok) return GONE.includes(reply.error?.code ?? "");
-      const terminal = reply.result?.terminal;
-      return terminal?.exitCause !== undefined;
+      return (await state(handle)) === "closed";
     },
 
-    async send(handle: string, text: string): Promise<void> {
-      await call(["send", "--terminal", handle, "--text", text, "--enter"]);
+    state,
+
+    /** Whether Orca took the text. */
+    async send(handle: string, text: string): Promise<boolean> {
+      const args = ["send", "--terminal", handle, "--text", text, "--enter"];
+      return (await call(args).catch(() => undefined))?.ok === true;
+    },
+
+    /**
+     * The handle of the terminal with this title that has not ended. A handle does not outlive a
+     * restart of Orca; the title that was given to a tab does. None while Orca does not answer.
+     */
+    async titled(worktree: string, title: string): Promise<string | undefined> {
+      const reply = await call(["list", "--worktree", worktree]).catch(() => undefined);
+      const found = reply?.result?.terminals?.find(
+        (terminal) => terminal.title === title && terminal.verdict !== "exited",
+      );
+      return found?.handle;
     },
 
     close,

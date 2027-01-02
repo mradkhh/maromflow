@@ -135,7 +135,7 @@ function waiting(job: JobState, { running, paced, now }: Seen): string {
     return `Hold (${how}). To end it, put the ${label} on the issue again.`;
   }
   if (job.running) {
-    return running ? "Running." : "Was running. It starts again with the Router.";
+    return running ? "Running." : "Was running. The next Router takes it up.";
   }
   if (job.unlabelled !== undefined) {
     return `The issue lacks the label ${plain(job.unlabelled, 100)}. Put it on again.`;

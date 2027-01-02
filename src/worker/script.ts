@@ -94,8 +94,8 @@ exit $code
  * A maromflow that was killed may have left a Stage running, which is killed here, and its folder
  * in \`/tmp\`, which nothing else removes.
  */
-async function endLeftovers(stages: string): Promise<void> {
-  await killStagesIn(stages);
+export async function endLeftovers(stages: string): Promise<boolean> {
+  const ended = await killStagesIn(stages);
   for (const stage of readdirSync(stages)) {
     for (const step of ["", ...STEP_FOLDERS]) {
       try {
@@ -105,6 +105,7 @@ async function endLeftovers(stages: string): Promise<void> {
       } catch {} // No launch there.
     }
   }
+  return ended;
 }
 
 export async function runScript(script: Script): Promise<ScriptEnd> {

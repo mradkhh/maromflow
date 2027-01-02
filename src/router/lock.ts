@@ -1,26 +1,49 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { connect, createServer } from "node:net";
+import { resolve } from "node:path";
+import { git } from "../outbox/git.ts";
 
 /**
- * One Router per config folder. The lock is a socket in Linux's abstract namespace: the kernel
- * frees it when the process ends, however it ends. Returns how to give it up.
+ * One Router per config folder, and one per repository of a checkout, so that two config folders
+ * cannot drive one repository. Each lock is a socket in Linux's abstract namespace: the kernel
+ * frees it when the process ends, however it ends. Returns how to give both up.
  */
-export async function lockRouter(configDir: string): Promise<() => void> {
+export async function lockRouter(configDir: string, checkout: string): Promise<() => void> {
+  const config = await take(
+    address(configDir),
+    `another Router is running with the config folder ${configDir}`,
+  );
+  try {
+    // The git folder, which every worktree of the repository shares.
+    const common = await git(["-C", checkout, "rev-parse", "--git-common-dir"]);
+    const repository = common.code === 0 ? resolve(checkout, common.stdout.trim()) : checkout;
+    const name = createHash("sha256").update(realpathSync(repository)).digest("hex");
+    const repo = await take(
+      `\0maromflow-checkout-${name}`,
+      `another Router is running on the checkout ${checkout}, with another config folder`,
+    );
+    return () => {
+      repo.close();
+      config.close();
+    };
+  } catch (error) {
+    config.close();
+    throw error;
+  }
+}
+
+async function take(path: string, held: string) {
   // Whoever only asks whether it is held is not kept.
   const server = createServer((asker) => asker.destroy());
   server.unref();
   await new Promise<void>((resolve, reject) => {
     server.once("error", (error: NodeJS.ErrnoException) => {
-      reject(
-        error.code === "EADDRINUSE"
-          ? new Error(`another Router is running with the config folder ${configDir}`)
-          : error,
-      );
+      reject(error.code === "EADDRINUSE" ? new Error(held) : error);
     });
-    server.listen(address(configDir), resolve);
+    server.listen(path, resolve);
   });
-  return () => server.close();
+  return server;
 }
 
 const address = (configDir: string) =>

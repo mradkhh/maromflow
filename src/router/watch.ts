@@ -427,7 +427,6 @@ async function startRound(
     ...(conflict !== undefined && { conflict, conflictFiles }),
   };
   delete watch.answers;
-  delete watch.landing;
   delete watch.green;
   delete job.rejectedAt;
   delete job.failed;
