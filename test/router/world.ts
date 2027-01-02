@@ -77,6 +77,8 @@ export interface WorldOptions {
   sandbox?: boolean;
   /** Where the config folder is made, in place of next to the checkout. */
   configUnder?: string;
+  /** Run the checks of `doctor`, with this in place of what they look at. */
+  checks?: object;
 }
 
 export type World = Awaited<ReturnType<typeof world>>;
@@ -179,7 +181,8 @@ export async function world(options: WorldOptions = {}) {
   function start(env: Record<string, string> = {}, config = configDir, nodeArgs: string[] = []) {
     const scriptLauncher = options.sandbox ? undefined : here("fake-launch.ts");
     const urls = { apiUrl: github.apiUrl, gitUrl: github.url };
-    const args = { configDir: config, ...urls, orcaBin, agent, scriptLauncher, ahead };
+    const checks = options.checks && { checks: options.checks };
+    const args = { configDir: config, ...urls, ...checks, orcaBin, agent, scriptLauncher, ahead };
     const program = [...nodeArgs, here("drive.ts"), JSON.stringify(args)];
     const child = spawn(process.execPath, program, {
       stdio: ["ignore", "ignore", "pipe", "ipc"],

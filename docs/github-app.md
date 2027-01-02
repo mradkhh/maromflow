@@ -2,9 +2,19 @@
 
 maromflow writes to GitHub as your own GitHub App. All steps work in a phone browser.
 
+**[`maromflow setup`](../README.md#set-up) takes you through steps 1, 3 and 4**: it prints the
+creation link for your account or organization, takes the App ID and the key, and finds the
+installation ID by itself. `maromflow doctor` names what is wrong with an App later. The steps
+below are the same by hand; steps 2 and 5 are an optional live check.
+
+A private App can be installed only on the account that owns it. For a repository of another
+account, that account creates the App (or you make yours public, and its owner installs it).
+
 ## 1. Create the App
 
-Open this link while signed in, and change `YOURNAME` (App names are unique on GitHub):
+Open this link while signed in, and change `YOURNAME` (App names are unique on GitHub). For an
+organization the page is `https://github.com/organizations/ORG/settings/apps/new`, with the same
+query:
 
 <https://github.com/settings/apps/new?name=maromflow-YOURNAME&url=https://github.com/mradkhh/maromflow&public=false&webhook_active=false&contents=write&pull_requests=write&issues=write&checks=read&actions=read&statuses=read>
 
@@ -33,7 +43,7 @@ In it, open one issue (it will be `#1`).
 
 On the App's page: **Install App** → your account → **Only select repositories** → the throwaway
 repo. The address of the page you land on ends in `/installations/NUMBER`: that is the
-**installation ID**.
+**installation ID** (setup asks GitHub for it, so you need not note it).
 
 ## 4. Put the key on the computer
 

@@ -5,6 +5,8 @@ import { parseArgs } from "node:util";
 const USAGE = `Usage: maromflow <command>
 
 Commands:
+  setup          Set maromflow up, step by step
+  doctor         Check what maromflow needs (--help for more)
   run            Take labelled tickets to merge-ready pull requests (--help for more)
   status         Show what each Job is at
   stop <issue>   End a Job's Worker and put the Job on Hold
@@ -24,6 +26,14 @@ function version(): string {
 }
 
 async function main(args: string[]): Promise<number> {
+  if (args[0] === "setup") {
+    const { setupCommand } = await import("./setup/command.ts");
+    return setupCommand(args.slice(1));
+  }
+  if (args[0] === "doctor") {
+    const { doctorCommand } = await import("./doctor/command.ts");
+    return doctorCommand(args.slice(1));
+  }
   if (args[0] === "run") {
     const { routerCommand } = await import("./router/command.ts");
     return routerCommand(args.slice(1));

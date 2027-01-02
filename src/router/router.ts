@@ -10,6 +10,10 @@
 
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+import { answers } from "../doctor/host.ts";
+import { type Places, places } from "../doctor/options.ts";
+import { blocks, show } from "../doctor/result.ts";
+import { runChecks } from "../doctor/run.ts";
 import { readAnswer } from "../gate/answer.ts";
 import { removeDrafts } from "../gate/drafts.ts";
 import { createGitHubClient, GitHubError, readPrivateKey } from "../outbox/github.ts";
@@ -24,6 +28,7 @@ import { endLeftovers } from "../worker/script.ts";
 import { readSession } from "../worker/session.ts";
 import { applyAnswer } from "./answered.ts";
 import { baseBranches } from "./base.ts";
+import { dropBlocked, saveBlocked } from "./blocked.ts";
 import type { Issue } from "./brief.ts";
 import { cleanUp } from "./cleanup.ts";
 import { type Clock, systemClock } from "./clock.ts";
@@ -55,8 +60,6 @@ import { dropJob, isIdle, look, tidy } from "./watch.ts";
 const ANSWER_CHECK_MS = 2000;
 /** How often a request of `maromflow stop` is looked for, in real time, whatever the Router does. */
 const STOP_CHECK_MS = 500;
-/** How long a server of this machine may take to answer. */
-const SERVER_CHECK_MS = 5000;
 
 export interface RouterOptions {
   configDir: string;
@@ -70,6 +73,8 @@ export interface RouterOptions {
   apiUrl?: string;
   gitUrl?: string;
   orcaBin?: string;
+  /** The checks of `doctor`, before any Stage starts: where they look, or `false` for none. */
+  checks?: Partial<Places> | false;
   workerPollMs?: number;
   scriptLauncher?: string;
 }
@@ -89,18 +94,6 @@ type IssueEvent = { event: string; created_at: string; label?: { name: string } 
 const GONE = [301, 404, 410];
 /** One such answer can be a fault of GitHub's: this many full polls in a row must say it. */
 const GONE_POLLS = 2;
-
-/** Whether anything answers HTTP at `url`. */
-async function answers(url: string): Promise<boolean> {
-  try {
-    const signal = AbortSignal.timeout(SERVER_CHECK_MS);
-    const response = await fetch(`${url}/v1/models`, { redirect: "manual", signal });
-    await response.body?.cancel();
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /** A Stage that runs, and which of the numbers of the Policy it counts for. */
 interface Running {
@@ -154,6 +147,19 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     },
   );
   const base = baseBranches(github, policy.checkout, `${gitUrl}/${policy.repository}.git`);
+  const where =
+    options.checks === false
+      ? undefined
+      : places({
+          apiUrl,
+          webUrl: gitUrl,
+          orcaBin,
+          scriptLauncher: options.scriptLauncher,
+          ...options.checks,
+        });
+  /** Until every check has passed once, no Job and no Stage starts. */
+  let cleared = where === undefined;
+  let warned = false;
   const worktrees = serial();
 
   /** What was said about each subject, so that a poll does not say it again. */
@@ -522,7 +528,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     await forEach(local, (job) => takeAnswer(job, listed(job), config));
     await forEach(local, (job) => settleStop(job, config));
     await forEach(local, (job) => endHold(job, listed(job), config));
-    await rebuildLost(config, issues, jobs);
+    // A rebuild makes a worktree: not while a check fails.
+    if (cleared) await rebuildLost(config, issues, jobs);
     if (watch) {
       const watched = local.filter(
         (job) => job.watch && job.status === "open" && !job.rebuildAgain,
@@ -618,7 +625,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
    */
   async function start(job: JobState, issue: ListedIssue, config: RepoConfig): Promise<void> {
     const { limits } = policy;
-    if (signal.aborted || running.size >= limits.stages) return;
+    if (signal.aborted || !cleared || running.size >= limits.stages) return;
     // A request that came during this poll: the Job is put on Hold first.
     if (stopRequested(configDir, job.issue)) return;
     const { stage } = job;
@@ -768,6 +775,29 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     });
   }
 
+  /** Runs the checks of `doctor`; says once what stands in the way, and once that it is gone. */
+  async function check(): Promise<void> {
+    if (!where) return;
+    const results = await runChecks(configDir, where, { service: false });
+    if (!warned) {
+      for (const one of results) if (one.state === "warning") log(show(one));
+      warned = true;
+    }
+    const wrong = results.filter(blocks);
+    if (wrong.length === 0) {
+      if (said.has("checks")) log("the checks pass; going on");
+      said.delete("checks");
+      cleared = true;
+      dropBlocked(configDir);
+      return;
+    }
+    // Problems first: what is only not checked often hangs on them.
+    const problems = wrong.filter(({ state }) => state === "problem");
+    const shown = problems.length > 0 ? problems : wrong;
+    note("checks", `no Stage starts while this is so:\n${shown.map(show).join("\n")}`);
+    saveBlocked(configDir, shown);
+  }
+
   /** One poll: what needs no Stage is done, and then the free slots are filled. */
   async function poll(watch: boolean): Promise<void> {
     await adopt();
@@ -784,6 +814,22 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     // Before GitHub is asked anything, which a limit may refuse for a long time.
     await forEach(readable(localJobs()), showGate);
     pace.stop();
+    if (!cleared && watch) await check();
+    if (cleared) return work(watch);
+    // Workers that an earlier Router started are watched on, whatever is wrong.
+    try {
+      if ([...running.values()].some(({ resume }) => resume !== undefined)) {
+        await takeUp(await repoConfig(), []);
+      }
+      await work(watch);
+    } catch (error) {
+      // What is wrong has been said already.
+      if (isRateLimit(error)) throw error;
+    }
+  }
+
+  /** The part of a poll that reads GitHub. */
+  async function work(watch: boolean): Promise<void> {
     const config = await repoConfig();
     const { open, ready, issues } = await survey(config, watch);
     await takeUp(config, issues);
@@ -803,7 +849,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     for (const [job, issue] of await byLabel(config, due, ([, issue]) => issue)) {
       await start(job, issue, config);
     }
-    if (running.size >= policy.limits.stages) return;
+    if (!cleared || running.size >= policy.limits.stages) return;
     for (const issue of await byLabel(config, ready, (issue) => issue)) {
       if (signal.aborted || running.size >= policy.limits.stages) return;
       // A Stage that ended since the survey: its Job is due first, which the next poll sees.
@@ -904,6 +950,8 @@ export async function runRouter(options: RouterOptions): Promise<void> {
       now: () => clock.now(),
       log,
     });
+    // Of a Router that was killed.
+    dropBlocked(configDir);
     log(`watching ${policy.repository} every ${policy.pollMs / 1000} s`);
     watching = setInterval(watchStops, STOP_CHECK_MS);
     let next = 0;
@@ -941,6 +989,7 @@ export async function runRouter(options: RouterOptions): Promise<void> {
     await Promise.all([...running.values()].map(({ done }) => done));
     // A clean stop ends every Stage, also one whose Worker was not yet taken up.
     await Promise.all([...running.values()].map(({ resume }) => resume && killStage(resume)));
+    dropBlocked(configDir);
     log("stopped");
     unlock();
   }

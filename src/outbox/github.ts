@@ -259,6 +259,11 @@ export function createGitHubClient(
       return items;
     },
 
+    /** A GET as the App itself, not as its installation: for what is asked about the App. */
+    async asApp<T>(path: string): Promise<T> {
+      return (await send("GET", `${apiUrl}${path}`, appJwt())).data as T;
+    },
+
     /** The login under which this App's writes appear, for example `name[bot]`. */
     async botLogin(): Promise<string> {
       if (botLogin === undefined) {

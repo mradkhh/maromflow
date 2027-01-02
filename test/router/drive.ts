@@ -21,6 +21,8 @@ process.on("message", ({ advance }: { advance: number }) => {
 
 try {
   await runRouter({
+    // Only the tests of the checks run them: they would slow every other.
+    checks: false,
     ...options,
     agent: claudeAgent(agent),
     localProgram: agent,
